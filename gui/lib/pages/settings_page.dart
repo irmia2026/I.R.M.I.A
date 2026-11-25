@@ -904,6 +904,9 @@ class _SettingsPageState extends State<SettingsPage> {
   late final Map<String, _LaneForm> _forms = {
     for (final id in _laneIds) id: _LaneForm(onChanged: _onFormChanged),
   };
+  final _visionModelCtl = TextEditingController();
+  String _visionModelBase = '';
+  bool _visionSaving = false;
 
   /// 右侧滚动区：锚点跳转与滚动联动都挂在它上面
   final _scroll = ScrollController();
@@ -929,6 +932,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _scroll.addListener(_onScroll);
     _speakSpeedCtl.addListener(_onFormChanged);
     _protocolDirCtl.addListener(_onFormChanged);
+    _visionModelCtl.addListener(_onFormChanged);
     for (final ctl in _sysCtls.values) {
       ctl.addListener(_onFormChanged);
     }
@@ -945,6 +949,8 @@ class _SettingsPageState extends State<SettingsPage> {
     _speakSpeedCtl.dispose();
     _protocolDirCtl.removeListener(_onFormChanged);
     _protocolDirCtl.dispose();
+    _visionModelCtl.removeListener(_onFormChanged);
+    _visionModelCtl.dispose();
     for (final ctl in _sysCtls.values) {
       ctl.removeListener(_onFormChanged);
       ctl.dispose();
@@ -1189,6 +1195,8 @@ class _SettingsPageState extends State<SettingsPage> {
         protocol: _text('models.$id.protocol'),
       );
     }
+    _visionModelBase = _text('vision.model');
+    _visionModelCtl.text = _visionModelBase;
     final speed = _amount('speak.charsPerMinute');
     if (speed != '—') _speakSpeedCtl.text = speed;
     // 系统卡各格一起回填：seed 为真就是"盘上那份才算数"（与两条 lane 同一纪律）。
@@ -1467,12 +1475,14 @@ class _SettingsPageState extends State<SettingsPage> {
         _laneCard('heavy'),
         const SizedBox(height: 12),
         _laneCard('light'),
+        const SizedBox(height: 12),
+        _visionModelCard(),
         const SizedBox(height: 10),
         if (keysError != null)
           _footnote(_s.settingsKeysReadFailedHint('$keysError')),
         if (savedSource == 'memory')
           _footnote(_s.settingsConfigFallbackNote),
-        if (pendingRestart.any((path) => path.startsWith('models.')))
+        if (pendingRestart.any((path) => path.startsWith('models.') || path == 'vision.model'))
           _footnote(_s.settingsModelRestartNote),
         _footnote(_s.settingsKeysNote),
       ]),
@@ -1758,6 +1768,117 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ],
     );
+  }
+
+  Widget _visionModelCard() {
+    final scheme = Theme.of(context).colorScheme;
+    final dirty = _visionModelCtl.text.trim() != _visionModelBase;
+    final pending = pendingRestart.contains('vision.model');
+    return _SectionCard(
+      title: _s.settingsVisionLabel,
+      note: _s.settingsVisionNote,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('vision.model', style: _mono(11.5, scheme.onSurfaceVariant)),
+          if (pending) ...[
+            const SizedBox(width: 8),
+            _badge(_s.settingsNotInEffect, IrmiaTheme.warn),
+          ],
+        ],
+      ),
+      children: [
+        _visionRunningLine(),
+        const SizedBox(height: 12),
+        _FieldCell(
+          label: _s.settingsVisionModelLabel,
+          field: TextField(
+            key: const ValueKey('vision-model-field'),
+            controller: _visionModelCtl,
+            enabled: !_visionSaving,
+            autocorrect: false,
+            enableSuggestions: false,
+            style: const TextStyle(fontSize: 13),
+            decoration: InputDecoration(hintText: _s.settingsVisionModelHint),
+          ),
+          note: _s.settingsVisionModelNote,
+        ),
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            const Spacer(),
+            if (dirty) ...[
+              const DirtyPill(),
+              const SizedBox(width: 10),
+            ],
+            FilledButton(
+              key: const ValueKey('vision-model-save'),
+              onPressed: (dirty && !_visionSaving) ? () => unawaited(_saveVisionModel()) : null,
+              style: _btnStyle(context),
+              child: _visionSaving
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(_s.save),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _visionRunningLine() {
+    final scheme = Theme.of(context).colorScheme;
+    final models = cfgLive?['models'];
+    final heavyDoc = models is Map ? models['heavy'] : null;
+    final heavyModel = heavyDoc is Map ? heavyDoc['model'] : null;
+    final baseUrl = heavyDoc is Map ? heavyDoc['baseUrl'] : null;
+    final visionDoc = cfgLive?['vision'];
+    final customModel = visionDoc is Map && visionDoc['model'] is String
+        ? (visionDoc['model'] as String).trim()
+        : '';
+    final effectiveModel = customModel.isNotEmpty
+        ? customModel
+        : (heavyModel is String ? heavyModel : '');
+    final known = !cfgLiveFailed && effectiveModel.isNotEmpty && baseUrl is String && baseUrl.isNotEmpty;
+    final text = known ? _s.settingsModelRunningNow('vision', effectiveModel, baseUrl) : _s.settingsStateReadFailed;
+    return Container(
+      key: const ValueKey('models-runtime-vision'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+      ),
+      child: Text(
+        text,
+        style: _mono(11.5, known ? scheme.onSurfaceVariant : IrmiaTheme.warn),
+      ),
+    );
+  }
+
+  Future<void> _saveVisionModel() async {
+    final model = _visionModelCtl.text.trim();
+    setState(() => _visionSaving = true);
+    try {
+      await widget.state.api.post(
+        '/api/commands/config-update',
+        {
+          'fields': {'vision.model': model},
+        },
+        confirm: 'config-update',
+      );
+      await _loadConfig(seed: true);
+      if (!mounted) return;
+      _toast(_s.settingsSaved(_s.settingsWrittenModelSettings, _s.settingsRestartSuffix),
+          kind: ToastKind.success);
+    } catch (err) {
+      if (mounted) _toast(_s.settingsSaveFailed('$err'), kind: ToastKind.error);
+    } finally {
+      if (mounted) setState(() => _visionSaving = false);
+    }
   }
 
   /// **常驻读数**：「现在跑的是 `<lane>=<model> @ <baseUrl>`」（2026-10-21）。

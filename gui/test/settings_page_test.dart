@@ -2446,4 +2446,35 @@ void main() {
         findsOneWidget);
     await drain(tester);
   });
+
+  testWidgets('图片转述模型卡：留空默认显示 heavy 模型，修改后保存提交 vision.model', (tester) async {
+    await pumpSettings(tester, size: const Size(1350, 1200));
+    await pumpUntil(tester, find.text('图片转述（vision）'));
+
+    const zh = ZhStrings();
+    expect(find.text(zh.settingsVisionNote), findsOneWidget);
+    expect(find.text(zh.settingsVisionModelHint), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.descendant(
+        of: find.byKey(const ValueKey('models-runtime-vision')),
+        matching: find.byType(Text),
+      )).data,
+      zh.settingsModelRunningNow('vision', 'gpt-4o-mini', 'https://api.example.com'),
+    );
+
+    final saveBtn = find.byKey(const ValueKey('vision-model-save'));
+    expect(tester.widget<FilledButton>(saveBtn).onPressed, isNull);
+
+    await tester.ensureVisible(find.byKey(const ValueKey('vision-model-field')));
+    await tester.enterText(find.byKey(const ValueKey('vision-model-field')), 'custom-vision');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(saveBtn).onPressed, isNotNull);
+
+    await tester.tap(saveBtn);
+    await tester.pump();
+    await pumpUntil(tester, find.text('已保存模型设置，进程重启后生效'));
+    expect(lastPost?['fields'], {'vision.model': 'custom-vision'});
+    expect(lastConfirm, 'config-update');
+    await drain(tester);
+  });
 }

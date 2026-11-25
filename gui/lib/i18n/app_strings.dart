@@ -1288,6 +1288,11 @@ abstract class AppStrings {
   String get settingsLaneHeavyNote;
   /// 必要性判断、压缩摘要与守卫分类使用的模型
   String get settingsLaneLightNote;
+  String get settingsVisionLabel;
+  String get settingsVisionNote;
+  String get settingsVisionModelLabel;
+  String get settingsVisionModelHint;
+  String get settingsVisionModelNote;
   /// 框架托管
   String get settingsDepSourceManaged;
   /// 系统 PATH
@@ -4618,6 +4623,16 @@ class ZhStrings extends AppStrings {
   @override
   String get settingsLaneLightNote => '必要性判断、压缩摘要与守卫分类使用的模型';
   @override
+  String get settingsVisionLabel => '图片转述（vision）';
+  @override
+  String get settingsVisionNote => '转述始终会折扣效果：如果 ta 有自己的眼睛，更建议不让别人去转述。';
+  @override
+  String get settingsVisionModelLabel => '图片转述模型';
+  @override
+  String get settingsVisionModelHint => '留空默认传入 heavy 模型';
+  @override
+  String get settingsVisionModelNote => '留空默认传入 heavy 模型；自定义模型名时复用 heavy 端点。';
+  @override
   String get settingsDepSourceManaged => '框架托管';
   @override
   String get settingsDepSourceSystemPath => '系统 PATH';
@@ -7655,6 +7670,16 @@ class EnStrings extends AppStrings {
   String get settingsLaneHeavyNote => 'The model the turn main loop uses';
   @override
   String get settingsLaneLightNote => 'The model used for necessity checks, compaction summaries, and guard classification';
+  @override
+  String get settingsVisionLabel => 'Image captioning (vision)';
+  @override
+  String get settingsVisionNote => 'Captioning always reduces fidelity: if she has her own eyes, it is better not to rely on another model to paraphrase.';
+  @override
+  String get settingsVisionModelLabel => 'Vision caption model';
+  @override
+  String get settingsVisionModelHint => 'Leave empty to default to the heavy model';
+  @override
+  String get settingsVisionModelNote => 'Leave empty to default to the heavy model; custom models reuse the heavy endpoint.';
   @override
   String get settingsDepSourceManaged => 'managed by the framework';
   @override

@@ -597,6 +597,11 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
     'settingsLaneLightLabel': s.settingsLaneLightLabel,
     'settingsLaneHeavyNote': s.settingsLaneHeavyNote,
     'settingsLaneLightNote': s.settingsLaneLightNote,
+    'settingsVisionLabel': s.settingsVisionLabel,
+    'settingsVisionNote': s.settingsVisionNote,
+    'settingsVisionModelLabel': s.settingsVisionModelLabel,
+    'settingsVisionModelHint': s.settingsVisionModelHint,
+    'settingsVisionModelNote': s.settingsVisionModelNote,
     'settingsDepSourceManaged': s.settingsDepSourceManaged,
     'settingsDepSourceSystemPath': s.settingsDepSourceSystemPath,
     'settingsDepVersionUnknown': s.settingsDepVersionUnknown,
@@ -1980,6 +1985,16 @@ class OverriddenStrings extends AppStrings {
   String get settingsLaneHeavyNote => overrides['settingsLaneHeavyNote'] ?? base.settingsLaneHeavyNote;
   @override
   String get settingsLaneLightNote => overrides['settingsLaneLightNote'] ?? base.settingsLaneLightNote;
+  @override
+  String get settingsVisionLabel => overrides['settingsVisionLabel'] ?? base.settingsVisionLabel;
+  @override
+  String get settingsVisionNote => overrides['settingsVisionNote'] ?? base.settingsVisionNote;
+  @override
+  String get settingsVisionModelLabel => overrides['settingsVisionModelLabel'] ?? base.settingsVisionModelLabel;
+  @override
+  String get settingsVisionModelHint => overrides['settingsVisionModelHint'] ?? base.settingsVisionModelHint;
+  @override
+  String get settingsVisionModelNote => overrides['settingsVisionModelNote'] ?? base.settingsVisionModelNote;
   @override
   String get settingsDepSourceManaged => overrides['settingsDepSourceManaged'] ?? base.settingsDepSourceManaged;
   @override
