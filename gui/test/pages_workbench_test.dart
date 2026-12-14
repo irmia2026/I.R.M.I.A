@@ -186,6 +186,7 @@ void main() {
         '/api/config': config,
         '/api/events': events,
         '/api/sessions': sessions,
+        '/api/ingress-sources': <String, dynamic>{'items': <dynamic>[]},
         '/api/keys': {
           'qqAppId': {'configured': false, 'mask': null},
           'qqClientSecret': {'configured': true, 'mask': 'DG5g…7x9Q'},
@@ -239,11 +240,11 @@ void main() {
     expect(find.text('通道配置'), findsOneWidget);
     expect(find.text('启用该通道'), findsOneWidget);
     expect(find.text('在吗'), findsOneWidget);
-    // 用户 ④：最近活动与上面三张卡同一形态——标题升到 15/w600 用默认前景色
-    // （原先 13/onSurfaceVariant，比别的卡低一档，看着像另一套东西）
+    // 用户 ④：最近活动与上面三张卡同一形态——与「通道配置」共用 MoodPanelTop 同一档标题
     final activityTitle = tester.widget<Text>(find.text('最近活动'));
-    expect(activityTitle.style?.fontSize, 15, reason: '与「通道配置」同一档标题');
-    expect(activityTitle.style?.color, isNull, reason: '用默认前景色，不再自降一档');
+    final configTitle = tester.widget<Text>(find.text('通道配置'));
+    expect(activityTitle.style?.fontSize, configTitle.style?.fontSize, reason: '与「通道配置」同一档标题');
+    expect(activityTitle.style?.color, configTitle.style?.color, reason: '与「通道配置」同一前景色，不再自降一档');
     // 卡片里标题已经把上面隔开了：第一行不顶线，行与行之间才有
     expect(tester.widget<Container>(find.byKey(const ValueKey('feed-row-0'))).decoration, isNull);
     expect(tester.widget<Container>(find.byKey(const ValueKey('feed-row-1'))).decoration, isNotNull,
@@ -412,7 +413,15 @@ void main() {
     tester.view.physicalSize = const Size(1400, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
-    final api = _FakeApi({'/api/config': disabled, '/api/events': events, '/api/skills': skills, '/api/mcp': <String, dynamic>{}, '/api/tools': <String, dynamic>{}, '/api/hooks': <String, dynamic>{}});
+    final api = _FakeApi({
+      '/api/config': disabled,
+      '/api/events': events,
+      '/api/ingress-sources': <String, dynamic>{'items': <dynamic>[]},
+      '/api/skills': skills,
+      '/api/mcp': <String, dynamic>{},
+      '/api/tools': <String, dynamic>{},
+      '/api/hooks': <String, dynamic>{},
+    });
     _lastApi = api;
     final state = AppState(api: api);
     await tester.pumpWidget(MaterialApp(theme: IrmiaTheme.light(), home: Scaffold(body: ChannelsPage(state: state))));

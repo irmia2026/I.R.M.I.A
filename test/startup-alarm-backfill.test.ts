@@ -38,6 +38,7 @@ import { RealLoop } from '../src/runtime/real-loop.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
 
@@ -523,7 +524,9 @@ test('⑥ 现场重放：恢复通知被限流时，销账照样进日志', asyn
   nowMs = Date.parse('2026-10-05T10:00:00.000Z');
   const first = await core.ok('budget-exhausted', 'daily 层预算暂停已解除');
   assert.deepEqual(first, { ok: true });
-  const fp = events.find((event) => event.data.recovered === true)!.data.fingerprint;
+  const firstRecovered = eventsOfType(events, 'alarm/sent').find((event) => event.data.recovered === true);
+  assert.ok(firstRecovered !== undefined);
+  const fp = firstRecovered.data.fingerprint;
   const archivedRecoveries = (): number => readFileSync(join(dir, 'alarms', '2026-10-05.log'), 'utf8')
     .split('\n').filter((line) => line.includes('已恢复：budget-exhausted')).length;
   assert.equal(archivedRecoveries(), 1, '第一条恢复通知真的发出去了（文件档是送达的凭据）');
@@ -541,8 +544,8 @@ test('⑥ 现场重放：恢复通知被限流时，销账照样进日志', asyn
     false,
     '销账必须进日志：否则运行情况页那张卡永远红着（现场就是这个病，实测见 _research/alarm-probe.txt）',
   );
-  const recovered = events.filter(
-    (event) => event.type === 'alarm/sent' && event.data.recovered === true,
+  const recovered = eventsOfType(events, 'alarm/sent').filter(
+    (event) => event.data.recovered === true,
   );
   assert.equal(recovered.length, 2, '两条恢复记录都在（第一条送达的 + 第二条只销账的）');
   assert.equal(recovered[0]!.data.fingerprint, fp, '两条是同一个恢复指纹——正因为同指纹才被吞掉');

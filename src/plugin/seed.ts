@@ -78,7 +78,7 @@ const isDirectory = (path: string): boolean => {
   }
 };
 
-/** 出厂种子根下的候选插件目录名（跳过隐藏项；只收目录） */
+/** 出厂种子根下的候选插件目录名（跳过隐藏项、下划线辅助目录与不含 plugin.json 的目录） */
 function listSeedDirs(seedRoot: string): string[] {
   let entries: string[];
   try {
@@ -87,8 +87,11 @@ function listSeedDirs(seedRoot: string): string[] {
     return [];
   }
   return entries
-    .filter((entry) => !entry.startsWith('.'))
-    .filter((entry) => isDirectory(join(seedRoot, entry)))
+    .filter((entry) => !entry.startsWith('.') && !entry.startsWith('_'))
+    .filter((entry) => {
+      const dir = join(seedRoot, entry);
+      return isDirectory(dir) && existsSync(join(dir, 'plugin.json'));
+    })
     .sort();
 }
 

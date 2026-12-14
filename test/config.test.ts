@@ -12,6 +12,7 @@ import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 import {
+  CHANNEL_DEBOUNCE_BOUNDS,
   CONFIG_FILE_NAME,
   CONFIG_VERSION,
   ConfigError,
@@ -33,6 +34,11 @@ import {
   type ModelLaneConfig,
   MENTION_KEYWORD_MAX,
 } from '../src/config/config.ts';
+import {
+  CONTROLLED_HOT_FIELDS,
+  ConfigWatcher,
+  isControlledHotField,
+} from '../src/config/watcher.ts';
 import { DEFAULT_MAX_IN_FLIGHT } from '../src/mcp/client.ts';
 import { STDIO_LAUNCHER_ALLOWLIST_ENV } from '../src/mcp/launcher-guard.ts';
 import {
@@ -847,6 +853,211 @@ test('channels.onebot：不写 managed 就是"用外部协议端"（默认配置
   assert.equal(config.channels.onebot.enabled, false);
 });
 
+test('channels.debounce：默认值完整、可选群聊覆写与 excludeSids 归一去重生效', async (t) => {
+  const dir = await freshDir(t);
+  const { config: def } = await loadConfig(dir);
+  assert.deepEqual(def.channels.debounce, {
+    enabled: true,
+    baseMs: 2500,
+    extendMs: 1000,
+    maxQuietMs: 6000,
+    maxWaitMs: 15000,
+    guiBaseMs: 0,
+    excludeSids: [],
+  });
+
+  await writeRawConfig(dir, {
+    channels: {
+      debounce: {
+        enabled: true,
+        baseMs: 3000,
+        extendMs: 1200,
+        maxQuietMs: 7000,
+        maxWaitMs: 18000,
+        guiBaseMs: 500,
+        groupBaseMs: 4000,
+        excludeSids: [' onebot:group-at:1082285662 ', 'onebot:group:1082285662', 'onebot:c2c:3652971137', ''],
+      },
+    },
+  });
+  const { config: custom } = await loadConfig(dir);
+  assert.equal(custom.channels.debounce.baseMs, 3000);
+  assert.equal(custom.channels.debounce.groupBaseMs, 4000);
+  assert.equal(custom.channels.debounce.groupMaxWaitMs, undefined);
+  assert.deepEqual(custom.channels.debounce.excludeSids, ['onebot:group:1082285662', 'onebot:c2c:3652971137']);
+});
+
+test('channels.debounce：非法类型与越界值当场报 ConfigError', async (t) => {
+  const dir = await freshDir(t);
+  await writeRawConfig(dir, { channels: { debounce: { baseMs: -1 } } });
+  await assert.rejects(
+    () => loadConfig(dir),
+    (err: unknown) => err instanceof ConfigError && (err as ConfigError).where === 'channels.debounce.baseMs',
+  );
+  await writeRawConfig(dir, { channels: { debounce: { excludeSids: [123] } } });
+  await assert.rejects(
+    () => loadConfig(dir),
+    (err: unknown) => err instanceof ConfigError && (err as ConfigError).where === 'channels.debounce.excludeSids[0]',
+  );
+});
+
+test('channels.debounce：excludeSids 跳过空串且拒绝非法非三段式 sid', async (t) => {
+  const dir = await freshDir(t);
+  await writeRawConfig(dir, {
+    channels: {
+      debounce: {
+        excludeSids: ['', '   ', ' onebot:c2c:12345 ', '\t'],
+      },
+    },
+  });
+  const ok = await loadConfig(dir);
+  assert.deepEqual(ok.config.channels.debounce.excludeSids, ['onebot:c2c:12345']);
+
+  for (const [idx, badList] of [
+    [0, ['foo']],
+    [1, ['onebot:c2c:12345', 'onebot:group']],
+    [0, ['onebot:group:']],
+    [0, [':group:100']],
+  ] as Array<[number, string[]]>) {
+    await writeRawConfig(dir, { channels: { debounce: { excludeSids: badList } } });
+    await assert.rejects(
+      () => loadConfig(dir),
+      (err: unknown) => err instanceof ConfigError
+        && (err as ConfigError).where === `channels.debounce.excludeSids[${idx}]`,
+      `非法 sid ${JSON.stringify(badList)} 应精确指认 excludeSids[${idx}]`,
+    );
+  }
+});
+
+test('channels.debounce：跨字段冲突与显式 group* 覆写冲突精确指认触发字段', async (t) => {
+  const dir = await freshDir(t);
+  assert.deepEqual(CHANNEL_DEBOUNCE_BOUNDS, {
+    baseMs: [0, 60_000],
+    extendMs: [0, 30_000],
+    maxQuietMs: [0, 120_000],
+    maxWaitMs: [0, 300_000],
+    guiBaseMs: [0, 60_000],
+  });
+
+  const cases: Array<{ label: string; debounce: Record<string, unknown>; where: string }> = [
+    {
+      label: 'maxWaitMs < baseMs',
+      debounce: { baseMs: 5000, maxQuietMs: 6000, maxWaitMs: 3000 },
+      where: 'channels.debounce.maxWaitMs',
+    },
+    {
+      label: 'maxQuietMs < baseMs',
+      debounce: { baseMs: 5000, maxQuietMs: 3000, maxWaitMs: 15000 },
+      where: 'channels.debounce.maxQuietMs',
+    },
+    {
+      label: '仅显式覆写 groupBaseMs 与全局 maxWaitMs 冲突',
+      debounce: { baseMs: 2500, maxQuietMs: 6000, maxWaitMs: 15000, groupBaseMs: 20000 },
+      where: 'channels.debounce.groupBaseMs',
+    },
+    {
+      label: '仅显式覆写 groupBaseMs 与全局 maxQuietMs 冲突',
+      debounce: { baseMs: 2500, maxQuietMs: 6000, maxWaitMs: 30000, groupBaseMs: 8000 },
+      where: 'channels.debounce.groupBaseMs',
+    },
+    {
+      label: '显式覆写 groupMaxWaitMs < effBase',
+      debounce: { baseMs: 4000, maxQuietMs: 6000, maxWaitMs: 15000, groupMaxWaitMs: 3000 },
+      where: 'channels.debounce.groupMaxWaitMs',
+    },
+    {
+      label: '显式覆写 groupMaxQuietMs < effBase',
+      debounce: { baseMs: 2500, maxQuietMs: 6000, maxWaitMs: 15000, groupBaseMs: 4000, groupMaxQuietMs: 3000 },
+      where: 'channels.debounce.groupMaxQuietMs',
+    },
+  ];
+
+  for (const item of cases) {
+    await writeRawConfig(dir, { channels: { debounce: item.debounce } });
+    await assert.rejects(
+      () => loadConfig(dir),
+      (err: unknown) => err instanceof ConfigError && (err as ConfigError).where === item.where,
+      `${item.label} 应报 ${item.where}`,
+    );
+  }
+});
+
+test('CONTROLLED_HOT_FIELDS 与 ConfigWatcher.onControlledHotFields：支持 channels.debounce. 就地热更且向后兼容', async (t) => {
+  assert.equal(CONTROLLED_HOT_FIELDS.includes('channels.debounce.'), true);
+  assert.equal(isControlledHotField('channels.debounce.baseMs'), true);
+
+  const dir = await freshDir(t);
+  await writeRawConfig(dir, { channels: { debounce: { baseMs: 2500, excludeSids: ['onebot:c2c:100'] } } });
+  const initial = await loadConfig(dir);
+
+  // ① 未传 onControlledHotFields 时保持既有行为（仅变更受控字段返回 null，不写 config/changed、不通知订阅者、不改活配置）
+  const emittedNoCb: Array<{ type: string; data: unknown }> = [];
+  const changesNoCb: unknown[] = [];
+  const watcherNoCb = new ConfigWatcher({
+    configDir: dir,
+    initial: await loadConfig(dir),
+    emit: (type, data) => emittedNoCb.push({ type, data }),
+    minIntervalMs: 0,
+  });
+  watcherNoCb.subscribe((c) => changesNoCb.push(c));
+  await writeRawConfig(dir, { channels: { debounce: { baseMs: 3200, excludeSids: ['onebot:c2c:100'] } } });
+  const noCbOutcome = await watcherNoCb.reloadNow();
+  assert.equal(noCbOutcome, null);
+  assert.equal(emittedNoCb.length, 0);
+  assert.equal(changesNoCb.length, 0);
+  assert.equal(watcherNoCb.effectiveConfig.channels.debounce.baseMs, 2500);
+
+  // 同时改 restart 字段 +受控字段且未传回调时：仍按原逻辑只提示 requiresRestart、applied=false
+  await writeRawConfig(dir, {
+    timezone: 'UTC',
+    channels: { debounce: { baseMs: 3200, excludeSids: ['onebot:c2c:100'] } },
+  });
+  const noCbRestartOutcome = await watcherNoCb.reloadNow();
+  assert.equal(noCbRestartOutcome?.applied, false);
+  assert.deepEqual(noCbRestartOutcome?.fields, []);
+  assert.deepEqual(noCbRestartOutcome?.requiresRestart, ['timezone']);
+  assert.equal(emittedNoCb.length, 0);
+  assert.equal(changesNoCb.length, 0);
+  assert.equal(watcherNoCb.effectiveConfig.channels.debounce.baseMs, 2500);
+
+  // ② 传入 onControlledHotFields 时就地同步、更新 hash、写 config/changed 并通知订阅者
+  const emittedWithCb: Array<{ type: string; data: unknown }> = [];
+  const changesWithCb: Array<{ fields: string[]; configHash: string }> = [];
+  const liveDebounce = initial.config.channels.debounce;
+  const liveExcludeRef = liveDebounce.excludeSids;
+  const watcherWithCb = new ConfigWatcher({
+    configDir: dir,
+    initial,
+    emit: (type, data) => emittedWithCb.push({ type, data }),
+    minIntervalMs: 0,
+    onControlledHotFields: ({ fields, next, current }) => {
+      const debounceFields = fields.filter((f) => f.startsWith('channels.debounce.'));
+      if (debounceFields.length === 0) return [];
+      const nextDebounce = next.channels.debounce;
+      const curDebounce = current.channels.debounce;
+      curDebounce.enabled = nextDebounce.enabled;
+      curDebounce.baseMs = nextDebounce.baseMs;
+      curDebounce.excludeSids.splice(0, curDebounce.excludeSids.length, ...nextDebounce.excludeSids);
+      return debounceFields;
+    },
+  });
+  watcherWithCb.subscribe((c) => changesWithCb.push({ fields: c.fields, configHash: c.configHash }));
+
+  await writeRawConfig(dir, { channels: { debounce: { baseMs: 4200, excludeSids: ['onebot:c2c:200'] } } });
+  const outcome = await watcherWithCb.reloadNow();
+  assert.equal(outcome?.applied, true);
+  assert.equal(outcome?.fields.includes('channels.debounce.baseMs'), true);
+  assert.equal(outcome?.fields.includes('channels.debounce.excludeSids'), true);
+  assert.deepEqual(outcome?.requiresRestart, []);
+  assert.equal(liveDebounce.baseMs, 4200, '持有的 debounce 引用应就地看到新值');
+  assert.equal(liveExcludeRef, liveDebounce.excludeSids, 'excludeSids 应原地 splice 保持引用');
+  assert.deepEqual(liveDebounce.excludeSids, ['onebot:c2c:200']);
+  assert.equal(emittedWithCb.length, 1);
+  assert.equal(emittedWithCb[0]?.type, 'config/changed');
+  assert.equal(changesWithCb.length, 1);
+  assert.equal(watcherWithCb.effectiveHash, outcome?.configHash);
+});
+
 test('注释键与未知键被忽略，不影响加载结果', async (t) => {
   const dir = await freshDir(t);
   await writeRawConfig(dir, {
@@ -924,7 +1135,7 @@ test('configHash 稳定：键序无关、字段改动即变、格式为 sha256 h
 
   const changedBudget: AppConfig = { ...config, budget: { ...config.budget, turnSteps: 31 } };
   const changedTimezone: AppConfig = { ...config, timezone: 'Pacific/Kiritimati' };
-  const changedTools: AppConfig = { ...config, tools: { destructiveEnabled: ['pwsh'] } };
+  const changedTools: AppConfig = { ...config, tools: { ...config.tools, destructiveEnabled: ['pwsh'] } };
   assert.notEqual(configHash(changedBudget), configHash(config));
   assert.notEqual(configHash(changedTimezone), configHash(config));
   assert.notEqual(configHash(changedTools), configHash(config));

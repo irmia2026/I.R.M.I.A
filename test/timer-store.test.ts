@@ -715,7 +715,7 @@ test('save() 走 .tmp + rename，且原文件在整个过程中始终存在', as
   assert.equal(seen.length >= 2, true, `覆盖写必须经由 rename，实际 ${seen.length} 次`);
   for (const call of seen) {
     assert.equal(call.to, file);
-    assert.match(call.from, /^.*timers\.json\.tmp\.\d+$/, `tmp 文件名应为 <path>.tmp.<pid>：${call.from}`);
+    assert.match(call.from, /^.*timers\.json\.tmp\.\d+\.\d+$/, `tmp 文件名应为 <path>.tmp.<pid>.<seq>：${call.from}`);
     // rename 之前原文件仍在（不允许先删原文件）
     assert.ok(call.tmpReadable.includes('"entries"'), 'tmp 文件在 rename 前必须已写入内容');
   }
@@ -1400,7 +1400,7 @@ test('端到端（生产接线）：布防 ⇒ 投影里看得见那一条（首
     store.start(() => { /* 本用例只看投影，不看到期 */ });
 
     // ── 首页卡片：`gui/lib/pages/overview_page.dart` 的 `_timers` 读 proj['timers'] ──
-    assert.deepEqual(projection.timers, [], '接线前后：投影还是空的（撤销按钮此刻必然 404）');
+    assert.equal(projection.timers.length, 0, '接线前后：投影还是空的（撤销按钮此刻必然 404）');
 
     const at = new Date(clock.now().getTime() + 3_600_000).toISOString();
     const once = await store.set({ at, payload: { note: '到点提醒我看一眼昨天的账' } });

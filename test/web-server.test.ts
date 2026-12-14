@@ -965,20 +965,20 @@ test('GET /api/config 带 bounds（两条 GET 都带）：数值边界的唯一�
   const tooSmall = await call(fx, '/api/commands/set-compaction-threshold', {
     method: 'POST',
     body: { tokens: 9_999 },
-    confirm: 'set-compaction-threshold',
+    headers: { 'x-confirm': 'set-compaction-threshold' },
   });
   assert.equal(tooSmall.status, 400, '边界外的值一个字节都不落盘');
   const tooBig = await call(fx, '/api/commands/set-compaction-threshold', {
     method: 'POST',
     body: { tokens: 2_000_001 },
-    confirm: 'set-compaction-threshold',
+    headers: { 'x-confirm': 'set-compaction-threshold' },
   });
   assert.equal(tooBig.status, 400);
   // 回执里那一条也带同一份边界（形状与 GET 一致，界面据此不必再问一次）
   const ok = await call(fx, '/api/commands/set-compaction-threshold', {
     method: 'POST',
     body: { tokens: 200_000 },
-    confirm: 'set-compaction-threshold',
+    headers: { 'x-confirm': 'set-compaction-threshold' },
   });
   assert.equal(ok.status, 200);
   assert.deepEqual(
@@ -3083,6 +3083,7 @@ test('GET /api/context/breakdown：一条真请求 ⇒ 三组、组内分段、�
   fx.append('budget/consumed', consumedWithContext({ turn: 12, step: 3 }));
 
   const body = (await call(fx, '/api/context/breakdown')).body as {
+    empty?: boolean;
     at: string;
     turn: number;
     step: number;
@@ -3185,7 +3186,7 @@ test('set-contact：写入用归一形态，并清掉同一个会话的旧写法
 
   const res = await call(fx, '/api/commands/set-contact', {
     method: 'POST', body: { sid: 'qq:group:GROUP001', name: '技术群' },
-    confirm: 'set-contact',
+    headers: { 'x-confirm': 'set-contact' },
   });
   assert.equal(res.status, 200, res.text);
   const doc = JSON.parse(readFileSync(fx.configPath, 'utf8')) as {

@@ -152,7 +152,10 @@ function readIncompleteReason(raw: unknown): DsIncompleteReason | null {
  */
 export function hasUsableOutput(items: readonly DsOutputItem[]): boolean {
   for (const item of items) {
-    if (item.type === 'function_call') return true;
+    if (item.type === 'function_call') {
+      if (item.name.trim() !== '') return true;
+      continue;
+    }
     if (item.type === 'reasoning') continue;
     if (item.text.trim() !== '') return true;
   }
@@ -495,14 +498,17 @@ function createStreamAccumulator(
      *   · 流在终态事件之前就结束了（干净 EOF 也算——循环层对它的处置与断流同一条）。
      * 补出来的一定有码有文，所以循环层不需要任何 fallback 判据。
      */
-    const normallyEnded = !interrupted && status !== 'failed';
+    const effectiveStatus: DsStatus = !interrupted && status === 'completed' && !hasUsableOutput(outputItems)
+      ? 'incomplete'
+      : status;
+    const normallyEnded = !interrupted && effectiveStatus !== 'failed';
     const failureOut = failure ?? (normallyEnded
       ? null
-      : status === 'failed'
+      : effectiveStatus === 'failed'
         ? { code: 'response_failed', message: '上游响应状态 failed（终态事件里没带错误详情）' }
         : { code: 'stream_interrupted', message: '流在收到终态事件之前结束（未拿到完整响应）' });
     return {
-      status,
+      status: effectiveStatus,
       text,
       reasoning,
       toolCalls,

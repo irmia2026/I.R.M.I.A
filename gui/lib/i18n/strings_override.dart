@@ -1320,6 +1320,308 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
     'settingsProtocolOfficialProject': s.settingsProtocolOfficialProject,
     'settingsProtocolOfficialSite': s.settingsProtocolOfficialSite,
     'settingsProtocolLicenseRow': s.settingsProtocolLicenseRow,
+  // ── Phase 2：情绪 / 表情包 / 子代理 / Ingress / 聊天新交互 / 引擎热切 / 插件审核 ──
+  'tagWebhook': s.tagWebhook,
+  'settingsManualProtocolInstall': s.settingsManualProtocolInstall,
+  'chanHookConfigTitle': s.chanHookConfigTitle,
+  'ingressTitle': s.ingressTitle,
+  'ingressCreate': s.ingressCreate,
+  'ingressIntro': s.ingressIntro,
+  'ingressEmpty': s.ingressEmpty,
+  'ingressLegacyNote': s.ingressLegacyNote,
+  'ingressRotate': s.ingressRotate,
+  'ingressDelete': s.ingressDelete,
+  'ingressCreateTitle': s.ingressCreateTitle,
+  'ingressNameLabel': s.ingressNameLabel,
+  'ingressNameHint': s.ingressNameHint,
+  'ingressWakeLabel': s.ingressWakeLabel,
+  'ingressWakeAlways': s.ingressWakeAlways,
+  'ingressWakeCritical': s.ingressWakeCritical,
+  'ingressWakeNever': s.ingressWakeNever,
+  'ingressCancel': s.ingressCancel,
+  'ingressCreateAction': s.ingressCreateAction,
+  'ingressDeleteTitle': s.ingressDeleteTitle,
+  'ingressDeleteAction': s.ingressDeleteAction,
+  'ingressTokenTitle': s.ingressTokenTitle,
+  'ingressTokenIntro': s.ingressTokenIntro,
+  'ingressTokenClose': s.ingressTokenClose,
+  'extPluginUninstall': s.extPluginUninstall,
+  'extPluginUninstallBody': s.extPluginUninstallBody,
+  'affectTitle': s.affectTitle,
+  'affectSystem': s.affectSystem,
+  'affectInvalidData': s.affectInvalidData,
+  'affectPending': s.affectPending,
+  'moodPageEyebrow': s.moodPageEyebrow,
+  'moodHeading': s.moodHeading,
+  'moodTagline': s.moodTagline,
+  'moodDetailTooltip': s.moodDetailTooltip,
+  'moodHeroTitle': s.moodHeroTitle,
+  'moodUpdatedJustNow': s.moodUpdatedJustNow,
+  'moodAffectOff': s.moodAffectOff,
+  'moodAffectPluginUnavailableBody': s.moodAffectPluginUnavailableBody,
+  'moodStickersPluginUnavailableBody': s.moodStickersPluginUnavailableBody,
+  'moodNoNewAppraisalTitle': s.moodNoNewAppraisalTitle,
+  'moodNoNewAppraisalBody': s.moodNoNewAppraisalBody,
+  'moodEvaluatorOffState': s.moodEvaluatorOffState,
+  'moodEvaluatorOffTitle': s.moodEvaluatorOffTitle,
+  'moodEvaluatorOffBody': s.moodEvaluatorOffBody,
+  'moodNoRecentCause': s.moodNoRecentCause,
+  'moodSettlesOverTime': s.moodSettlesOverTime,
+  'moodValenceLabel': s.moodValenceLabel,
+  'moodArousalLabel': s.moodArousalLabel,
+  'moodEmotionsTitle': s.moodEmotionsTitle,
+  'moodEmotionsCaption': s.moodEmotionsCaption,
+  'moodEmotionsNote': s.moodEmotionsNote,
+  'moodEmotionsEmpty': s.moodEmotionsEmpty,
+  'moodTimelineTitle': s.moodTimelineTitle,
+  'moodRangeToday': s.moodRangeToday,
+  'moodRangeWeek': s.moodRangeWeek,
+  'moodChartInfoToday': s.moodChartInfoToday,
+  'moodChartInfoWeek': s.moodChartInfoWeek,
+  'moodChartFlat': s.moodChartFlat,
+  'moodChartEmptyToday': s.moodChartEmptyToday,
+  'moodChartEmptyWeek': s.moodChartEmptyWeek,
+  'moodFactorsTitle': s.moodFactorsTitle,
+  'moodFactorsCaption': s.moodFactorsCaption,
+  'moodFactorsEmpty': s.moodFactorsEmpty,
+  'moodSheetTitle': s.moodSheetTitle,
+  'moodSheetBlurb': s.moodSheetBlurb,
+  'moodSheetMoodLabel': s.moodSheetMoodLabel,
+  'moodSheetValence': s.moodSheetValence,
+  'moodSheetArousal': s.moodSheetArousal,
+  'moodSheetChangeMode': s.moodSheetChangeMode,
+  'moodSheetHalfLife': s.moodSheetHalfLife,
+  'moodSheetPrimaryLabel': s.moodSheetPrimaryLabel,
+  'moodSheetRecentCause': s.moodSheetRecentCause,
+  'moodSheetSnapshot': s.moodSheetSnapshot,
+  'moodSheetSnapshotValue': s.moodSheetSnapshotValue,
+  'moodSheetRequestLabel': s.moodSheetRequestLabel,
+  'moodSheetRenderLine': s.moodSheetRenderLine,
+  'moodSheetRenderLineMissing': s.moodSheetRenderLineMissing,
+  'moodSheetStateTime': s.moodSheetStateTime,
+  'moodSheetStateTimeMissing': s.moodSheetStateTimeMissing,
+  'moodSheetPrincipleTitle': s.moodSheetPrincipleTitle,
+  'moodSheetPrincipleBody': s.moodSheetPrincipleBody,
+  'moodSheetClose': s.moodSheetClose,
+  'moodFooterNote': s.moodFooterNote,
+  'moodEngineMark': s.moodEngineMark,
+  'intimacyTitle': s.intimacyTitle,
+  'intimacySystem': s.intimacySystem,
+  'intimacyNote': s.intimacyNote,
+  'intimacyDetailTooltip': s.intimacyDetailTooltip,
+  'intimacyOffHint': s.intimacyOffHint,
+  'intimacyPending': s.intimacyPending,
+  'intimacyReadingsTitle': s.intimacyReadingsTitle,
+  'intimacyReadingsCaption': s.intimacyReadingsCaption,
+  'intimacyPhaseCalm': s.intimacyPhaseCalm,
+  'intimacyPhaseWarm': s.intimacyPhaseWarm,
+  'intimacyPhaseTense': s.intimacyPhaseTense,
+  'intimacyPhaseEstrus': s.intimacyPhaseEstrus,
+  'intimacyEstrusBadge': s.intimacyEstrusBadge,
+  'intimacyLevelLabel': s.intimacyLevelLabel,
+  'intimacyLevelNote': s.intimacyLevelNote,
+  'intimacyNoData': s.intimacyNoData,
+  'intimacyCausesTitle': s.intimacyCausesTitle,
+  'intimacyCausesCaption': s.intimacyCausesCaption,
+  'intimacyCausesEmpty': s.intimacyCausesEmpty,
+  'intimacyHistoryTitle': s.intimacyHistoryTitle,
+  'intimacyHistoryEmpty': s.intimacyHistoryEmpty,
+  'intimacyJustNow': s.intimacyJustNow,
+  'intimacyOpenDetails': s.intimacyOpenDetails,
+  'intimacySheetTitle': s.intimacySheetTitle,
+  'intimacySheetBlurb': s.intimacySheetBlurb,
+  'intimacyLineLabel': s.intimacyLineLabel,
+  'intimacyRenderLineLabel': s.intimacyRenderLineLabel,
+  'intimacyRenderLineMissing': s.intimacyRenderLineMissing,
+  'intimacyLineEmpty': s.intimacyLineEmpty,
+  'intimacyInvalidData': s.intimacyInvalidData,
+  'intimacyPageEyebrow': s.intimacyPageEyebrow,
+  'intimacyHeadingLead': s.intimacyHeadingLead,
+  'intimacyHeadingAccent': s.intimacyHeadingAccent,
+  'intimacyHeadingTail': s.intimacyHeadingTail,
+  'intimacyTagline': s.intimacyTagline,
+  'intimacyConnectionLive': s.intimacyConnectionLive,
+  'intimacyConnectionLoading': s.intimacyConnectionLoading,
+  'intimacyConnectionError': s.intimacyConnectionError,
+  'intimacyConnectionOff': s.intimacyConnectionOff,
+  'intimacySyncNote': s.intimacySyncNote,
+  'intimacyReadingsSection': s.intimacyReadingsSection,
+  'intimacyMetricFoot': s.intimacyMetricFoot,
+  'intimacyScale': s.intimacyScale,
+  'intimacyPhaseCardTitle': s.intimacyPhaseCardTitle,
+  'intimacyCurrentPhase': s.intimacyCurrentPhase,
+  'intimacyPhaseEstrusSuffix': s.intimacyPhaseEstrusSuffix,
+  'intimacyPhaseCalmKicker': s.intimacyPhaseCalmKicker,
+  'intimacyPhaseWarmKicker': s.intimacyPhaseWarmKicker,
+  'intimacyPhaseTenseKicker': s.intimacyPhaseTenseKicker,
+  'intimacyPhaseEstrusKicker': s.intimacyPhaseEstrusKicker,
+  'intimacyPhaseCalmSub': s.intimacyPhaseCalmSub,
+  'intimacyPhaseWarmSub': s.intimacyPhaseWarmSub,
+  'intimacyPhaseTenseSub': s.intimacyPhaseTenseSub,
+  'intimacyPhaseEstrusSub': s.intimacyPhaseEstrusSub,
+  'intimacyAfterglow': s.intimacyAfterglow,
+  'intimacyLevelMeta': s.intimacyLevelMeta,
+  'intimacyUpdatedMeta': s.intimacyUpdatedMeta,
+  'intimacyNoUpdated': s.intimacyNoUpdated,
+  'intimacyCausesHeading': s.intimacyCausesHeading,
+  'intimacyCausesLimit': s.intimacyCausesLimit,
+  'intimacyCausesEmptyHint': s.intimacyCausesEmptyHint,
+  'intimacyHistoryHeading': s.intimacyHistoryHeading,
+  'intimacyHistoryNote': s.intimacyHistoryNote,
+  'intimacySettingsTooltip': s.intimacySettingsTooltip,
+  'intimacySettingsTitle': s.intimacySettingsTitle,
+  'intimacyEnabledLabel': s.intimacyEnabledLabel,
+  'intimacyEnabledNote': s.intimacyEnabledNote,
+  'intimacyMaxLevelNote': s.intimacyMaxLevelNote,
+  'intimacyPrivateScope': s.intimacyPrivateScope,
+  'intimacyPrivateScopeNote': s.intimacyPrivateScopeNote,
+  'intimacyPrivateOnlyPill': s.intimacyPrivateOnlyPill,
+  'intimacySaveSettings': s.intimacySaveSettings,
+  'intimacySettingsSaved': s.intimacySettingsSaved,
+  'intimacySettingsPending': s.intimacySettingsPending,
+  'intimacyClosedEyebrow': s.intimacyClosedEyebrow,
+  'intimacyClosedTitle': s.intimacyClosedTitle,
+  'intimacyClosedBody': s.intimacyClosedBody,
+  'intimacyClosedStatus': s.intimacyClosedStatus,
+  'intimacyErrorUnsupportedTitle': s.intimacyErrorUnsupportedTitle,
+  'intimacyErrorUnsupportedBody': s.intimacyErrorUnsupportedBody,
+  'intimacyErrorAuthTitle': s.intimacyErrorAuthTitle,
+  'intimacyErrorAuthBody': s.intimacyErrorAuthBody,
+  'intimacyErrorInvalidTitle': s.intimacyErrorInvalidTitle,
+  'intimacyErrorInvalidBody': s.intimacyErrorInvalidBody,
+  'intimacyErrorLoadTitle': s.intimacyErrorLoadTitle,
+  'intimacyErrorEyebrow': s.intimacyErrorEyebrow,
+  'intimacyDetailsTooltip': s.intimacyDetailsTooltip,
+  'intimacyFooterPrivate': s.intimacyFooterPrivate,
+  'intimacyFooterSync': s.intimacyFooterSync,
+  'logsTypeAffectAppraised': s.logsTypeAffectAppraised,
+  'logsTypeStickerSent': s.logsTypeStickerSent,
+  'logsTypeStickerSkipped': s.logsTypeStickerSkipped,
+  'logsTypeStickerHarvested': s.logsTypeStickerHarvested,
+  'logsTypeStickerTagged': s.logsTypeStickerTagged,
+  'logsTypeStickerReviewed': s.logsTypeStickerReviewed,
+  'stickerTitle': s.stickerTitle,
+  'stickerBlurb': s.stickerBlurb,
+  'stickerTabLibrary': s.stickerTabLibrary,
+  'stickerFilterAll': s.stickerFilterAll,
+  'stickerTabTagging': s.stickerTabTagging,
+  'stickerTabReview': s.stickerTabReview,
+  'stickerTabSettings': s.stickerTabSettings,
+  'stickerTabEvents': s.stickerTabEvents,
+  'stickerUpload': s.stickerUpload,
+  'stickerUploadHint': s.stickerUploadHint,
+  'stickerEnabled': s.stickerEnabled,
+  'stickerHarvestEnabled': s.stickerHarvestEnabled,
+  'stickerTaggingEnabled': s.stickerTaggingEnabled,
+  'stickerHarvestProbability': s.stickerHarvestProbability,
+  'stickerActiveProbability': s.stickerActiveProbability,
+  'stickerActiveProbabilityHint': s.stickerActiveProbabilityHint,
+  'stickerCooldownSeconds': s.stickerCooldownSeconds,
+  'stickerCooldownSecondsHint': s.stickerCooldownSecondsHint,
+  'stickerSettingsHint': s.stickerSettingsHint,
+  'stickerLibraryHint': s.stickerLibraryHint,
+  'stickerTaggingHint': s.stickerTaggingHint,
+  'stickerReviewHint': s.stickerReviewHint,
+  'stickerEventsHint': s.stickerEventsHint,
+  'stickerEmpty': s.stickerEmpty,
+  'stickerEmptyHint': s.stickerEmptyHint,
+  'stickerInvalidData': s.stickerInvalidData,
+  'stickerApprove': s.stickerApprove,
+  'stickerReject': s.stickerReject,
+  'stickerRestore': s.stickerRestore,
+  'stickerBlock': s.stickerBlock,
+  'stickerDelete': s.stickerDelete,
+  'stickerPurge': s.stickerPurge,
+  'stickerEditTags': s.stickerEditTags,
+  'stickerBatchApprove': s.stickerBatchApprove,
+  'stickerBatchReject': s.stickerBatchReject,
+  'stickerConfirmDeleteTitle': s.stickerConfirmDeleteTitle,
+  'stickerConfirmDeleteBody': s.stickerConfirmDeleteBody,
+  'stickerConfirmPurgeBody': s.stickerConfirmPurgeBody,
+  'stickerSettingsSaved': s.stickerSettingsSaved,
+  'stickerUploadDone': s.stickerUploadDone,
+  'stickerNoEvents': s.stickerNoEvents,
+  'stickerNoPending': s.stickerNoPending,
+  'stickerNoRejected': s.stickerNoRejected,
+  'stickerNoMatches': s.stickerNoMatches,
+  'stickerIntensityLabel': s.stickerIntensityLabel,
+  'stickerConfidence': s.stickerConfidence,
+  'navSubagents': s.navSubagents,
+  'subagentsEyebrow': s.subagentsEyebrow,
+  'subagentsHeading': s.subagentsHeading,
+  'subagentsTagline': s.subagentsTagline,
+  'subagentsSystem': s.subagentsSystem,
+  'subagentsDisabledTitle': s.subagentsDisabledTitle,
+  'subagentsDisabledBody': s.subagentsDisabledBody,
+  'subagentsRestartNote': s.subagentsRestartNote,
+  'subagentsProfilesTitle': s.subagentsProfilesTitle,
+  'subagentsProfilesCaption': s.subagentsProfilesCaption,
+  'subagentsProfilesDisabled': s.subagentsProfilesDisabled,
+  'subagentsSessionsTitle': s.subagentsSessionsTitle,
+  'subagentsActiveTab': s.subagentsActiveTab,
+  'subagentsArchivedTab': s.subagentsArchivedTab,
+  'subagentsEmptyTitle': s.subagentsEmptyTitle,
+  'subagentsEmptyBody': s.subagentsEmptyBody,
+  'subagentsArchivedEmptyTitle': s.subagentsArchivedEmptyTitle,
+  'subagentsArchivedEmptyBody': s.subagentsArchivedEmptyBody,
+  'subagentsDetailTitle': s.subagentsDetailTitle,
+  'subagentsDetailEmpty': s.subagentsDetailEmpty,
+  'subagentsReportTitle': s.subagentsReportTitle,
+  'subagentsNoReport': s.subagentsNoReport,
+  'subagentsTimelineTitle': s.subagentsTimelineTitle,
+  'subagentsTimelineEmpty': s.subagentsTimelineEmpty,
+  'subagentsMessageHint': s.subagentsMessageHint,
+  'subagentsMessageBlocked': s.subagentsMessageBlocked,
+  'subagentsSend': s.subagentsSend,
+  'subagentsResume': s.subagentsResume,
+  'subagentsCancelTitle': s.subagentsCancelTitle,
+  'subagentsResumeTitle': s.subagentsResumeTitle,
+  'subagentsSafetyNote': s.subagentsSafetyNote,
+  'subagentsProfileAvailable': s.subagentsProfileAvailable,
+  'subagentsProfileLocked': s.subagentsProfileLocked,
+  'subagentsProfileReady': s.subagentsProfileReady,
+  'subagentsProfileNeedsInstall': s.subagentsProfileNeedsInstall,
+  'subagentsProfileAvailableHint': s.subagentsProfileAvailableHint,
+  'subagentsProfileLockedHint': s.subagentsProfileLockedHint,
+  'subagentsProfileSkills': s.subagentsProfileSkills,
+  'subagentsProfileMcp': s.subagentsProfileMcp,
+  'subagentsProfileMissing': s.subagentsProfileMissing,
+  'subagentsProfileCollapse': s.subagentsProfileCollapse,
+  'subagentsProfileVerify': s.subagentsProfileVerify,
+  'navMood': s.navMood,
+  'navPlugins': s.navPlugins,
+  'chatAttachTooltip': s.chatAttachTooltip,
+  'chatAttachUploading': s.chatAttachUploading,
+  'chatAttachRemoveTooltip': s.chatAttachRemoveTooltip,
+  'chatAttachPreviewTitle': s.chatAttachPreviewTitle,
+  'chatStopTooltip': s.chatStopTooltip,
+  'chatStoppingLabel': s.chatStoppingLabel,
+  'chatStoppedNotice': s.chatStoppedNotice,
+  'chatModelDegradedTitle': s.chatModelDegradedTitle,
+  'chatModelRestoredNotice': s.chatModelRestoredNotice,
+  'chatEngineLabelAgy': s.chatEngineLabelAgy,
+  'chatEngineLabelNative': s.chatEngineLabelNative,
+  'chatPresenceEnteredTitle': s.chatPresenceEnteredTitle,
+  'chatPresenceLeftTitle': s.chatPresenceLeftTitle,
+  'settingsEngineTitle': s.settingsEngineTitle,
+  'settingsEngineSubtitle': s.settingsEngineSubtitle,
+  'settingsEngineOptionAgy': s.settingsEngineOptionAgy,
+  'settingsEngineOptionNative': s.settingsEngineOptionNative,
+  'settingsEngineOptionAgyDesc': s.settingsEngineOptionAgyDesc,
+  'settingsEngineOptionNativeDesc': s.settingsEngineOptionNativeDesc,
+  'settingsEngineBoundaryNote': s.settingsEngineBoundaryNote,
+  'settingsEngineConfirmTitle': s.settingsEngineConfirmTitle,
+  'settingsEngineConfirmAction': s.settingsEngineConfirmAction,
+  'extPluginReviewRoutesLabel': s.extPluginReviewRoutesLabel,
+  'extPluginReviewCommandsLabel': s.extPluginReviewCommandsLabel,
+  'extPluginReviewPermissionsLabel': s.extPluginReviewPermissionsLabel,
+  'extPluginReviewNetAllowLabel': s.extPluginReviewNetAllowLabel,
+  'extPluginReviewHooksLabel': s.extPluginReviewHooksLabel,
+  'extPluginReviewRuntimeLabel': s.extPluginReviewRuntimeLabel,
+  'extPluginReviewNone': s.extPluginReviewNone,
+  'extPluginReload': s.extPluginReload,
+  'extPluginReloading': s.extPluginReloading,
+  'extPluginReloadTooltip': s.extPluginReloadTooltip,
 };
 
 /// 可覆盖的键（懒加载一次：= [AppStrings] 的全部无参 getter）
@@ -4650,4 +4952,782 @@ class OverriddenStrings extends AppStrings {
   @override
   String updateSwitchFailed(String reason) =>
       base.updateSwitchFailed(reason);
+
+  // ── Phase 2：无参 getter 走覆盖表，带参方法原样转发 ──
+  @override
+  String get tagWebhook => overrides['tagWebhook'] ?? base.tagWebhook;
+  @override
+  String get settingsManualProtocolInstall => overrides['settingsManualProtocolInstall'] ?? base.settingsManualProtocolInstall;
+  @override
+  String get chanHookConfigTitle => overrides['chanHookConfigTitle'] ?? base.chanHookConfigTitle;
+  @override
+  String get ingressTitle => overrides['ingressTitle'] ?? base.ingressTitle;
+  @override
+  String get ingressCreate => overrides['ingressCreate'] ?? base.ingressCreate;
+  @override
+  String get ingressIntro => overrides['ingressIntro'] ?? base.ingressIntro;
+  @override
+  String get ingressEmpty => overrides['ingressEmpty'] ?? base.ingressEmpty;
+  @override
+  String get ingressLegacyNote => overrides['ingressLegacyNote'] ?? base.ingressLegacyNote;
+  @override
+  String get ingressRotate => overrides['ingressRotate'] ?? base.ingressRotate;
+  @override
+  String get ingressDelete => overrides['ingressDelete'] ?? base.ingressDelete;
+  @override
+  String get ingressCreateTitle => overrides['ingressCreateTitle'] ?? base.ingressCreateTitle;
+  @override
+  String get ingressNameLabel => overrides['ingressNameLabel'] ?? base.ingressNameLabel;
+  @override
+  String get ingressNameHint => overrides['ingressNameHint'] ?? base.ingressNameHint;
+  @override
+  String get ingressWakeLabel => overrides['ingressWakeLabel'] ?? base.ingressWakeLabel;
+  @override
+  String get ingressWakeAlways => overrides['ingressWakeAlways'] ?? base.ingressWakeAlways;
+  @override
+  String get ingressWakeCritical => overrides['ingressWakeCritical'] ?? base.ingressWakeCritical;
+  @override
+  String get ingressWakeNever => overrides['ingressWakeNever'] ?? base.ingressWakeNever;
+  @override
+  String get ingressCancel => overrides['ingressCancel'] ?? base.ingressCancel;
+  @override
+  String get ingressCreateAction => overrides['ingressCreateAction'] ?? base.ingressCreateAction;
+  @override
+  String get ingressDeleteTitle => overrides['ingressDeleteTitle'] ?? base.ingressDeleteTitle;
+  @override
+  String get ingressDeleteAction => overrides['ingressDeleteAction'] ?? base.ingressDeleteAction;
+  @override
+  String get ingressTokenTitle => overrides['ingressTokenTitle'] ?? base.ingressTokenTitle;
+  @override
+  String get ingressTokenIntro => overrides['ingressTokenIntro'] ?? base.ingressTokenIntro;
+  @override
+  String get ingressTokenClose => overrides['ingressTokenClose'] ?? base.ingressTokenClose;
+  @override
+  String get extPluginUninstall => overrides['extPluginUninstall'] ?? base.extPluginUninstall;
+  @override
+  String get extPluginUninstallBody => overrides['extPluginUninstallBody'] ?? base.extPluginUninstallBody;
+  @override
+  String get affectTitle => overrides['affectTitle'] ?? base.affectTitle;
+  @override
+  String get affectSystem => overrides['affectSystem'] ?? base.affectSystem;
+  @override
+  String get affectInvalidData => overrides['affectInvalidData'] ?? base.affectInvalidData;
+  @override
+  String get affectPending => overrides['affectPending'] ?? base.affectPending;
+  @override
+  String get moodPageEyebrow => overrides['moodPageEyebrow'] ?? base.moodPageEyebrow;
+  @override
+  String get moodHeading => overrides['moodHeading'] ?? base.moodHeading;
+  @override
+  String get moodTagline => overrides['moodTagline'] ?? base.moodTagline;
+  @override
+  String get moodDetailTooltip => overrides['moodDetailTooltip'] ?? base.moodDetailTooltip;
+  @override
+  String get moodHeroTitle => overrides['moodHeroTitle'] ?? base.moodHeroTitle;
+  @override
+  String get moodUpdatedJustNow => overrides['moodUpdatedJustNow'] ?? base.moodUpdatedJustNow;
+  @override
+  String get moodAffectOff => overrides['moodAffectOff'] ?? base.moodAffectOff;
+  @override
+  String get moodAffectPluginUnavailableBody =>
+      overrides['moodAffectPluginUnavailableBody'] ?? base.moodAffectPluginUnavailableBody;
+  @override
+  String get moodStickersPluginUnavailableBody =>
+      overrides['moodStickersPluginUnavailableBody'] ?? base.moodStickersPluginUnavailableBody;
+  @override
+  String get moodNoNewAppraisalTitle => overrides['moodNoNewAppraisalTitle'] ?? base.moodNoNewAppraisalTitle;
+  @override
+  String get moodNoNewAppraisalBody => overrides['moodNoNewAppraisalBody'] ?? base.moodNoNewAppraisalBody;
+  @override
+  String get moodEvaluatorOffState => overrides['moodEvaluatorOffState'] ?? base.moodEvaluatorOffState;
+  @override
+  String get moodEvaluatorOffTitle => overrides['moodEvaluatorOffTitle'] ?? base.moodEvaluatorOffTitle;
+  @override
+  String get moodEvaluatorOffBody => overrides['moodEvaluatorOffBody'] ?? base.moodEvaluatorOffBody;
+  @override
+  String get moodNoRecentCause => overrides['moodNoRecentCause'] ?? base.moodNoRecentCause;
+  @override
+  String get moodSettlesOverTime => overrides['moodSettlesOverTime'] ?? base.moodSettlesOverTime;
+  @override
+  String get moodValenceLabel => overrides['moodValenceLabel'] ?? base.moodValenceLabel;
+  @override
+  String get moodArousalLabel => overrides['moodArousalLabel'] ?? base.moodArousalLabel;
+  @override
+  String get moodEmotionsTitle => overrides['moodEmotionsTitle'] ?? base.moodEmotionsTitle;
+  @override
+  String get moodEmotionsCaption => overrides['moodEmotionsCaption'] ?? base.moodEmotionsCaption;
+  @override
+  String get moodEmotionsNote => overrides['moodEmotionsNote'] ?? base.moodEmotionsNote;
+  @override
+  String get moodEmotionsEmpty => overrides['moodEmotionsEmpty'] ?? base.moodEmotionsEmpty;
+  @override
+  String get moodTimelineTitle => overrides['moodTimelineTitle'] ?? base.moodTimelineTitle;
+  @override
+  String get moodRangeToday => overrides['moodRangeToday'] ?? base.moodRangeToday;
+  @override
+  String get moodRangeWeek => overrides['moodRangeWeek'] ?? base.moodRangeWeek;
+  @override
+  String get moodChartInfoToday => overrides['moodChartInfoToday'] ?? base.moodChartInfoToday;
+  @override
+  String get moodChartInfoWeek => overrides['moodChartInfoWeek'] ?? base.moodChartInfoWeek;
+  @override
+  String get moodChartFlat => overrides['moodChartFlat'] ?? base.moodChartFlat;
+  @override
+  String get moodChartEmptyToday => overrides['moodChartEmptyToday'] ?? base.moodChartEmptyToday;
+  @override
+  String get moodChartEmptyWeek => overrides['moodChartEmptyWeek'] ?? base.moodChartEmptyWeek;
+  @override
+  String get moodFactorsTitle => overrides['moodFactorsTitle'] ?? base.moodFactorsTitle;
+  @override
+  String get moodFactorsCaption => overrides['moodFactorsCaption'] ?? base.moodFactorsCaption;
+  @override
+  String get moodFactorsEmpty => overrides['moodFactorsEmpty'] ?? base.moodFactorsEmpty;
+  @override
+  String get moodSheetTitle => overrides['moodSheetTitle'] ?? base.moodSheetTitle;
+  @override
+  String get moodSheetBlurb => overrides['moodSheetBlurb'] ?? base.moodSheetBlurb;
+  @override
+  String get moodSheetMoodLabel => overrides['moodSheetMoodLabel'] ?? base.moodSheetMoodLabel;
+  @override
+  String get moodSheetValence => overrides['moodSheetValence'] ?? base.moodSheetValence;
+  @override
+  String get moodSheetArousal => overrides['moodSheetArousal'] ?? base.moodSheetArousal;
+  @override
+  String get moodSheetChangeMode => overrides['moodSheetChangeMode'] ?? base.moodSheetChangeMode;
+  @override
+  String get moodSheetHalfLife => overrides['moodSheetHalfLife'] ?? base.moodSheetHalfLife;
+  @override
+  String get moodSheetPrimaryLabel => overrides['moodSheetPrimaryLabel'] ?? base.moodSheetPrimaryLabel;
+  @override
+  String get moodSheetRecentCause => overrides['moodSheetRecentCause'] ?? base.moodSheetRecentCause;
+  @override
+  String get moodSheetSnapshot => overrides['moodSheetSnapshot'] ?? base.moodSheetSnapshot;
+  @override
+  String get moodSheetSnapshotValue => overrides['moodSheetSnapshotValue'] ?? base.moodSheetSnapshotValue;
+  @override
+  String get moodSheetRequestLabel => overrides['moodSheetRequestLabel'] ?? base.moodSheetRequestLabel;
+  @override
+  String get moodSheetRenderLine => overrides['moodSheetRenderLine'] ?? base.moodSheetRenderLine;
+  @override
+  String get moodSheetRenderLineMissing => overrides['moodSheetRenderLineMissing'] ?? base.moodSheetRenderLineMissing;
+  @override
+  String get moodSheetStateTime => overrides['moodSheetStateTime'] ?? base.moodSheetStateTime;
+  @override
+  String get moodSheetStateTimeMissing => overrides['moodSheetStateTimeMissing'] ?? base.moodSheetStateTimeMissing;
+  @override
+  String get moodSheetPrincipleTitle => overrides['moodSheetPrincipleTitle'] ?? base.moodSheetPrincipleTitle;
+  @override
+  String get moodSheetPrincipleBody => overrides['moodSheetPrincipleBody'] ?? base.moodSheetPrincipleBody;
+  @override
+  String get moodSheetClose => overrides['moodSheetClose'] ?? base.moodSheetClose;
+  @override
+  String get moodFooterNote => overrides['moodFooterNote'] ?? base.moodFooterNote;
+  @override
+  String get moodEngineMark => overrides['moodEngineMark'] ?? base.moodEngineMark;
+  @override
+  String get intimacyTitle => overrides['intimacyTitle'] ?? base.intimacyTitle;
+  @override
+  String get intimacySystem => overrides['intimacySystem'] ?? base.intimacySystem;
+  @override
+  String get intimacyNote => overrides['intimacyNote'] ?? base.intimacyNote;
+  @override
+  String get intimacyDetailTooltip => overrides['intimacyDetailTooltip'] ?? base.intimacyDetailTooltip;
+  @override
+  String get intimacyOffHint => overrides['intimacyOffHint'] ?? base.intimacyOffHint;
+  @override
+  String get intimacyPending => overrides['intimacyPending'] ?? base.intimacyPending;
+  @override
+  String get intimacyReadingsTitle => overrides['intimacyReadingsTitle'] ?? base.intimacyReadingsTitle;
+  @override
+  String get intimacyReadingsCaption => overrides['intimacyReadingsCaption'] ?? base.intimacyReadingsCaption;
+  @override
+  String get intimacyPhaseCalm => overrides['intimacyPhaseCalm'] ?? base.intimacyPhaseCalm;
+  @override
+  String get intimacyPhaseWarm => overrides['intimacyPhaseWarm'] ?? base.intimacyPhaseWarm;
+  @override
+  String get intimacyPhaseTense => overrides['intimacyPhaseTense'] ?? base.intimacyPhaseTense;
+  @override
+  String get intimacyPhaseEstrus => overrides['intimacyPhaseEstrus'] ?? base.intimacyPhaseEstrus;
+  @override
+  String get intimacyEstrusBadge => overrides['intimacyEstrusBadge'] ?? base.intimacyEstrusBadge;
+  @override
+  String get intimacyLevelLabel => overrides['intimacyLevelLabel'] ?? base.intimacyLevelLabel;
+  @override
+  String get intimacyLevelNote => overrides['intimacyLevelNote'] ?? base.intimacyLevelNote;
+  @override
+  String get intimacyNoData => overrides['intimacyNoData'] ?? base.intimacyNoData;
+  @override
+  String get intimacyCausesTitle => overrides['intimacyCausesTitle'] ?? base.intimacyCausesTitle;
+  @override
+  String get intimacyCausesCaption => overrides['intimacyCausesCaption'] ?? base.intimacyCausesCaption;
+  @override
+  String get intimacyCausesEmpty => overrides['intimacyCausesEmpty'] ?? base.intimacyCausesEmpty;
+  @override
+  String get intimacyHistoryTitle => overrides['intimacyHistoryTitle'] ?? base.intimacyHistoryTitle;
+  @override
+  String get intimacyHistoryEmpty => overrides['intimacyHistoryEmpty'] ?? base.intimacyHistoryEmpty;
+  @override
+  String get intimacyJustNow => overrides['intimacyJustNow'] ?? base.intimacyJustNow;
+  @override
+  String get intimacyOpenDetails => overrides['intimacyOpenDetails'] ?? base.intimacyOpenDetails;
+  @override
+  String get intimacySheetTitle => overrides['intimacySheetTitle'] ?? base.intimacySheetTitle;
+  @override
+  String get intimacySheetBlurb => overrides['intimacySheetBlurb'] ?? base.intimacySheetBlurb;
+  @override
+  String get intimacyLineLabel => overrides['intimacyLineLabel'] ?? base.intimacyLineLabel;
+  @override
+  String get intimacyRenderLineLabel => overrides['intimacyRenderLineLabel'] ?? base.intimacyRenderLineLabel;
+  @override
+  String get intimacyRenderLineMissing => overrides['intimacyRenderLineMissing'] ?? base.intimacyRenderLineMissing;
+  @override
+  String get intimacyLineEmpty => overrides['intimacyLineEmpty'] ?? base.intimacyLineEmpty;
+  @override
+  String get intimacyInvalidData => overrides['intimacyInvalidData'] ?? base.intimacyInvalidData;
+  @override
+  String get intimacyPageEyebrow => overrides['intimacyPageEyebrow'] ?? base.intimacyPageEyebrow;
+  @override
+  String get intimacyHeadingLead => overrides['intimacyHeadingLead'] ?? base.intimacyHeadingLead;
+  @override
+  String get intimacyHeadingAccent => overrides['intimacyHeadingAccent'] ?? base.intimacyHeadingAccent;
+  @override
+  String get intimacyHeadingTail => overrides['intimacyHeadingTail'] ?? base.intimacyHeadingTail;
+  @override
+  String get intimacyTagline => overrides['intimacyTagline'] ?? base.intimacyTagline;
+  @override
+  String get intimacyConnectionLive => overrides['intimacyConnectionLive'] ?? base.intimacyConnectionLive;
+  @override
+  String get intimacyConnectionLoading => overrides['intimacyConnectionLoading'] ?? base.intimacyConnectionLoading;
+  @override
+  String get intimacyConnectionError => overrides['intimacyConnectionError'] ?? base.intimacyConnectionError;
+  @override
+  String get intimacyConnectionOff => overrides['intimacyConnectionOff'] ?? base.intimacyConnectionOff;
+  @override
+  String get intimacySyncNote => overrides['intimacySyncNote'] ?? base.intimacySyncNote;
+  @override
+  String get intimacyReadingsSection => overrides['intimacyReadingsSection'] ?? base.intimacyReadingsSection;
+  @override
+  String get intimacyMetricFoot => overrides['intimacyMetricFoot'] ?? base.intimacyMetricFoot;
+  @override
+  String get intimacyScale => overrides['intimacyScale'] ?? base.intimacyScale;
+  @override
+  String get intimacyPhaseCardTitle => overrides['intimacyPhaseCardTitle'] ?? base.intimacyPhaseCardTitle;
+  @override
+  String get intimacyCurrentPhase => overrides['intimacyCurrentPhase'] ?? base.intimacyCurrentPhase;
+  @override
+  String get intimacyPhaseEstrusSuffix => overrides['intimacyPhaseEstrusSuffix'] ?? base.intimacyPhaseEstrusSuffix;
+  @override
+  String get intimacyPhaseCalmKicker => overrides['intimacyPhaseCalmKicker'] ?? base.intimacyPhaseCalmKicker;
+  @override
+  String get intimacyPhaseWarmKicker => overrides['intimacyPhaseWarmKicker'] ?? base.intimacyPhaseWarmKicker;
+  @override
+  String get intimacyPhaseTenseKicker => overrides['intimacyPhaseTenseKicker'] ?? base.intimacyPhaseTenseKicker;
+  @override
+  String get intimacyPhaseEstrusKicker => overrides['intimacyPhaseEstrusKicker'] ?? base.intimacyPhaseEstrusKicker;
+  @override
+  String get intimacyPhaseCalmSub => overrides['intimacyPhaseCalmSub'] ?? base.intimacyPhaseCalmSub;
+  @override
+  String get intimacyPhaseWarmSub => overrides['intimacyPhaseWarmSub'] ?? base.intimacyPhaseWarmSub;
+  @override
+  String get intimacyPhaseTenseSub => overrides['intimacyPhaseTenseSub'] ?? base.intimacyPhaseTenseSub;
+  @override
+  String get intimacyPhaseEstrusSub => overrides['intimacyPhaseEstrusSub'] ?? base.intimacyPhaseEstrusSub;
+  @override
+  String get intimacyAfterglow => overrides['intimacyAfterglow'] ?? base.intimacyAfterglow;
+  @override
+  String get intimacyLevelMeta => overrides['intimacyLevelMeta'] ?? base.intimacyLevelMeta;
+  @override
+  String get intimacyUpdatedMeta => overrides['intimacyUpdatedMeta'] ?? base.intimacyUpdatedMeta;
+  @override
+  String get intimacyNoUpdated => overrides['intimacyNoUpdated'] ?? base.intimacyNoUpdated;
+  @override
+  String get intimacyCausesHeading => overrides['intimacyCausesHeading'] ?? base.intimacyCausesHeading;
+  @override
+  String get intimacyCausesLimit => overrides['intimacyCausesLimit'] ?? base.intimacyCausesLimit;
+  @override
+  String get intimacyCausesEmptyHint => overrides['intimacyCausesEmptyHint'] ?? base.intimacyCausesEmptyHint;
+  @override
+  String get intimacyHistoryHeading => overrides['intimacyHistoryHeading'] ?? base.intimacyHistoryHeading;
+  @override
+  String get intimacyHistoryNote => overrides['intimacyHistoryNote'] ?? base.intimacyHistoryNote;
+  @override
+  String get intimacySettingsTooltip => overrides['intimacySettingsTooltip'] ?? base.intimacySettingsTooltip;
+  @override
+  String get intimacySettingsTitle => overrides['intimacySettingsTitle'] ?? base.intimacySettingsTitle;
+  @override
+  String get intimacyEnabledLabel => overrides['intimacyEnabledLabel'] ?? base.intimacyEnabledLabel;
+  @override
+  String get intimacyEnabledNote => overrides['intimacyEnabledNote'] ?? base.intimacyEnabledNote;
+  @override
+  String get intimacyMaxLevelNote => overrides['intimacyMaxLevelNote'] ?? base.intimacyMaxLevelNote;
+  @override
+  String get intimacyPrivateScope => overrides['intimacyPrivateScope'] ?? base.intimacyPrivateScope;
+  @override
+  String get intimacyPrivateScopeNote => overrides['intimacyPrivateScopeNote'] ?? base.intimacyPrivateScopeNote;
+  @override
+  String get intimacyPrivateOnlyPill => overrides['intimacyPrivateOnlyPill'] ?? base.intimacyPrivateOnlyPill;
+  @override
+  String get intimacySaveSettings => overrides['intimacySaveSettings'] ?? base.intimacySaveSettings;
+  @override
+  String get intimacySettingsSaved => overrides['intimacySettingsSaved'] ?? base.intimacySettingsSaved;
+  @override
+  String get intimacySettingsPending => overrides['intimacySettingsPending'] ?? base.intimacySettingsPending;
+  @override
+  String get intimacyClosedEyebrow => overrides['intimacyClosedEyebrow'] ?? base.intimacyClosedEyebrow;
+  @override
+  String get intimacyClosedTitle => overrides['intimacyClosedTitle'] ?? base.intimacyClosedTitle;
+  @override
+  String get intimacyClosedBody => overrides['intimacyClosedBody'] ?? base.intimacyClosedBody;
+  @override
+  String get intimacyClosedStatus => overrides['intimacyClosedStatus'] ?? base.intimacyClosedStatus;
+  @override
+  String get intimacyErrorUnsupportedTitle => overrides['intimacyErrorUnsupportedTitle'] ?? base.intimacyErrorUnsupportedTitle;
+  @override
+  String get intimacyErrorUnsupportedBody => overrides['intimacyErrorUnsupportedBody'] ?? base.intimacyErrorUnsupportedBody;
+  @override
+  String get intimacyErrorAuthTitle => overrides['intimacyErrorAuthTitle'] ?? base.intimacyErrorAuthTitle;
+  @override
+  String get intimacyErrorAuthBody => overrides['intimacyErrorAuthBody'] ?? base.intimacyErrorAuthBody;
+  @override
+  String get intimacyErrorInvalidTitle => overrides['intimacyErrorInvalidTitle'] ?? base.intimacyErrorInvalidTitle;
+  @override
+  String get intimacyErrorInvalidBody => overrides['intimacyErrorInvalidBody'] ?? base.intimacyErrorInvalidBody;
+  @override
+  String get intimacyErrorLoadTitle => overrides['intimacyErrorLoadTitle'] ?? base.intimacyErrorLoadTitle;
+  @override
+  String get intimacyErrorEyebrow => overrides['intimacyErrorEyebrow'] ?? base.intimacyErrorEyebrow;
+  @override
+  String get intimacyDetailsTooltip => overrides['intimacyDetailsTooltip'] ?? base.intimacyDetailsTooltip;
+  @override
+  String get intimacyFooterPrivate => overrides['intimacyFooterPrivate'] ?? base.intimacyFooterPrivate;
+  @override
+  String get intimacyFooterSync => overrides['intimacyFooterSync'] ?? base.intimacyFooterSync;
+  @override
+  String get logsTypeAffectAppraised => overrides['logsTypeAffectAppraised'] ?? base.logsTypeAffectAppraised;
+  @override
+  String get logsTypeStickerSent => overrides['logsTypeStickerSent'] ?? base.logsTypeStickerSent;
+  @override
+  String get logsTypeStickerSkipped => overrides['logsTypeStickerSkipped'] ?? base.logsTypeStickerSkipped;
+  @override
+  String get logsTypeStickerHarvested => overrides['logsTypeStickerHarvested'] ?? base.logsTypeStickerHarvested;
+  @override
+  String get logsTypeStickerTagged => overrides['logsTypeStickerTagged'] ?? base.logsTypeStickerTagged;
+  @override
+  String get logsTypeStickerReviewed => overrides['logsTypeStickerReviewed'] ?? base.logsTypeStickerReviewed;
+  @override
+  String get stickerTitle => overrides['stickerTitle'] ?? base.stickerTitle;
+  @override
+  String get stickerBlurb => overrides['stickerBlurb'] ?? base.stickerBlurb;
+  @override
+  String get stickerTabLibrary => overrides['stickerTabLibrary'] ?? base.stickerTabLibrary;
+  @override
+  String get stickerFilterAll => overrides['stickerFilterAll'] ?? base.stickerFilterAll;
+  @override
+  String get stickerTabTagging => overrides['stickerTabTagging'] ?? base.stickerTabTagging;
+  @override
+  String get stickerTabReview => overrides['stickerTabReview'] ?? base.stickerTabReview;
+  @override
+  String get stickerTabSettings => overrides['stickerTabSettings'] ?? base.stickerTabSettings;
+  @override
+  String get stickerTabEvents => overrides['stickerTabEvents'] ?? base.stickerTabEvents;
+  @override
+  String get stickerUpload => overrides['stickerUpload'] ?? base.stickerUpload;
+  @override
+  String get stickerUploadHint => overrides['stickerUploadHint'] ?? base.stickerUploadHint;
+  @override
+  String get stickerEnabled => overrides['stickerEnabled'] ?? base.stickerEnabled;
+  @override
+  String get stickerHarvestEnabled => overrides['stickerHarvestEnabled'] ?? base.stickerHarvestEnabled;
+  @override
+  String get stickerTaggingEnabled => overrides['stickerTaggingEnabled'] ?? base.stickerTaggingEnabled;
+  @override
+  String get stickerHarvestProbability => overrides['stickerHarvestProbability'] ?? base.stickerHarvestProbability;
+  @override
+  String get stickerActiveProbability => overrides['stickerActiveProbability'] ?? base.stickerActiveProbability;
+  @override
+  String get stickerActiveProbabilityHint => overrides['stickerActiveProbabilityHint'] ?? base.stickerActiveProbabilityHint;
+  @override
+  String get stickerCooldownSeconds => overrides['stickerCooldownSeconds'] ?? base.stickerCooldownSeconds;
+  @override
+  String get stickerCooldownSecondsHint => overrides['stickerCooldownSecondsHint'] ?? base.stickerCooldownSecondsHint;
+  @override
+  String get stickerSettingsHint => overrides['stickerSettingsHint'] ?? base.stickerSettingsHint;
+  @override
+  String get stickerLibraryHint => overrides['stickerLibraryHint'] ?? base.stickerLibraryHint;
+  @override
+  String get stickerTaggingHint => overrides['stickerTaggingHint'] ?? base.stickerTaggingHint;
+  @override
+  String get stickerReviewHint => overrides['stickerReviewHint'] ?? base.stickerReviewHint;
+  @override
+  String get stickerEventsHint => overrides['stickerEventsHint'] ?? base.stickerEventsHint;
+  @override
+  String get stickerEmpty => overrides['stickerEmpty'] ?? base.stickerEmpty;
+  @override
+  String get stickerEmptyHint => overrides['stickerEmptyHint'] ?? base.stickerEmptyHint;
+  @override
+  String get stickerInvalidData => overrides['stickerInvalidData'] ?? base.stickerInvalidData;
+  @override
+  String get stickerApprove => overrides['stickerApprove'] ?? base.stickerApprove;
+  @override
+  String get stickerReject => overrides['stickerReject'] ?? base.stickerReject;
+  @override
+  String get stickerRestore => overrides['stickerRestore'] ?? base.stickerRestore;
+  @override
+  String get stickerBlock => overrides['stickerBlock'] ?? base.stickerBlock;
+  @override
+  String get stickerDelete => overrides['stickerDelete'] ?? base.stickerDelete;
+  @override
+  String get stickerPurge => overrides['stickerPurge'] ?? base.stickerPurge;
+  @override
+  String get stickerEditTags => overrides['stickerEditTags'] ?? base.stickerEditTags;
+  @override
+  String get stickerBatchApprove => overrides['stickerBatchApprove'] ?? base.stickerBatchApprove;
+  @override
+  String get stickerBatchReject => overrides['stickerBatchReject'] ?? base.stickerBatchReject;
+  @override
+  String get stickerConfirmDeleteTitle => overrides['stickerConfirmDeleteTitle'] ?? base.stickerConfirmDeleteTitle;
+  @override
+  String get stickerConfirmDeleteBody => overrides['stickerConfirmDeleteBody'] ?? base.stickerConfirmDeleteBody;
+  @override
+  String get stickerConfirmPurgeBody => overrides['stickerConfirmPurgeBody'] ?? base.stickerConfirmPurgeBody;
+  @override
+  String get stickerSettingsSaved => overrides['stickerSettingsSaved'] ?? base.stickerSettingsSaved;
+  @override
+  String get stickerUploadDone => overrides['stickerUploadDone'] ?? base.stickerUploadDone;
+  @override
+  String get stickerNoEvents => overrides['stickerNoEvents'] ?? base.stickerNoEvents;
+  @override
+  String get stickerNoPending => overrides['stickerNoPending'] ?? base.stickerNoPending;
+  @override
+  String get stickerNoRejected => overrides['stickerNoRejected'] ?? base.stickerNoRejected;
+  @override
+  String get stickerNoMatches => overrides['stickerNoMatches'] ?? base.stickerNoMatches;
+  @override
+  String get stickerIntensityLabel => overrides['stickerIntensityLabel'] ?? base.stickerIntensityLabel;
+  @override
+  String get stickerConfidence => overrides['stickerConfidence'] ?? base.stickerConfidence;
+  @override
+  String get navSubagents => overrides['navSubagents'] ?? base.navSubagents;
+  @override
+  String get subagentsEyebrow => overrides['subagentsEyebrow'] ?? base.subagentsEyebrow;
+  @override
+  String get subagentsHeading => overrides['subagentsHeading'] ?? base.subagentsHeading;
+  @override
+  String get subagentsTagline => overrides['subagentsTagline'] ?? base.subagentsTagline;
+  @override
+  String get subagentsSystem => overrides['subagentsSystem'] ?? base.subagentsSystem;
+  @override
+  String get subagentsDisabledTitle => overrides['subagentsDisabledTitle'] ?? base.subagentsDisabledTitle;
+  @override
+  String get subagentsDisabledBody => overrides['subagentsDisabledBody'] ?? base.subagentsDisabledBody;
+  @override
+  String get subagentsRestartNote => overrides['subagentsRestartNote'] ?? base.subagentsRestartNote;
+  @override
+  String get subagentsProfilesTitle => overrides['subagentsProfilesTitle'] ?? base.subagentsProfilesTitle;
+  @override
+  String get subagentsProfilesCaption => overrides['subagentsProfilesCaption'] ?? base.subagentsProfilesCaption;
+  @override
+  String get subagentsProfilesDisabled => overrides['subagentsProfilesDisabled'] ?? base.subagentsProfilesDisabled;
+  @override
+  String get subagentsSessionsTitle => overrides['subagentsSessionsTitle'] ?? base.subagentsSessionsTitle;
+  @override
+  String get subagentsActiveTab => overrides['subagentsActiveTab'] ?? base.subagentsActiveTab;
+  @override
+  String get subagentsArchivedTab => overrides['subagentsArchivedTab'] ?? base.subagentsArchivedTab;
+  @override
+  String get subagentsEmptyTitle => overrides['subagentsEmptyTitle'] ?? base.subagentsEmptyTitle;
+  @override
+  String get subagentsEmptyBody => overrides['subagentsEmptyBody'] ?? base.subagentsEmptyBody;
+  @override
+  String get subagentsArchivedEmptyTitle => overrides['subagentsArchivedEmptyTitle'] ?? base.subagentsArchivedEmptyTitle;
+  @override
+  String get subagentsArchivedEmptyBody => overrides['subagentsArchivedEmptyBody'] ?? base.subagentsArchivedEmptyBody;
+  @override
+  String get subagentsDetailTitle => overrides['subagentsDetailTitle'] ?? base.subagentsDetailTitle;
+  @override
+  String get subagentsDetailEmpty => overrides['subagentsDetailEmpty'] ?? base.subagentsDetailEmpty;
+  @override
+  String get subagentsReportTitle => overrides['subagentsReportTitle'] ?? base.subagentsReportTitle;
+  @override
+  String get subagentsNoReport => overrides['subagentsNoReport'] ?? base.subagentsNoReport;
+  @override
+  String get subagentsTimelineTitle => overrides['subagentsTimelineTitle'] ?? base.subagentsTimelineTitle;
+  @override
+  String get subagentsTimelineEmpty => overrides['subagentsTimelineEmpty'] ?? base.subagentsTimelineEmpty;
+  @override
+  String get subagentsMessageHint => overrides['subagentsMessageHint'] ?? base.subagentsMessageHint;
+  @override
+  String get subagentsMessageBlocked => overrides['subagentsMessageBlocked'] ?? base.subagentsMessageBlocked;
+  @override
+  String get subagentsSend => overrides['subagentsSend'] ?? base.subagentsSend;
+  @override
+  String get subagentsResume => overrides['subagentsResume'] ?? base.subagentsResume;
+  @override
+  String get subagentsCancelTitle => overrides['subagentsCancelTitle'] ?? base.subagentsCancelTitle;
+  @override
+  String get subagentsResumeTitle => overrides['subagentsResumeTitle'] ?? base.subagentsResumeTitle;
+  @override
+  String get subagentsSafetyNote => overrides['subagentsSafetyNote'] ?? base.subagentsSafetyNote;
+  @override
+  String get subagentsProfileAvailable => overrides['subagentsProfileAvailable'] ?? base.subagentsProfileAvailable;
+  @override
+  String get subagentsProfileLocked => overrides['subagentsProfileLocked'] ?? base.subagentsProfileLocked;
+  @override
+  String get subagentsProfileReady => overrides['subagentsProfileReady'] ?? base.subagentsProfileReady;
+  @override
+  String get subagentsProfileNeedsInstall => overrides['subagentsProfileNeedsInstall'] ?? base.subagentsProfileNeedsInstall;
+  @override
+  String get subagentsProfileAvailableHint => overrides['subagentsProfileAvailableHint'] ?? base.subagentsProfileAvailableHint;
+  @override
+  String get subagentsProfileLockedHint => overrides['subagentsProfileLockedHint'] ?? base.subagentsProfileLockedHint;
+  @override
+  String get subagentsProfileSkills => overrides['subagentsProfileSkills'] ?? base.subagentsProfileSkills;
+  @override
+  String get subagentsProfileMcp => overrides['subagentsProfileMcp'] ?? base.subagentsProfileMcp;
+  @override
+  String get subagentsProfileMissing => overrides['subagentsProfileMissing'] ?? base.subagentsProfileMissing;
+  @override
+  String get subagentsProfileCollapse => overrides['subagentsProfileCollapse'] ?? base.subagentsProfileCollapse;
+  @override
+  String get subagentsProfileVerify => overrides['subagentsProfileVerify'] ?? base.subagentsProfileVerify;
+  @override
+  String get navMood => overrides['navMood'] ?? base.navMood;
+  @override
+  String get navPlugins => overrides['navPlugins'] ?? base.navPlugins;
+  @override
+  String get chatAttachTooltip => overrides['chatAttachTooltip'] ?? base.chatAttachTooltip;
+  @override
+  String get chatAttachUploading => overrides['chatAttachUploading'] ?? base.chatAttachUploading;
+  @override
+  String get chatAttachRemoveTooltip => overrides['chatAttachRemoveTooltip'] ?? base.chatAttachRemoveTooltip;
+  @override
+  String get chatAttachPreviewTitle => overrides['chatAttachPreviewTitle'] ?? base.chatAttachPreviewTitle;
+  @override
+  String get chatStopTooltip => overrides['chatStopTooltip'] ?? base.chatStopTooltip;
+  @override
+  String get chatStoppingLabel => overrides['chatStoppingLabel'] ?? base.chatStoppingLabel;
+  @override
+  String get chatStoppedNotice => overrides['chatStoppedNotice'] ?? base.chatStoppedNotice;
+  @override
+  String get chatModelDegradedTitle => overrides['chatModelDegradedTitle'] ?? base.chatModelDegradedTitle;
+  @override
+  String get chatModelRestoredNotice => overrides['chatModelRestoredNotice'] ?? base.chatModelRestoredNotice;
+  @override
+  String get chatEngineLabelAgy => overrides['chatEngineLabelAgy'] ?? base.chatEngineLabelAgy;
+  @override
+  String get chatEngineLabelNative => overrides['chatEngineLabelNative'] ?? base.chatEngineLabelNative;
+  @override
+  String get chatPresenceEnteredTitle => overrides['chatPresenceEnteredTitle'] ?? base.chatPresenceEnteredTitle;
+  @override
+  String get chatPresenceLeftTitle => overrides['chatPresenceLeftTitle'] ?? base.chatPresenceLeftTitle;
+  @override
+  String get settingsEngineTitle => overrides['settingsEngineTitle'] ?? base.settingsEngineTitle;
+  @override
+  String get settingsEngineSubtitle => overrides['settingsEngineSubtitle'] ?? base.settingsEngineSubtitle;
+  @override
+  String get settingsEngineOptionAgy => overrides['settingsEngineOptionAgy'] ?? base.settingsEngineOptionAgy;
+  @override
+  String get settingsEngineOptionNative => overrides['settingsEngineOptionNative'] ?? base.settingsEngineOptionNative;
+  @override
+  String get settingsEngineOptionAgyDesc => overrides['settingsEngineOptionAgyDesc'] ?? base.settingsEngineOptionAgyDesc;
+  @override
+  String get settingsEngineOptionNativeDesc => overrides['settingsEngineOptionNativeDesc'] ?? base.settingsEngineOptionNativeDesc;
+  @override
+  String get settingsEngineBoundaryNote => overrides['settingsEngineBoundaryNote'] ?? base.settingsEngineBoundaryNote;
+  @override
+  String get settingsEngineConfirmTitle => overrides['settingsEngineConfirmTitle'] ?? base.settingsEngineConfirmTitle;
+  @override
+  String get settingsEngineConfirmAction => overrides['settingsEngineConfirmAction'] ?? base.settingsEngineConfirmAction;
+  @override
+  String get extPluginReviewRoutesLabel => overrides['extPluginReviewRoutesLabel'] ?? base.extPluginReviewRoutesLabel;
+  @override
+  String get extPluginReviewCommandsLabel => overrides['extPluginReviewCommandsLabel'] ?? base.extPluginReviewCommandsLabel;
+  @override
+  String get extPluginReviewPermissionsLabel => overrides['extPluginReviewPermissionsLabel'] ?? base.extPluginReviewPermissionsLabel;
+  @override
+  String get extPluginReviewNetAllowLabel => overrides['extPluginReviewNetAllowLabel'] ?? base.extPluginReviewNetAllowLabel;
+  @override
+  String get extPluginReviewHooksLabel => overrides['extPluginReviewHooksLabel'] ?? base.extPluginReviewHooksLabel;
+  @override
+  String get extPluginReviewRuntimeLabel => overrides['extPluginReviewRuntimeLabel'] ?? base.extPluginReviewRuntimeLabel;
+  @override
+  String get extPluginReviewNone => overrides['extPluginReviewNone'] ?? base.extPluginReviewNone;
+  @override
+  String get extPluginReload => overrides['extPluginReload'] ?? base.extPluginReload;
+  @override
+  String get extPluginReloading => overrides['extPluginReloading'] ?? base.extPluginReloading;
+  @override
+  String get extPluginReloadTooltip => overrides['extPluginReloadTooltip'] ?? base.extPluginReloadTooltip;
+  @override
+  String ingressDeleteBody(String name) => base.ingressDeleteBody(name);
+  @override
+  String ingressOperationFailed(String reason) => base.ingressOperationFailed(reason);
+  @override
+  String extPluginUninstallTitle(String id) => base.extPluginUninstallTitle(id);
+  @override
+  String extPluginUninstalledToast(String id) => base.extPluginUninstalledToast(id);
+  @override
+  String extPluginReloadedToast(String id) => base.extPluginReloadedToast(id);
+  @override
+  String extPluginReloadRestartToast(String id) => base.extPluginReloadRestartToast(id);
+  @override
+  String stickersLoadFailed(String error) => base.stickersLoadFailed(error);
+  @override
+  String affectSaved(bool enabled, bool applied) => base.affectSaved(enabled, applied);
+  @override
+  String affectSaveFailed(String reason) => base.affectSaveFailed(reason);
+  @override
+  String affectLoadFailed(String reason) => base.affectLoadFailed(reason);
+  @override
+  String affectReason(String code) => base.affectReason(code);
+  @override
+  String moodUpdatedMinutesAgo(int minutes) => base.moodUpdatedMinutesAgo(minutes);
+  @override
+  String moodState(String key) => base.moodState(key);
+  @override
+  String moodHeadline(String key) => base.moodHeadline(key);
+  @override
+  String moodDescription(String key) => base.moodDescription(key);
+  @override
+  String moodRecentCause(String cause) => base.moodRecentCause(cause);
+  @override
+  String moodValenceWord(String key) => base.moodValenceWord(key);
+  @override
+  String moodArousalWord(String key) => base.moodArousalWord(key);
+  @override
+  String moodArousalValue(int percent) => base.moodArousalValue(percent);
+  @override
+  String moodEmotion(String key) => base.moodEmotion(key);
+  @override
+  String moodChartDelta(bool up, String value) => base.moodChartDelta(up, value);
+  @override
+  String moodSource(String code) => base.moodSource(code);
+  @override
+  String moodFactorMeta(String time, String source) => base.moodFactorMeta(time, source);
+  @override
+  String moodFactorEffect(String emotion, String strength) => base.moodFactorEffect(emotion, strength);
+  @override
+  String intimacyMetric(String key) => base.intimacyMetric(key);
+  @override
+  String intimacyLevel(String key) => base.intimacyLevel(key);
+  @override
+  String intimacyLevelValue(String level) => base.intimacyLevelValue(level);
+  @override
+  String intimacyCauseLabel(String label) => base.intimacyCauseLabel(label);
+  @override
+  String intimacyMinutesAgo(int minutes) => base.intimacyMinutesAgo(minutes);
+  @override
+  String intimacyHoursAgo(int hours) => base.intimacyHoursAgo(hours);
+  @override
+  String intimacyDaysAgo(int days) => base.intimacyDaysAgo(days);
+  @override
+  String intimacyCoolingDown(int minutes) => base.intimacyCoolingDown(minutes);
+  @override
+  String intimacyLastStopAt(String time) => base.intimacyLastStopAt(time);
+  @override
+  String intimacyLoadFailed(String reason) => base.intimacyLoadFailed(reason);
+  @override
+  String intimacySaved(bool enabled, bool applied) => base.intimacySaved(enabled, applied);
+  @override
+  String intimacyLevelSaved(String level, bool applied) => base.intimacyLevelSaved(level, applied);
+  @override
+  String intimacySaveFailed(String reason) => base.intimacySaveFailed(reason);
+  @override
+  String intimacyMetricEn(String key) => base.intimacyMetricEn(key);
+  @override
+  String intimacyStrength(int value) => base.intimacyStrength(value);
+  @override
+  String intimacyHistoryCount(int count) => base.intimacyHistoryCount(count);
+  @override
+  String logsAffectSummary(String reason, String emotion, String strength) => base.logsAffectSummary(reason, emotion, strength);
+  @override
+  String logsStickerSentSummary(String source, String tag, String position, int candidates,) => base.logsStickerSentSummary(source, tag, position, candidates, );
+  @override
+  String logsStickerTaggedSummary(List<String> tags, String confidence) => base.logsStickerTaggedSummary(tags, confidence);
+  @override
+  String logsStickerSource(String source) => base.logsStickerSource(source);
+  @override
+  String logsStickerPosition(String position) => base.logsStickerPosition(position);
+  @override
+  String logsStickerHarvestResult(String result) => base.logsStickerHarvestResult(result);
+  @override
+  String logsStickerReviewAction(String action) => base.logsStickerReviewAction(action);
+  @override
+  String stickerStats(int approved, int pending, int sent) => base.stickerStats(approved, pending, sent);
+  @override
+  String stickerSource(String source) => base.stickerSource(source);
+  @override
+  String stickerIntensity(String intensity) => base.stickerIntensity(intensity);
+  @override
+  String stickerStatus(String status) => base.stickerStatus(status);
+  @override
+  String stickerUseCount(int count) => base.stickerUseCount(count);
+  @override
+  String stickerActionFailed(String reason) => base.stickerActionFailed(reason);
+  @override
+  String stickerBatchDone(int count) => base.stickerBatchDone(count);
+  @override
+  String subagentsProfileMore(int count) => base.subagentsProfileMore(count);
+  @override
+  String subagentsProfileMeta(int tools, String workspace, String lane) => base.subagentsProfileMeta(tools, workspace, lane);
+  @override
+  String subagentsWorkspace(String key) => base.subagentsWorkspace(key);
+  @override
+  String subagentsLane(String key) => base.subagentsLane(key);
+  @override
+  String subagentsStatus(String status) => base.subagentsStatus(status);
+  @override
+  String subagentsField(String key) => base.subagentsField(key);
+  @override
+  String subagentsEventTitle(String type) => base.subagentsEventTitle(type);
+  @override
+  String subagentsReason(String key) => base.subagentsReason(key);
+  @override
+  String subagentsLoadFailed(String reason) => base.subagentsLoadFailed(reason);
+  @override
+  String subagentsProfilesLoadFailed(String reason) => base.subagentsProfilesLoadFailed(reason);
+  @override
+  String subagentsDetailLoadFailed(String reason) => base.subagentsDetailLoadFailed(reason);
+  @override
+  String subagentsTimelineLoadFailed(String reason) => base.subagentsTimelineLoadFailed(reason);
+  @override
+  String subagentsMessageSent() => base.subagentsMessageSent();
+  @override
+  String subagentsMessageFailed(String reason) => base.subagentsMessageFailed(reason);
+  @override
+  String subagentsCancelBody(String agentId) => base.subagentsCancelBody(agentId);
+  @override
+  String subagentsResumeBody(String agentId) => base.subagentsResumeBody(agentId);
+  @override
+  String subagentsCancelDone() => base.subagentsCancelDone();
+  @override
+  String subagentsResumeDone() => base.subagentsResumeDone();
+  @override
+  String subagentsActionFailed(String reason) => base.subagentsActionFailed(reason);
+  @override
+  String subagentsToggleSaved(bool enabled, bool restartRequired) => base.subagentsToggleSaved(enabled, restartRequired);
+  @override
+  String subagentsToggleFailed(String reason) => base.subagentsToggleFailed(reason);
+  @override
+  String chatAttachFailed(String reason) => base.chatAttachFailed(reason);
+  @override
+  String chatAttachTooMany(int max) => base.chatAttachTooMany(max);
+  @override
+  String chatStopFailed(String reason) => base.chatStopFailed(reason);
+  @override
+  String chatModelDegradedDetail(String from, String to) => base.chatModelDegradedDetail(from, to);
+  @override
+  String chatEngineTooltip(String mode) => base.chatEngineTooltip(mode);
+  @override
+  String chatPresenceEnteredBody(String channel) => base.chatPresenceEnteredBody(channel);
+  @override
+  String chatPresenceLeftBody(String channel) => base.chatPresenceLeftBody(channel);
+  @override
+  String settingsEnginePendingNote(String target) => base.settingsEnginePendingNote(target);
+  @override
+  String settingsEngineConfirmBody(String target) => base.settingsEngineConfirmBody(target);
+  @override
+  String settingsEngineSwitchedToast(String target) => base.settingsEngineSwitchedToast(target);
+  @override
+  String settingsEngineSwitchFailed(String reason) => base.settingsEngineSwitchFailed(reason);
 }

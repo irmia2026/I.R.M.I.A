@@ -20,6 +20,7 @@ import '../theme.dart';
 import '../theme/design_tokens.dart';
 import '../ui_kit.dart';
 import '../ui_state.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 import 'plugins_panel.dart';
 
@@ -155,6 +156,7 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
   /// 正在整组开/关的工具组 id（一行在忙时其余开关暂不可点，避免连点出一串并发写）
   String? busyGroup;
   bool pluginBusy = false;
+  String? reloadingPluginId;
 
   /// 本机忽略集的**兜底副本**：服务端 `skills-ignored.json` 是唯一真相源，
   /// 这份只在响应里还没有 `ignored` 字段（旧服务端）时用，保证界面不因字段缺失而错分三段。
@@ -270,23 +272,37 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
 
   Future<void> _pluginCommand(String command, String id, String contentHash) => _runPluginAction(() async {
     final s = IrmiaStrings.read(context);
+    final isReload = command == 'plugin-reload';
+    if (isReload && mounted) setState(() => reloadingPluginId = id);
     try {
-      await widget.state.api.post(
+      final res = await widget.state.api.post(
         '/api/commands/$command',
-        {'id': id, 'contentHash': contentHash},
+        isReload ? {'id': id} : {'id': id, 'contentHash': contentHash},
         confirm: command,
       );
       if (mounted) {
-        _toast(
-          command == 'plugin-confirm'
-              ? s.extPluginConfirmedToast(id)
-              : s.extPluginRestartToast(command == 'plugin-enable' ? s.extPluginEnable : s.extPluginDisable, id),
-          kind: ToastKind.success,
-        );
+        if (isReload) {
+          final needsRestart = res is Map && (res['restartRequired'] == true || res['applyError'] != null);
+          _toast(
+            needsRestart ? s.extPluginReloadRestartToast(id) : s.extPluginReloadedToast(id),
+            kind: needsRestart ? ToastKind.info : ToastKind.success,
+          );
+        } else {
+          _toast(
+            command == 'plugin-confirm'
+                ? s.extPluginConfirmedToast(id)
+                : command == 'plugin-uninstall'
+                    ? s.extPluginUninstalledToast(id)
+                    : s.extPluginRestartToast(command == 'plugin-enable' ? s.extPluginEnable : s.extPluginDisable, id),
+            kind: ToastKind.success,
+          );
+        }
       }
       await load('plugins', silent: true);
     } catch (err) {
       if (mounted) _toast(s.extPluginFailed(_clip('$err', 120)), kind: ToastKind.error);
+    } finally {
+      if (isReload && mounted) setState(() => reloadingPluginId = null);
     }
   });
 
@@ -334,31 +350,34 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
   @override
   Widget build(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PageHeader(title: s.navExtensions, subtitle: s.extPageSubtitle),
-        _progressLine(_sectionLoading),
-        Expanded(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // 宽窗：左列表 + 右详情并排；窄窗：一次只摆一个视图
-              if (constraints.maxWidth >= _wideBreakpoint) {
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SizedBox(width: _sidebarWidth, child: _listPane(context, narrow: false)),
-                    Container(width: 1, color: scheme.outlineVariant),
-                    Expanded(child: _detailPane(context, narrow: false)),
-                  ],
-                );
-              }
-              return narrowDetail ? _detailPane(context, narrow: true) : _listPane(context, narrow: true);
-            },
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeader(title: s.navExtensions, subtitle: s.extPageSubtitle),
+          _progressLine(_sectionLoading),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // 宽窗：左列表 + 右详情并排；窄窗：一次只摆一个视图
+                if (constraints.maxWidth >= _wideBreakpoint) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(width: _sidebarWidth, child: _listPane(context, narrow: false)),
+                      Container(width: 1, color: mood.edge),
+                      Expanded(child: _detailPane(context, narrow: false)),
+                    ],
+                  );
+                }
+                return narrowDetail ? _detailPane(context, narrow: true) : _listPane(context, narrow: true);
+              },
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -485,6 +504,7 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
         'plugins' => PluginsPanel(
             view: data['plugins']!,
             busy: pluginBusy,
+            reloadingId: reloadingPluginId,
             onInstall: _installPlugin,
             onCommand: _pluginCommand,
           ),

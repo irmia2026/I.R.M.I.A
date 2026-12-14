@@ -1,7 +1,7 @@
 {
   "apiVersion": 2,
   "id": "linre-presence",
-  "version": "0.2.2",
+  "version": "0.4.0",
   "engine": {
     "irmia": ">=0.1.0-beta.14"
   },
@@ -10,7 +10,24 @@
       "skills"
     ],
     "mcp": "mcp.json",
-    "tools": "tools.json"
+    "tools": "tools.json",
+    "adapters": [
+      {
+        "worker": "adapter-worker.mjs",
+        "apiVersion": 2,
+        "capabilities": [
+          "ui.api"
+        ]
+      }
+    ],
+    "views": [
+      {
+        "id": "presence",
+        "title": "在场频道",
+        "icon": "chat",
+        "subtitle": "当前停留 QQ 窗口、Hook 增量推送与连续沉默离场设置"
+      }
+    ]
   },
   "permissions": []
 }

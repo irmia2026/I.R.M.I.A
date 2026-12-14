@@ -313,7 +313,7 @@ test('② 内容指纹：键序无关；但 `disabled` / 三属性 / 两格覆�
   // 键序无关对 connectionKey 同样成立（否则重新保存一次 env 就会假重连）
   assert.equal(
     mcpEntryConnectionKey(base),
-    mcpEntryConnectionKey({ desc: undefined, env: { B: '2', A: '1' }, args: ['a.js'], command: 'node', name: 'x' }),
+    mcpEntryConnectionKey({ env: { B: '2', A: '1' }, args: ['a.js'], command: 'node', name: 'x' }),
     '键序不算变化（connectionKey 也按同一把尺子）',
   );
 });

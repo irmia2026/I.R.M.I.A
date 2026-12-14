@@ -43,7 +43,7 @@ import {
   mcpToolName, parseCimProcessTable, parseMcpServers, parsePsProcessTable, resolveRssSampler,
   resolveToolAttributes, rssSampleEnvOverride, singleProcessMcpRssSampler, sumProcessTree,
   type McpProcess, type McpProcessSpawner, type McpRssSampler, type McpServerEntry,
-  type McpServerStartedData, type McpServerStoppedData,
+  type McpServerStartedData, type McpServerStoppedData, type McpToolsSourceInfo,
 } from '../src/mcp/client.ts';
 import { readBlob } from '../src/state/blob-store.ts';
 import { executeToolCalls } from '../src/tools/executor.ts';
@@ -967,7 +967,7 @@ test('A① 清单落盘缓存：真拉一次后落盘；空闲回收后命中缓
   assert.equal(h.stopped()[0]?.reason, 'idle-reclaim');
 
   // 再看一次清单：命中缓存 —— 不起进程（没有第二次 initialize）、来源如实标成 cache
-  let source: { source: string; ageMs: number; fetchedAtMs: number | null; mayBeStale: boolean } | null = null;
+  let source = null as McpToolsSourceInfo | null;
   const tools = await h.pool.listTools('fake', {
     onSource: (info) => { source = info; },
   });
@@ -995,7 +995,7 @@ test('A① 缓存失效：配置指纹变了 ⇒ 不命中；启动失败 ⇒ �
   writeFileSync(cachePath, JSON.stringify(tampered), 'utf8');
   // 先把活连接收掉：这条测的是"缓存那一档"，活连接优先级更高（它的判据在另一条用例里）
   await h.pool.shutdown();
-  let source: { source: string } | null = null;
+  let source = null as McpToolsSourceInfo | null;
   const empty = await h.pool.listTools('fake', { onSource: (info) => { source = info; } });
   assert.deepEqual(empty, [], '指纹对不上 = 没有可用缓存');
   assert.equal(source?.source, 'none', '来源如实标成"既没连着也没有缓存"');
@@ -1688,7 +1688,7 @@ test('B⑥ "只是列清单"这条路不会顺手拉起 server：status / 无缓
 
   // ② 无缓存 + requireConnected 缺省：返回空 + 来源 none，**仍然不起进程**
   for (const name of ['a', 'b', 'c']) {
-    let source: { source: string } | null = null;
+    let source = null as McpToolsSourceInfo | null;
     const tools = await pool.listTools(name, { onSource: (info) => { source = info; } });
     assert.deepEqual(tools, []);
     assert.equal(source?.source, 'none', '"没有清单来源"与"它一件工具都没有"是两句话');

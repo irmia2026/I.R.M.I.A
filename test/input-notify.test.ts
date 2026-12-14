@@ -204,7 +204,7 @@ test('接线：群里跳过 —— 判据在通道自己手里（接线层不写
     sendInputNotify: async (chatType, chatId, options) => {
       asked.push({ chatType, chatId, ...(options?.msgId === undefined ? {} : { msgId: options.msgId }) });
       return chatType === 'c2c'
-        ? { ok: true, messageId: 'SENT' }
+        ? { ok: true, messageId: 'SENT', passive: options?.msgId !== undefined }
         : { ok: false, skipped: true, reason: '官方只有单聊支持"正在输入"' };
     },
   };

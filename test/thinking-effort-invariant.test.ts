@@ -441,7 +441,7 @@ async function driveHeavyZeroByteRetry(t: TestContext): Promise<DsRequest[]> {
   ]);
   await runTurn({
     ...harness.depsOf(model.ds),
-    modelRetry: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0, failoverAfterAttempts: 50 },
+    modelRetry: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
   }, [wake]);
   return model.requests;
 }

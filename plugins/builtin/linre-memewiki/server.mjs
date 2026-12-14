@@ -1,11 +1,11 @@
-import { readConfig } from './lib/config.mjs';
 import { createMemeDb } from './lib/db.mjs';
 import { resolvePluginDataDir } from './lib/paths.mjs';
 import { submitFeedback } from './lib/sync.mjs';
 
-const PROTOCOL_VERSION = '2025-06-18';
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const pluginDataDir = resolvePluginDataDir();
-const db = createMemeDb({ pluginDataDir });
+const db = createMemeDb({ pluginDataDir, lazyAutomaton: true });
 
 const USAGE_RULES = [
   '【接梗规则】',
@@ -107,8 +107,6 @@ async function handleFeedbackMeme(args) {
   if (!title || !content) {
     return textResult('缺少必填参数 title 或 content。', true);
   }
-  const cfg = readConfig(pluginDataDir);
-  void cfg;
   const res = await submitFeedback({
     db,
     pluginDataDir,
@@ -136,24 +134,44 @@ async function callTool(name, args) {
 }
 
 function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  try {
+    process.stdout.write(`${JSON.stringify(message)}\n`);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'EPIPE') {
+      db.close();
+      process.exit(0);
+    }
+    throw err;
+  }
 }
 
 async function handle(message) {
-  if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return;
+  if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+    if (message && typeof message === 'object' && message.id !== undefined) {
+      send({ jsonrpc: '2.0', id: message.id, error: { code: -32600, message: 'Invalid Request' } });
+    }
+    return;
+  }
   if (message.method === 'initialize') {
+    const reqVersion = typeof message.params?.protocolVersion === 'string' ? message.params.protocolVersion : '';
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(reqVersion) ? reqVersion : DEFAULT_PROTOCOL_VERSION;
     send({
       jsonrpc: '2.0',
       id: message.id,
       result: {
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'linre-memewiki', version: '0.1.0' },
+        serverInfo: { name: 'linre-memewiki', version: '0.2.0' },
       },
     });
     return;
   }
   if (message.method === 'notifications/initialized' || message.method === 'notifications/cancelled') return;
+  if (message.id === undefined) return;
+  if (message.method === 'ping') {
+    send({ jsonrpc: '2.0', id: message.id, result: {} });
+    return;
+  }
   if (message.method === 'tools/list') {
     send({ jsonrpc: '2.0', id: message.id, result: { tools: TOOLS } });
     return;
@@ -172,10 +190,19 @@ async function handle(message) {
     }
     return;
   }
-  if (message.id !== undefined) {
-    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
-  }
+  send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
 }
+
+process.stdout.on('error', (err) => {
+  if (err && typeof err === 'object' && err.code === 'EPIPE') {
+    db.close();
+    process.exit(0);
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  process.stderr.write(`linre-memewiki unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}\n`);
+});
 
 let input = '';
 process.stdin.setEncoding('utf8');
@@ -187,14 +214,18 @@ process.stdin.on('data', (chunk) => {
     input = input.slice(newline + 1);
     if (line === '') continue;
     try {
-      void handle(JSON.parse(line));
+      void handle(JSON.parse(line)).catch((error) => {
+        process.stderr.write(`MCP handler error: ${error instanceof Error ? error.message : String(error)}\n`);
+      });
     } catch (error) {
-      process.stderr.write(`invalid MCP message: ${error instanceof Error ? error.message : String(error)}\n`);
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${error instanceof Error ? error.message : String(error)}` } });
     }
   }
 });
 
-process.stdin.on('end', () => {
+const shutdown = () => {
   db.close();
   process.exit(0);
-});
+};
+process.stdin.on('end', shutdown);
+process.stdin.on('close', shutdown);

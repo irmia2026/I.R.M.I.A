@@ -52,7 +52,7 @@ import { EventLog } from '../src/log/event-log.ts';
 import type { AppEvent, ModelLane, Projection, TurnEndReason } from '../src/log/types.ts';
 import { defaultVisibility } from '../src/log/types.ts';
 import type { DsClient, DsOutputItem, DsRequest, DsResponse, DsStreamResult, DsUsage } from '../src/model/ds-client.ts';
-import { INSTRUCTION_RULES, NOW_LAYER_BANNER, TURN_BLOCK_BANNER, render, RENDER_VERSION } from '../src/model/render.ts';
+import { INSTRUCTION_RULES, NOW_LAYER_BANNER, TURN_BLOCK_BANNER, inputContentText, render, RENDER_VERSION } from '../src/model/render.ts';
 import type { RenderedRequest, RenderPersona, TurnBlockFacts } from '../src/model/render.ts';
 import { ensurePersonaSeeds, loadPersona, type PersonaAssets } from '../src/persona/loader.ts';
 import { deriveRequest, runTurn, type AgentLoopPersona } from '../src/runtime/agent-loop.ts';
@@ -64,6 +64,7 @@ import { createAdminTools } from '../src/tools/admin.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
 import { makeSeededRandom, Heartbeat, type HeartbeatFiring } from '../src/wake/heartbeat.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
+import { isMessageItem, type MessageInputItem } from './helpers/render-assert.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 // ──────────────────────────────── 常量与事件工厂 ────────────────────────────────
@@ -467,6 +468,7 @@ describe('M5-1 人格连续性：压缩 / 崩溃恢复后的首个 turn', () => 
       // v29/B2：状态由**宿主编成固定块**递进来（渲染层不自己从 persona 取——那是运行期的装配责任）。
       // 重放走的是同一条路：replay 从人格资产 + `memory/selected` 重建这一份（runtime/replay.ts）。
       turnBlock: { state: PERSONA.state, relationship: null },
+      channelRender: null,
     });
 
     // ① 人格常驻层在最前，且顺序 IDENTITY → CONSTITUTION → STYLE
@@ -513,13 +515,13 @@ describe('M5-1 人格连续性：压缩 / 崩溃恢复后的首个 turn', () => 
     //    新的是"这条输入在请求里恰好出现一次、是全卷最后一条 user、且它就排在固定块前面那一格"。
     //    最后那一条是 v31 挪动它的全部意义：下一轮它作为历史出现时是同一个位置、同一串字节。
     const wakeItems = request.input.filter(
-      (item): item is { type: string; role: string; content: string } =>
-        (item as { role?: string }).role === 'user'
-        && typeof (item as { content?: unknown }).content === 'string'
-        && ((item as { content: string }).content.includes('压缩完接着干')),
+      (item): item is MessageInputItem =>
+        isMessageItem(item)
+        && item.role === 'user'
+        && inputContentText(item.content).includes('压缩完接着干'),
     );
     assert.equal(wakeItems.length, 1, '本轮新输入在请求里恰好出现一次（不重复渲染）');
-    const lastUser = request.input.filter(item => (item as { role?: string }).role === 'user').at(-1);
+    const lastUser = request.input.filter((item): item is MessageInputItem => isMessageItem(item) && item.role === 'user').at(-1);
     assert.equal(lastUser, wakeItems[0], '它是全卷最后一条 user（历史都在它前面）');
     const wakeIndex = request.input.indexOf(wakeItems[0]!);
     assert.equal(wakeIndex, blockIndex - 1, '它就排在固定块前面那一格（v31 的顺序）');

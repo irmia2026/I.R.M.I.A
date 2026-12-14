@@ -5,9 +5,10 @@
 part of 'logs_page.dart';
 
 /// 事件摘要：与 web/pages/logs.js 的 summarize 同一张表
-String _summary(Map<String, dynamic> ev) {
+String _summary(AppStrings s, Map<String, dynamic> ev) {
   final d = _map(ev['data']);
-  switch (_str(ev['type'])) {
+  final type = _str(ev['type']);
+  switch (type) {
     case 'tool/call':
       return '${d['name'] ?? '工具'}(${_brief(d['arguments'])})';
     case 'tool/result':
@@ -56,9 +57,93 @@ String _summary(Map<String, dynamic> ev) {
       return '接管旧实例 pid ${d['previousPid'] ?? ''}';
     case 'model/degraded':
       return '${d['lane'] ?? ''} 降级：${_brief(d['reason'], 50)}';
+    case 'affect/appraised':
+    case 'plugin/linre-affect/appraised':
+      return _affectSummary(s, d);
+    case 'sticker/sent':
+    case 'plugin/linre-stickers/sent': {
+      final candidates = d['candidates'] is List ? (d['candidates'] as List).length : 0;
+      return s.logsStickerSentSummary(
+        s.logsStickerSource(_str(d['source'])),
+        _str(d['tag']),
+        s.logsStickerPosition(_str(d['position'])),
+        candidates,
+      );
+    }
+    case 'sticker/skipped':
+    case 'plugin/linre-stickers/skipped':
+      final reason = _str(d['reason']);
+      return reason.isEmpty ? type : _brief(reason, 80);
+    case 'sticker/harvested':
+    case 'plugin/linre-stickers/harvested':
+      final result = _str(d['result']);
+      return result.isEmpty ? type : s.logsStickerHarvestResult(result);
+    case 'sticker/tagged':
+    case 'plugin/linre-stickers/tagged': {
+      final tags = (d['tags'] is List ? (d['tags'] as List) : const <Object?>[])
+          .map((tag) => '$tag')
+          .toList();
+      final confidence = d['confidence'] is num ? (d['confidence'] as num).toDouble() : null;
+      return s.logsStickerTaggedSummary(tags, confidence?.toStringAsFixed(2) ?? '—');
+    }
+    case 'sticker/reviewed':
+    case 'plugin/linre-stickers/reviewed':
+      return s.logsStickerReviewAction(_str(d['action']));
+    case 'presence/entered':
+      return s.chatPresenceEnteredBody(_presenceChannel(d));
+    case 'presence/left':
+      return s.chatPresenceLeftBody(_presenceChannel(d));
     default:
+      if (type.startsWith('plugin/linre-affect/')) {
+        if (d['impulse'] is Map || d['emotions'] is Map) return _affectSummary(s, d);
+        return _brief(d, 90);
+      }
+      if (type.startsWith('plugin/linre-stickers/')) {
+        if (_str(d['action']).isNotEmpty) return s.logsStickerReviewAction(_str(d['action']));
+        if (_str(d['result']).isNotEmpty) return s.logsStickerHarvestResult(_str(d['result']));
+        if (_str(d['reason']).isNotEmpty) return _brief(d['reason'], 80);
+        return _brief(d, 90);
+      }
       return _brief(d, 90);
   }
+}
+
+String _affectSummary(AppStrings s, Map<String, dynamic> d) {
+  final source = _map(d['impulse']).isNotEmpty ? _map(d['impulse']) : _map(d['emotions']);
+  final (dominant, strength) = _dominantImpulse(source);
+  final reasonCode = _str(d['reasonCode']).isNotEmpty ? _str(d['reasonCode']) : _str(d['reason']);
+  return s.logsAffectSummary(
+    s.affectReason(reasonCode),
+    s.moodEmotion(dominant),
+    strength.toStringAsFixed(2),
+  );
+}
+
+String _presenceChannel(Map<String, dynamic> d) {
+  for (final key in const ['channel', 'name', 'sid', 'chatId']) {
+    final v = _str(d[key]).trim();
+    if (v.isNotEmpty) return v;
+  }
+  return '—';
+}
+
+/// 评价事件里的冲动向量 → (主导情绪, 强度)。同时兼容本地九维与上游六维情绪键；
+/// 只读事件里的原始向量，不重算公式。
+(String, double) _dominantImpulse(Map<String, dynamic> impulse) {
+  if (impulse.isEmpty) return ('joy', 0.0);
+  var best = '';
+  var value = -1.0;
+  for (final entry in impulse.entries) {
+    final raw = entry.value;
+    if (raw is! num) continue;
+    final current = raw.toDouble();
+    if (current > value) {
+      value = current;
+      best = entry.key;
+    }
+  }
+  if (best.isEmpty) return ('joy', 0.0);
+  return (best, value < 0 ? 0 : value);
 }
 
 /// lane 大数字卡：进度条走「该 lane 今日消耗 / 日层硬上限」，软线由 softRatio 标出
@@ -153,7 +238,9 @@ class _TypeMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = IrmiaStrings.of(context);
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return PopupMenuButton<void>(
       tooltip: '按类型过滤',
       itemBuilder: (context) => [
@@ -176,9 +263,9 @@ class _TypeMenu extends StatelessWidget {
                     color: picked.contains(type) ? scheme.primary : scheme.onSurfaceVariant,
                   ),
                   const SizedBox(width: 8),
-                  // 显示名走 `_typeLabels`（logs_widgets.dart：人话名字表），
+                  // 显示名走 `_typeLabels` / `_typeLabel`（logs_widgets.dart：人话名字表），
                   // 勾选与过滤用的仍然是**事件类型**本身——服务端只按 type 过滤，见那张表的注释
-                  Text(_typeLabels[type] ?? type,
+                  Text(_typeLabels[type] ?? _typeLabel(s, type),
                       style: _mono(11.5, picked.contains(type) ? scheme.primary : scheme.onSurface)),
                 ],
               ),
@@ -190,18 +277,18 @@ class _TypeMenu extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         decoration: BoxDecoration(
-          color: scheme.surface,
-          border: Border.all(color: scheme.outlineVariant),
+          color: mood.card,
+          border: Border.all(color: mood.edge),
           borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.filter_list_rounded, size: 15, color: scheme.onSurfaceVariant),
+            Icon(Icons.filter_list_rounded, size: 15, color: mood.muted),
             const SizedBox(width: 6),
             Text(picked.isEmpty ? '类型：全部' : '类型：${picked.length} 个', style: const TextStyle(fontSize: 12.5)),
             const SizedBox(width: 2),
-            Icon(Icons.expand_more_rounded, size: 16, color: scheme.onSurfaceVariant),
+            Icon(Icons.expand_more_rounded, size: 16, color: mood.muted),
           ],
         ),
       ),
@@ -219,7 +306,9 @@ class _EventRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = IrmiaStrings.of(context);
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final type = _str(ev['type']);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -230,15 +319,15 @@ class _EventRow extends StatelessWidget {
             padding: const EdgeInsets.symmetric(vertical: 9),
             child: Row(
               children: [
-                SizedBox(width: 66, child: Text(_hms(ev['ts']?.toString()), style: _mono(11.5, scheme.onSurfaceVariant))),
-                _Badge(type, tone: _typeTone(context, type)),
+                SizedBox(width: 66, child: Text(_hms(ev['ts']?.toString()), style: _mono(11.5, mood.muted))),
+                _Badge(_typeLabel(s, type), tone: _typeTone(context, type)),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(_summary(ev),
-                      maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                  child: Text(_summary(s, ev),
+                      maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: mood.ink)),
                 ),
                 Icon(open ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                    size: 16, color: scheme.onSurfaceVariant),
+                    size: 16, color: mood.muted),
               ],
             ),
           ),
@@ -248,8 +337,9 @@ class _EventRow extends StatelessWidget {
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: scheme.surfaceContainer,
+              color: mood.chipBg,
               borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+              border: Border.all(color: mood.edge),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -278,7 +368,7 @@ class _EventRow extends StatelessWidget {
               ],
             ),
           ),
-        Divider(height: 1, color: scheme.outlineVariant),
+        Divider(height: 1, color: mood.edge),
       ],
     );
   }

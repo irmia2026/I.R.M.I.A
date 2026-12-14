@@ -107,7 +107,12 @@ function consumed(args: {
       ? { context: args.context }
       : (args.renderVersion === undefined && args.headHash === undefined
         ? {}
-        : { context: contextOf({ renderVersion: args.renderVersion, headHash: args.headHash }) })),
+        : {
+          context: contextOf({
+            ...(args.renderVersion === undefined ? {} : { renderVersion: args.renderVersion }),
+            ...(args.headHash === undefined ? {} : { headHash: args.headHash }),
+          }),
+        })),
   }, 'internal', args.ts);
 }
 
@@ -121,9 +126,15 @@ function contextOf(args: {
   renderVersion?: string;
   headHash?: string;
   instructions?: { tokens: number; hash: string };
-  tools?: { tokens: number; hash: string };
+  tools?: { tokens: number; hash: string; count?: number };
   memory?: { tokens: number; hash: string };
-  history?: { tokens: number; hash: string; items?: number; headHash?: string; headItems?: ContextSectionFact[] };
+  history?: {
+    tokens: number;
+    hash: string;
+    items?: number;
+    headHash?: string;
+    headItems?: Array<Omit<ContextSectionFact, 'bytes'> & { bytes?: number }>;
+  };
   state?: { tokens: number; hash: string };
   now?: { tokens: number; hash: string };
   wake?: { tokens: number; hash: string };
@@ -134,14 +145,25 @@ function contextOf(args: {
   return {
     renderVersion: args.renderVersion ?? '74',
     instructions: args.instructions ?? { tokens: 1, hash: 'i' },
-    tools: args.tools ?? { tokens: 1, hash: 't', count: 1 },
+    tools: args.tools === undefined
+      ? { tokens: 1, hash: 't', count: 1 }
+      : { tokens: args.tools.tokens, hash: args.tools.hash, count: args.tools.count ?? 1 },
     memory: args.memory ?? { tokens: 1, hash: 'm' },
     history: {
       tokens: history.tokens,
       hash: history.hash,
       items: history.items ?? 1,
       headHash: history.headHash ?? (args.headHash ?? 'head-a'),
-      ...(history.headItems === undefined ? {} : { headItems: history.headItems }),
+      ...(history.headItems === undefined
+        ? {}
+        : {
+          headItems: history.headItems.map((item) => ({
+            name: item.name,
+            tokens: item.tokens,
+            bytes: item.bytes ?? item.tokens * 4,
+            hash: item.hash,
+          })),
+        }),
     },
     ...(args.state === undefined ? {} : { state: args.state }),
     now: args.now ?? { tokens: 1, hash: 'n' },

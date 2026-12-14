@@ -136,6 +136,11 @@ async function makeHarness(t: TestContext, reply = '好。', budget: Partial<App
   const base = defaultConfig(dir);
   const config: AppConfig = {
     ...base,
+    channels: {
+      ...base.channels,
+      debounce: { ...base.channels.debounce, enabled: false },
+      qqOfficial: { ...base.channels.qqOfficial, groupBatchMinutes: 0 },
+    },
     budget: { ...base.budget, ...budget },
     persona: { ...base.persona, compactionThresholdTokens: NEVER_REACHED_THRESHOLD },
     alerts: { ...base.alerts, rateLimitMin: 30 },

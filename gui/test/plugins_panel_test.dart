@@ -41,6 +41,9 @@ Map<String, dynamic> plugin(
   String hash = 'abc123def456',
   bool requiresRestart = false,
   List<String> permissions = const ['filesystem.read'],
+  List<String> net = const [],
+  Map<String, dynamic>? runtime,
+  Map<String, dynamic>? audit,
   List<String> problems = const [],
   Map<String, dynamic>? circuit,
 }) =>
@@ -58,6 +61,9 @@ Map<String, dynamic> plugin(
           'permissions': permissions,
         },
       },
+      if (net.isNotEmpty) 'net': net,
+      if (runtime != null) 'runtime': runtime,
+      if (audit != null) 'audit': audit,
       'state': state,
       'problems': problems,
       'requiresRestart': requiresRestart,
@@ -155,27 +161,66 @@ void main() {
     expect(find.textContaining('待审核'), findsWidgets);
   });
 
-  testWidgets('untrusted review shows identity, contributions and permissions before confirm', (tester) async {
+  testWidgets('untrusted review shows identity, contributions, audit facts and permissions before confirm', (tester) async {
     final api = await pumpPanel(tester, plugins: {
-      'items': [plugin('untrusted')],
+      'items': [
+        plugin(
+          'untrusted',
+          net: const ['api.example.com'],
+          runtime: const {'type': 'node', 'state': 'running', 'pid': 4242},
+          audit: const {
+            'permissions': ['filesystem.read'],
+            'routes': [
+              {'path': '/api/demo', 'match': 'exact', 'methods': ['GET', 'POST']},
+            ],
+            'commands': [
+              {'name': 'demo-run', 'method': 'POST', 'confirm': 'demo-run'},
+            ],
+            'hooks': 'hooks.json',
+          },
+        ),
+      ],
     });
     expect(find.text('demo'), findsOneWidget);
     expect(find.textContaining('1.2.3', findRichText: true), findsWidgets);
     expect(find.textContaining('abc123def456', findRichText: true), findsWidgets);
     expect(find.text('Skills 2 · Hooks 1 · MCP 1'), findsOneWidget);
     expect(find.textContaining('filesystem.read'), findsOneWidget);
+    expect(find.textContaining('api.example.com'), findsOneWidget);
+    expect(find.textContaining('node · running · pid 4242'), findsOneWidget);
+    expect(find.textContaining('GET/POST /api/demo'), findsOneWidget);
     expect(find.byKey(const ValueKey('plugin-enable-demo')), findsNothing);
     expect(find.byKey(const ValueKey('plugin-disable-demo')), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('plugin-review-demo')));
     await tester.pump();
+    expect(find.byKey(const ValueKey('plugin-review-checklist')), findsOneWidget);
     expect(find.textContaining('可信代码'), findsOneWidget);
+    expect(find.textContaining('GET/POST /api/demo', findRichText: true), findsWidgets);
+    expect(find.textContaining('POST demo-run', findRichText: true), findsWidgets);
+    expect(find.textContaining('api.example.com', findRichText: true), findsWidgets);
+    expect(find.textContaining('hooks.json', findRichText: true), findsWidgets);
+    expect(find.textContaining('node · running · pid 4242', findRichText: true), findsWidgets);
     await tester.tap(find.byKey(const ValueKey('plugin-review-confirm')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(api.posts.single.path, '/api/commands/plugin-confirm');
     expect(api.posts.single.body, {'id': 'demo', 'contentHash': 'abc123def456'});
     expect(api.posts.single.confirm, 'plugin-confirm');
+  });
+
+  testWidgets('uninstall sends plugin-uninstall command after confirmation', (tester) async {
+    final api = await pumpPanel(tester, plugins: {
+      'items': [plugin('disabled')],
+    });
+    await tester.tap(find.byKey(const ValueKey('plugin-uninstall-demo')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('plugin-action-confirm')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.posts.single.path, '/api/commands/plugin-uninstall');
+    expect(api.posts.single.body, {'id': 'demo', 'contentHash': 'abc123def456'});
+    expect(api.posts.single.confirm, 'plugin-uninstall');
   });
 
   testWidgets('invalid shows problems and offers no trust or lifecycle action', (tester) async {
@@ -269,6 +314,78 @@ void main() {
     expect(api.posts, hasLength(1));
   });
 
+  testWidgets('reload button hot-reloads plugin, disables while pending, and refreshes routes', (tester) async {
+    final api = await pumpPanel(tester, plugins: {
+      'items': [plugin('enabled', id: 'demo', hash: 'oldhash111')],
+    });
+    expect(find.textContaining('oldhash111', findRichText: true), findsWidgets);
+    expect(find.textContaining('核心路由（routes）: 无'), findsOneWidget);
+
+    api.postPending = Completer<dynamic>();
+    final reloadBtn = find.byKey(const ValueKey('plugin-reload-demo'));
+    expect(reloadBtn, findsOneWidget);
+    expect(find.descendant(of: reloadBtn, matching: find.byIcon(Icons.refresh_rounded)), findsOneWidget);
+
+    await tester.tap(reloadBtn);
+    await tester.pump();
+
+    // 重载中显示紧凑 loading、文案切换为「重载中…」且按钮禁用防连点
+    expect(find.descendant(of: reloadBtn, matching: find.byType(CircularProgressIndicator)), findsOneWidget);
+    expect(find.text('重载中…'), findsOneWidget);
+    await tester.tap(reloadBtn, warnIfMissed: false);
+    await tester.pump();
+    expect(api.posts, hasLength(1));
+    expect(api.posts.single.path, '/api/commands/plugin-reload');
+    expect(api.posts.single.body, {'id': 'demo'});
+    expect(api.posts.single.confirm, 'plugin-reload');
+
+    // 模拟后端重载完成并更新了新哈希与核心路由
+    api.routes['/api/plugins'] = {
+      'items': [
+        plugin(
+          'enabled',
+          id: 'demo',
+          hash: 'newhash999',
+          audit: const {
+            'permissions': ['filesystem.read'],
+            'routes': [
+              {'path': '/api/demo/hot', 'match': 'exact', 'methods': ['GET']},
+            ],
+          },
+        ),
+      ],
+    };
+    api.postPending!.complete({'ok': true, 'reloaded': true, 'restartRequired': false});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.textContaining('已热重载插件 demo'), findsOneWidget);
+    expect(find.textContaining('newhash999', findRichText: true), findsWidgets);
+    expect(find.textContaining('GET /api/demo/hot'), findsOneWidget);
+    expect(find.descendant(of: reloadBtn, matching: find.byIcon(Icons.refresh_rounded)), findsOneWidget);
+  });
+
+  testWidgets('reload shows restart toast when hot apply falls back to restart', (tester) async {
+    final api = await pumpPanel(tester, plugins: {
+      'items': [plugin('enabled', id: 'demo')],
+    });
+    api.postReplies['/api/commands/plugin-reload'] = {
+      'ok': true,
+      'reloaded': true,
+      'restartRequired': true,
+      'applyError': 'route busy',
+    };
+
+    await tester.tap(find.byKey(const ValueKey('plugin-reload-demo')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(api.posts.single.path, '/api/commands/plugin-reload');
+    expect(api.posts.single.body, {'id': 'demo'});
+    expect(api.posts.single.confirm, 'plugin-reload');
+    expect(find.textContaining('热应用未完成，重启后生效'), findsOneWidget);
+  });
+
   testWidgets('narrow layout keeps Plugins in the existing list-to-detail flow', (tester) async {
     await pumpPanel(tester, narrow: true);
     expect(find.byKey(const ValueKey('plugins-empty')), findsOneWidget);
@@ -276,5 +393,24 @@ void main() {
     await tester.pump();
     expect(find.byKey(const ValueKey('ext-item-plugins')), findsOneWidget);
     expect(find.byKey(const ValueKey('plugins-empty')), findsNothing);
+  });
+
+  testWidgets('card action buttons share exact height and vertical centerline', (tester) async {
+    await pumpPanel(tester, plugins: {
+      'items': [plugin('enabled', id: 'demo')],
+    });
+    final reloadFinder = find.byKey(const ValueKey('plugin-reload-demo'));
+    final reloadButton = tester.widget<TextButton>(reloadFinder);
+    expect(reloadButton.style?.side?.resolve(const {}), isNull);
+    expect(reloadButton.style?.backgroundColor?.resolve(const {}), isNull);
+
+    final reloadRect = tester.getRect(reloadFinder);
+    final uninstallRect = tester.getRect(find.byKey(const ValueKey('plugin-uninstall-demo')));
+    final disableRect = tester.getRect(find.byKey(const ValueKey('plugin-disable-demo')));
+
+    expect(reloadRect.height, closeTo(uninstallRect.height, 0.5));
+    expect(reloadRect.height, closeTo(disableRect.height, 0.5));
+    expect(reloadRect.center.dy, closeTo(uninstallRect.center.dy, 0.5));
+    expect(reloadRect.center.dy, closeTo(disableRect.center.dy, 0.5));
   });
 }

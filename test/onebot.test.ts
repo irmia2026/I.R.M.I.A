@@ -30,10 +30,11 @@ import {
   ONEBOT_CHANNEL_NAME, ONEBOT_PERMANENT_RETCODES,
   ONEBOT_REPLY_SCHEME, OneBotChannel, OneBotEndpointMemo, buildConnectUrl, classifyRetcode,
   createOneBotReplyPoster,
-  heartbeatToReadTimeoutMs, mapEventToWakeChannel, maskAccessToken, mentionsSelf, oneBotIdOf,
+  heartbeatToReadTimeoutMs, mapEventToWakeChannel, maskAccessToken, mentionsSelf, noticeDataOf, oneBotIdOf,
   parseCqMessage, parseReplyUrl, replyUrlOf, stripCqCodes, toSegments, unescapeCqText,
   type OneBotChannelOptions,
 } from '../src/channel/onebot.ts';
+import { noticeLineText } from '../src/channel/self-identity.ts';
 import { OPCODE, parseFrame } from '../src/channel/ws-client.ts';
 import {
   DEFAULT_ONEBOT_ACCESS_TOKEN_ENV as CONFIG_ONEBOT_TOKEN_ENV,
@@ -827,11 +828,14 @@ describe('onebot：正向 ws 链路（假 NapCat）', () => {
   test('sendText：本机文件的 CQ 媒体在线上变成 base64://（协议端看不到我们的盘）', async (t) => {    const dir = mkdtempSync(join(tmpdir(), 'irmia-cq-send-'));
     t.after(() => { rmSync(dir, { recursive: true, force: true }); });
     const path = join(dir, 'sticker.png');
-    const bytes = Buffer.from('PNGDATA-贴纸');
+    const bytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('PNGDATA-贴纸'),
+    ]);
     writeFileSync(path, bytes);
 
     const cat = await startFakeNapCat(t);
-    const { channel } = startChannel(cat);
+    const { channel } = startChannel(cat, { allowedMediaRoots: [dir] });
     t.after(() => { channel.stop(); });
     await waitConnected(channel);
 
@@ -1391,5 +1395,182 @@ describe('onebot：端点重读（协议端配置晚于本进程物化）', () =
       '凭据还是配置/环境里那份',
     );
     assert.equal(channel.linkView().target.includes('from-config-or-env'), false, '状态里 token 必须打码');
+  });
+});
+
+describe('noticeDataOf：notify/poke 发起者与被戳目标映射', () => {
+  test('群聊戳一戳：user_id 为 actorId，数字型 target_id 为 targetId 且进 detail', () => {
+    const parsed = noticeDataOf(
+      {
+        post_type: 'notice',
+        notice_type: 'notify',
+        sub_type: 'poke',
+        group_id: 1082285662,
+        user_id: 3891958380,
+        target_id: 2875966782,
+        self_id: 2875966782,
+      },
+      { selfId: '2875966782' },
+    );
+    assert.ok(parsed !== null);
+    assert.equal(parsed.chatType, 'group');
+    assert.equal(parsed.chatId, '1082285662');
+    assert.equal(parsed.actorId, '3891958380');
+    assert.equal(parsed.targetId, '2875966782');
+    assert.equal(parsed.detail?.['target_id'], '2875966782');
+
+    const line = noticeLineText(
+      parsed,
+      (id) => (id === '3891958380' ? 'Berry' : ''),
+      new Set(['2875966782']),
+    );
+    assert.equal(line, '[Berry 戳了戳 我]');
+  });
+
+  test('私聊戳一戳：chatId 归属对方会话，actorId/targetId 方向不颠倒', () => {
+    const parsed = noticeDataOf(
+      {
+        post_type: 'notice',
+        notice_type: 'notify',
+        sub_type: 'poke',
+        user_id: 3652971137,
+        target_id: 2875966782,
+        self_id: 2875966782,
+      },
+      { selfId: '2875966782' },
+    );
+    assert.ok(parsed !== null);
+    assert.equal(parsed.chatType, 'c2c');
+    assert.equal(parsed.chatId, '3652971137');
+    assert.equal(parsed.actorId, '3652971137');
+    assert.equal(parsed.targetId, '2875966782');
+
+    const line = noticeLineText(
+      parsed,
+      (id) => (id === '3652971137' ? 'owner' : ''),
+      new Set(['2875966782']),
+    );
+    assert.equal(line, '[owner 戳了戳 我]');
+  });
+
+  test('私聊机器人自己戳对方且无 friend_id：chatId 归属对方 target_id', () => {
+    const parsed = noticeDataOf(
+      {
+        post_type: 'notice',
+        notice_type: 'notify',
+        sub_type: 'poke',
+        user_id: 2875966782,
+        target_id: 3652971137,
+        self_id: 2875966782,
+      },
+      { selfId: '2875966782' },
+    );
+    assert.ok(parsed !== null);
+    assert.equal(parsed.chatType, 'c2c');
+    assert.equal(parsed.chatId, '3652971137');
+    assert.equal(parsed.actorId, '2875966782');
+    assert.equal(parsed.targetId, '3652971137');
+
+    const line = noticeLineText(
+      parsed,
+      (id) => (id === '3652971137' ? 'owner' : ''),
+      new Set(['2875966782']),
+    );
+    assert.equal(line, '[我 戳了戳 owner]');
+
+    // 事件缺失 self_id 时依赖 context.selfId 同样归属对方 target_id
+    const fromContextSelf = noticeDataOf(
+      {
+        post_type: 'notice',
+        notice_type: 'notify',
+        sub_type: 'poke',
+        user_id: 2875966782,
+        target_id: 3652971137,
+      },
+      { selfId: '2875966782' },
+    );
+    assert.ok(fromContextSelf !== null);
+    assert.equal(fromContextSelf.chatId, '3652971137');
+  });
+
+  test('非 poke 通知（如 group_increase / group_recall）保持原映射不变', () => {
+    const recall = noticeDataOf({
+      post_type: 'notice',
+      notice_type: 'group_recall',
+      group_id: 1072448930,
+      user_id: 725315374,
+      operator_id: 810937409,
+      message_id: 123456,
+    });
+    assert.ok(recall !== null);
+    assert.equal(recall.actorId, '810937409');
+    assert.equal(recall.targetId, '725315374');
+  });
+});
+
+describe('noticeDataOf：request 事件（好友/加群申请）保留 flag 与 comment', () => {
+  test('post_type=request + request_type=friend 映射为 c2c notice 并保留 flag/comment', () => {
+    const parsed = noticeDataOf(
+      {
+        post_type: 'request',
+        request_type: 'friend',
+        self_id: 1018168937,
+        user_id: 3891958380,
+        comment: '我是Berry',
+        flag: '1796983454813',
+      },
+      { selfId: '1018168937' },
+    );
+    assert.ok(parsed !== null);
+    assert.equal(parsed.chatType, 'c2c');
+    assert.equal(parsed.chatId, '3891958380');
+    assert.equal(parsed.noticeType, 'request');
+    assert.equal(parsed.subType, 'friend');
+    assert.equal(parsed.actorId, '3891958380');
+    assert.equal(parsed.detail?.['flag'], '1796983454813');
+    assert.equal(parsed.detail?.['comment'], '我是Berry');
+
+    const line = noticeLineText(
+      parsed,
+      (id) => (id === '3891958380' ? 'Berry' : ''),
+      new Set(['1018168937']),
+    );
+    assert.equal(line, '[Berry 请求加为好友（备注：我是Berry · flag=1796983454813）]');
+  });
+
+  test('post_type=request + request_type=group 保留数字 flag 与 sub_type(invite)', () => {
+    const parsed = noticeDataOf({
+      post_type: 'request',
+      request_type: 'group',
+      sub_type: 'invite',
+      self_id: 1018168937,
+      group_id: 1082285662,
+      user_id: 3652971137,
+      flag: 987654321,
+    });
+    assert.ok(parsed !== null);
+    assert.equal(parsed.chatType, 'group');
+    assert.equal(parsed.chatId, '1082285662');
+    assert.equal(parsed.noticeType, 'request');
+    assert.equal(parsed.subType, 'group');
+    assert.equal(parsed.actorId, '3652971137');
+    assert.equal(parsed.detail?.['flag'], '987654321');
+    assert.equal(parsed.detail?.['sub_type'], 'invite');
+
+    const line = noticeLineText(
+      parsed,
+      (id) => (id === '3652971137' ? '妈' : ''),
+      new Set(['1018168937']),
+    );
+    assert.equal(line, '[妈 邀请我加入群聊（flag=987654321）]');
+  });
+
+  test('post_type=request 但缺少 request_type 时返回 null', () => {
+    const bad = noticeDataOf({
+      post_type: 'request',
+      user_id: 3891958380,
+      flag: 'abc',
+    });
+    assert.equal(bad, null);
   });
 });

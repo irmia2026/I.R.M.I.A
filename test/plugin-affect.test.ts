@@ -14,6 +14,7 @@ import {
   emptyState,
   normalizeAppraisal,
   renderLine,
+  type EmotionDimensions,
 } from '../plugins/builtin/linre-affect/lib/emotion.mjs';
 import { TRUST_WEIGHTS, triageEvent } from '../plugins/builtin/linre-affect/lib/triage.mjs';
 
@@ -199,7 +200,7 @@ test('情绪插件：自然定性提示行渲染、持久化重载衰减与 UI �
     assert.ok(actionsBlock?.items?.some((a) => a.action === 'step_decay'));
 
     const stateDoc = await supervisor.request('linre-affect', 'ui/handle', { path: '/state' }) as {
-      dimensions: Record<string, number>;
+      dimensions: EmotionDimensions;
       blocks: unknown[];
     };
     assert.ok(stateDoc.dimensions.anger > 0.2);
@@ -208,7 +209,7 @@ test('情绪插件：自然定性提示行渲染、持久化重载衰减与 UI �
     const beforeStep = stateDoc.dimensions.anger;
     const stepRes = await supervisor.request('linre-affect', 'ui/invoke', { action: 'step_decay' }) as { ok: boolean };
     assert.equal(stepRes.ok, true);
-    const afterStep = await supervisor.request('linre-affect', 'ui/handle', { path: '/state' }) as { dimensions: Record<string, number> };
+    const afterStep = await supervisor.request('linre-affect', 'ui/handle', { path: '/state' }) as { dimensions: EmotionDimensions };
     assert.ok(afterStep.dimensions.anger < beforeStep);
 
     const resetRes = await supervisor.request('linre-affect', 'ui/invoke', { action: 'reset_baseline' }) as { ok: boolean };
@@ -223,7 +224,7 @@ test('情绪插件：自然定性提示行渲染、持久化重载衰减与 UI �
   }
 
   const saved = JSON.parse(readFileSync(join(dataDir, 'state.json'), 'utf8')) as {
-    state: { atMs: number; dimensions: Record<string, number> };
+    state: { atMs: number; dimensions: EmotionDimensions };
   };
   saved.state.dimensions.joy = 0.95;
   saved.state.atMs = Date.now() - 90 * 60_000;
@@ -241,7 +242,7 @@ test('情绪插件：自然定性提示行渲染、持久化重载衰减与 UI �
     }]);
     await secondRun.supervisor.request('linre-affect', 'adapter/init', { config: { dataDir } });
     const reloaded = await secondRun.supervisor.request('linre-affect', 'ui/handle', { path: '/state' }) as {
-      dimensions: Record<string, number>;
+      dimensions: EmotionDimensions;
     };
     assert.ok(reloaded.dimensions.joy < 0.5 && reloaded.dimensions.joy > BASELINE.joy);
   } finally {
@@ -279,7 +280,7 @@ test('情绪插件：非主人 channel/message 触发 unwelcome_advance 边界�
     assert.match(rendered.text, /保持冷淡|越界搭讪/);
     assert.match(rendered.text, /恼|生气|火大/);
     const stateDoc = await supervisor.request('linre-affect', 'ui/handle', { path: '/state' }) as {
-      dimensions: Record<string, number>;
+      dimensions: EmotionDimensions;
     };
     assert.ok(stateDoc.dimensions.joy <= 0.05);
     assert.ok(stateDoc.dimensions.longing <= 0.05);

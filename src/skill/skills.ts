@@ -702,6 +702,8 @@ export class SkillManager {
    */
   locate(name: string): { dir: string; relDir: string; rootName: string } | null {
     for (const root of this.rootPlan()) {
+      // 插件包自带的技能根是只读资产（由整包哈希托管），不允许经普通技能删除路径移走
+      if (root.packageHash !== undefined) continue;
       const dir = join(root.dir, name);
       try {
         if (statSync(dir).isDirectory()) {

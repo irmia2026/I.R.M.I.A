@@ -26,10 +26,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import type { AppEvent } from '../src/log/types.ts';
+import type { AppEvent, AppEventType } from '../src/log/types.ts';
 import { defaultVisibility } from '../src/log/types.ts';
 import type { DsRequest } from '../src/model/ds-client.ts';
-import { heartbeatData, makeRealWakeRig, requestFingerprint, type RealWakeRig } from './fixtures/real-wake-rig.ts';
+import { heartbeatData, makeRealWakeRig, requestFingerprint, type RealWakeRig, type StreamScript } from './fixtures/real-wake-rig.ts';
+import { firstEventOfType } from './helpers/events.ts';
 
 // ──────────────────────────────── 改动前的基线 ────────────────────────────────
 
@@ -522,8 +523,11 @@ function withoutStartupRestart(types: string[]): string[] {
 /**
  * 一条事件（判据要它的 `visibility`；缺了就直接红——比"顺手取一个可能为 undefined 的东西"硬）
  */
-async function eventOfType(rig: RealWakeRig, type: string): Promise<AppEvent> {
-  const hit = (await rig.events()).find(event => event.type === type);
+async function eventOfType<T extends AppEventType>(
+  rig: RealWakeRig,
+  type: T,
+): Promise<Extract<AppEvent, { type: T }>> {
+  const hit = firstEventOfType(await rig.events(), type);
   assert.ok(hit !== undefined, `事件流里必须有 ${type}（它不在，下面那条"不进请求体"就没有对象）`);
   return hit;
 }
@@ -554,7 +558,7 @@ function textOfRequest(request: DsRequest): string {
 /** 一次整拍：落一条唤醒 → 跑一拍（生产定时器回调与 `tick()` 是同一份逻辑） */
 async function runOneWake(
   wake: { type: string; data: unknown },
-  script: Array<{ text?: string; toolCalls?: unknown[] }> = [{ text: '', toolCalls: [] }],
+  script: StreamScript[] = [{ text: '', toolCalls: [] }],
 ): Promise<Awaited<ReturnType<typeof makeRealWakeRig>>> {
   const rig = await makeRealWakeRig({ stream: script });
   try {

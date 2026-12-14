@@ -199,6 +199,9 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
   // 走 helper 建：`dispose()` 照旧删，但**忘了 dispose 也不会漏**（本进程退出时 helper 统一清）
   const workspaceRoot = tempDirSync('irmia-real-wake-');
   const config = defaultConfig(workspaceRoot);
+  // 测试台使用定死时钟手工 tick，默认关掉入站防抖；需测防抖的用例可通过 patchConfig 打开
+  config.channels.debounce.enabled = false;
+  config.channels.qqOfficial.groupBatchMinutes = 0;
   options.patchConfig?.(config);
   mkdirSync(config.dataDir, { recursive: true });
   const log = await EventLog.open(join(config.dataDir, 'events'));
@@ -254,6 +257,7 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
   // `listForModel` 只看 name/description/parameters/sideEffect，所以描述与参数表给最小合规值即可。
   const registry = new ToolRegistry();
   for (const spec of options.registerTools ?? []) {
+    const specHandler = spec.handler;
     registry.register({
       name: spec.name,
       description: spec.description ?? `${spec.name} 测试台工具`,
@@ -264,7 +268,9 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
       // 这几件在台子上默认永远不会被真的执行（不派发工具调用），超时值只是让 register 通过；
       // 给了 `handler` 就按它执行（见那一格的注释）
       timeoutMs: 30_000,
-      handler: spec.handler ?? (async () => ({ content: `${spec.name} 是台子上的空工具` })),
+      handler: specHandler
+        ? async (args) => specHandler(args as Record<string, unknown>)
+        : async () => ({ content: `${spec.name} 是台子上的空工具` }),
     });
   }
   const loop = new RealLoop({

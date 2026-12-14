@@ -49,6 +49,7 @@ function sampleProjection(): Projection {
       // 口径版本：缓存要参与折叠，就必须说明这份累计是按哪一版口径折的（见 log/types.ts）。
       // 缺它 = 不认识 ⇒ 载入层判不可用（重建），这条契约由下面的"旧口径"用例钉住。
       budgetVersion: BUDGET_ACCOUNTING_VERSION,
+      date: '2026-09-29',
       tokensToday: 120,
       tokensTodayHeavy: 0,
       tokensTodayLight: 120,

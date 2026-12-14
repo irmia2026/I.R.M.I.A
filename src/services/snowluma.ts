@@ -548,6 +548,10 @@ function listenEntries(run?: () => string): Array<{ port: number; pid: number }>
  * 开销：一次 `netstat`（~50ms）+ 一次只查那几个候选 pid 的进程表（~1s，PowerShell 自身启动占大头）。
  * 调用点用 `DISCOVERY_CACHE_MS` 兜住频率——**这条路只在进程不是本次 spawn 的时候才走**。
  */
+function normalizePathForMatch(pathText: string): string {
+  return pathText.replace(/\\/gu, '/').toLowerCase();
+}
+
 export function discoverWebuiListener(
   dir: string,
   injection: {
@@ -559,7 +563,8 @@ export function discoverWebuiListener(
 ): WebuiListenerInfo | null {
   const entry = ENTRY_CANDIDATES.map((rel) => join(dir, rel)).find((p) => existsSync(p)) ?? null;
   if (entry === null) return null;
-  const entryBase = entry.split(/[\\/]/u).pop() ?? entry;
+  const dirKey = normalizePathForMatch(resolve(dir)).replace(/\/+$/u, '');
+  const entryKey = normalizePathForMatch(resolve(entry));
   const myPid = process.pid;
   const candidates = listenEntries(injection.netstat).filter((listen) => listen.pid !== myPid);
   if (candidates.length === 0) return null;
@@ -567,7 +572,9 @@ export function discoverWebuiListener(
   for (const listen of candidates) {
     const found = facts.get(listen.pid);
     if (found === undefined) continue;
-    if (!found.commandLine.includes(dir) && !found.commandLine.includes(entryBase)) continue;
+    const cmdKey = normalizePathForMatch(found.commandLine);
+    // 严格要求命中本目录（或本目录完整入口路径），绝不因为别的无关进程也叫 index.mjs 而误认
+    if (!cmdKey.includes(entryKey) && !cmdKey.includes(dirKey)) continue;
     const out: WebuiListenerInfo = { pid: listen.pid, port: listen.port, host: '127.0.0.1', via: 'port-table' };
     if (found.startedAt !== undefined) out.startedAt = found.startedAt;
     return out;
@@ -954,34 +961,57 @@ export class ManagedProtocolService {
     this.detail = '正在拉起协议端…';
     const spawnFn = this.options.spawnFn ?? spawn;
     const isScript = entry.endsWith('.mjs') || entry.endsWith('.js');
+    const isBatch = process.platform === 'win32' && /\.(bat|cmd)$/iu.test(entry);
     const nodePath = this.options.nodePath ?? process.execPath;
     const args = isScript ? [entry] : [];
-    const child = isScript
-      ? spawnFn(nodePath, args, { cwd: this.options.dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-      : spawnFn(entry, [], { cwd: this.options.dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let child: ChildProcess;
+    try {
+      child = isScript
+        ? spawnFn(nodePath, args, { cwd: this.options.dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+        : spawnFn(entry, [], {
+          cwd: this.options.dir,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          ...(isBatch ? { shell: true } : {}),
+        });
+    } catch (err) {
+      this.state = 'failed';
+      this.detail = `拉起协议端失败：${err instanceof Error ? err.message : String(err)}`;
+      return await this.status();
+    }
     this.child = child;
     this.stopping = false;
 
-    // 流式解 + **行缓冲**：逐块 `toString('utf8').split('\n')` 有两个病——
-    // ① 跨块的多字节字符会被切成两半（变成替换字符）；
-    // ② 被管道切开的半行会被当完整行送去抹口令 ⇒ **口令只有半截能匹配上，剩下的就漏出去了**。
-    const stream = createUtf8Stream();
-    let pendingLine = '';
-    const relay = (chunk: Buffer): void => {
-      pendingLine += stream.push(chunk);
-      const parts = pendingLine.split(/\r?\n/u);
-      pendingLine = parts.pop() ?? '';
-      for (const line of parts) {
-        if (line.trim() === '') continue;
-        this.noteLine(line);
-        // 先抹口令再往外送：留痕要留，口令不能跟着留（见 redactor 的注释）
-        this.options.onLog?.(this.redactor.apply(line));
-      }
+    // 必须立刻监听 error：否则 ENOENT / EINVAL 等异步 spawn 错误会作为未捕获异常直接崩掉主进程
+    child.on('error', (err) => {
+      if (this.child === child) this.child = null;
+      if (this.stopping) return;
+      this.state = 'failed';
+      this.detail = `拉起协议端失败：${err.message}`;
+      this.options.onLog?.(this.redactor.apply(`[协议端] 拉起进程出错：${err.message}`));
+    });
+
+    // stdout / stderr 各自独立流式解码与行缓冲：共用同一个 decoder / pendingLine 会在两路并发输出时
+    // 把多字节 UTF-8 字符拆坏并把凭据行劈成两半导致 SecretRedactor 漏打码。
+    const createRelay = (): ((chunk: Buffer) => void) => {
+      const stream = createUtf8Stream();
+      let pendingLine = '';
+      return (chunk: Buffer): void => {
+        pendingLine += stream.push(chunk);
+        const parts = pendingLine.split(/\r?\n/u);
+        pendingLine = parts.pop() ?? '';
+        for (const line of parts) {
+          if (line.trim() === '') continue;
+          this.noteLine(line);
+          // 先抹口令再往外送：留痕要留，口令不能跟着留（见 redactor 的注释）
+          this.options.onLog?.(this.redactor.apply(line));
+        }
+      };
     };
-    child.stdout?.on('data', relay);
-    child.stderr?.on('data', relay);
+    child.stdout?.on('data', createRelay());
+    child.stderr?.on('data', createRelay());
     child.on('exit', (code, signal) => {
-      this.child = null;
+      if (this.child === child) this.child = null;
       if (this.stopping) {
         this.state = 'stopped';
         this.detail = '已停止';
@@ -993,6 +1023,10 @@ export class ManagedProtocolService {
 
     // 等端口就绪：**以它的配置文件为准**轮询，文件还没生成时按默认端口探
     const endpoint = await this.waitReady(child);
+    // waitReady 等待期间若进程已经退出、出错或被 stop() 停止，绝不把状态错写成 ready/覆盖已有退出原因
+    if (this.stopping || this.child !== child || child.exitCode !== null) {
+      return await this.status();
+    }
     /**
      * **端点必须有配置背书才算就绪**（v37 收紧；2026-10-07 那条"永远的 401"就是这个形状）。
      *

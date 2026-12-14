@@ -84,6 +84,8 @@ test('只连故障贡献那一条 server，并用独立的短预算建池', asyn
   assert.deepEqual(options[0]!.servers.map((server) => server.name), ['demo__search']);
   assert.equal(options[0]!.requestTimeoutMs, 15_000);
   assert.equal(options[0]!.progressHardCapMs, 30_000);
+  assert.equal(options[0]!.rssSample, false, '探测池必须关闭 RSS 采样，避免阻塞 turn 边界');
+  assert.equal(options[0]!.rssSampler, null, '探测池必须显式置空 rssSampler，压过环境变量覆盖');
   assert.deepEqual(called, ['demo__search'], '除了故障贡献，别的 server 一个都不该连');
 });
 

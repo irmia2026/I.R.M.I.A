@@ -1,7 +1,7 @@
 [
   {
     "name": "enter_channel",
-    "description": "显式进一个频道待着：返回该会话最近的消息，之后可用 wait_messages 等新消息（若刚用 read_channel(sid) 看过该会话，已自动进屋，可直接调 wait_messages）。",
+    "description": "显式进入一个频道停留：返回该会话最近消息。在场期间宿主 Hook 会自动推入该频道后续普通消息，其他会话 @/提及/私聊只弹窗不切窗；若刚用 read_channel(sid) 看过该会话，已自动进屋。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -24,14 +24,21 @@
   },
   {
     "name": "wait_messages",
-    "description": "在当前频道等新消息（最多 120 秒）：刚用 read_channel(sid) 看过某会话后已自动进屋，可直接调本工具等后续实时消息。有消息立刻返回，没有则等到点。",
+    "description": "（按需自选）在当前停留频道原地阻塞等新消息（最多 120 秒）：常规场景宿主 Hook 已在工具回执与新一轮中推入在场消息，仅需原地连等回复时调用。收到首条后会短暂聚合连发消息（默认约 1.2s，连发顺延至多 3.5s）再一并返回，可通过 graceMs 覆盖（0 表示立刻返回），没有则等到点。",
     "inputSchema": {
       "type": "object",
       "properties": {
         "seconds": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120
+          "maximum": 120,
+          "description": "等多久，默认 60，硬顶 120。"
+        },
+        "graceMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000,
+          "description": "收到首条消息后的连发聚合宽限（毫秒），默认 1200，0 表示立刻返回。"
         }
       },
       "additionalProperties": false
@@ -41,7 +48,7 @@
   },
   {
     "name": "leave_channel",
-    "description": "退出当前待着的群。之后不再收这个群的消息，已经看到的不会被收回。",
+    "description": "退出当前停留的频道（连续沉默达阈值或超时也会自动离场）。退出后普通群消息退回信箱，不再自动推入眼前。",
     "inputSchema": {
       "type": "object",
       "properties": {},

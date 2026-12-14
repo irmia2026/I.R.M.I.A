@@ -133,6 +133,10 @@ export function triageEvent(event, config = {}) {
   if (type === 'wake/manual') {
     if (data.via !== undefined) return null;
   } else if (type === 'wake/channel' || type === 'channel/message') {
+    // 旁观群聊 presence 滚入的路人水话不触发情绪模型评价，防止积压队头拖慢私聊/@响应
+    if (data.wakeReason === 'presence' && data.mentionsMe !== true && data.chatType !== 'c2c') {
+      return null;
+    }
     const allowed = type === 'wake/channel'
       || data.mentionsMe === true
       || data.chatType === 'c2c'

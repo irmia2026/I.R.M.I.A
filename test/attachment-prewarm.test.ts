@@ -33,6 +33,7 @@ import {
 } from '../src/channel/attachment-store.ts';
 import { GROUP_MEMBERS_FILE } from '../src/channel/group-members.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
 
 const TZ = 'Asia/Shanghai';
 
@@ -93,6 +94,8 @@ async function makeRig(
   const projection = fold([]);
   const now = (): Date => new Date('2026-10-01T07:00:00.000Z');
   const config = defaultConfig(dir);
+  config.channels.debounce.enabled = false;
+  config.channels.qqOfficial.groupBatchMinutes = 0;
   patch(config);
 
   const build = (): RealLoop => new RealLoop({
@@ -495,7 +498,7 @@ test('压缩失败不再噤声：image/trace 留下一行带原因的痕，原�
   await rig.loop().tickOnce();
 
   const events = await rig.readAll();
-  const trace = events.find((event) => event.type === 'image/trace' && event.data.kind === 'compress-failed');
+  const trace = eventsOfType(events, 'image/trace').find((event) => event.data.kind === 'compress-failed');
   assert.ok(trace !== undefined, '压缩失败必须留痕（42 个原件走过这条分支、0 个产物、0 行日志的现场）');
   assert.equal(trace!.data.stage, 'compress');
   assert.match(trace!.data.line, /假的压缩器/u, '原因要原样带上（不是只说一句"失败了"）');
@@ -517,7 +520,7 @@ test('压缩器抛错也有原因（不是静默的 false）', async (t) => {
   await rig.loop().tickOnce();
 
   const events = await rig.readAll();
-  const trace = events.find((event) => event.type === 'image/trace' && event.data.kind === 'compress-failed');
+  const trace = eventsOfType(events, 'image/trace').find((event) => event.data.kind === 'compress-failed');
   assert.ok(trace !== undefined, '抛错同样要留痕');
   assert.match(trace!.data.line, /powershell 起不来/u);
 });

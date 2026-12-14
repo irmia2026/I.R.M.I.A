@@ -33,7 +33,7 @@ import { describe, test } from 'node:test';
 
 import {
   NOW_LAYER_BANNER, REASONING_ECHO_POLICY, RENDER_VERSION, assertReasoningEchoIntegrity,
-  enforceReasoningEchoIntegrity, reasoningEchoOf, reasoningEchoPlan, render,
+  enforceReasoningEchoIntegrity, inputContentText, reasoningEchoOf, reasoningEchoPlan, render,
   type AssistantGroup, type InputItem, type RenderInput, type RenderPersona, type ReasoningEchoPolicy,
 } from '../src/model/render.ts';
 import { defaultVisibility, resolveEventVisibility, type AppEvent, type Visibility } from '../src/log/types.ts';
@@ -161,10 +161,10 @@ describe('① 全量回传：历史里有几条，请求里就有几条（v73 �
     assert.equal(b, a);
   });
 
-  test('RENDER_VERSION 递到 90', () => {
-    // v90（2026-11-22）：重复的 `tool_call_id` 加序号去重（`render.ts` 文件头 v90 篇）。
-    assert.equal(RENDER_VERSION, '90');
-    assert.equal(render(baseInput(logOfSteps(['x']))).context.renderVersion, '90');
+  test('RENDER_VERSION 递到 91', () => {
+    // v91（Phase 1B）：wake/manual 附件直通 + presence/* 渲染与组尾延迟发射。
+    assert.equal(RENDER_VERSION, '91');
+    assert.equal(render(baseInput(logOfSteps(['x']))).context.renderVersion, '91');
   });
 
   test('缺省口径 = 只按总字符截（300,000）+ 区外照旧全传（用例不另抄一份数）', () => {
@@ -249,7 +249,7 @@ describe('② 超硬上限：丢的是**整组**（正文 + 思维链 + 工具�
 
   test('硬上限的读数与 `reasoningEchoPlan` 同源（丢的是同样那几条 seq）', () => {
     const events = logOfToolSteps(['R1', 'R2', 'R3', 'R4']); // 每组 2 字符，共 8
-    const policy = { maxTotalChars: 4 };
+    const policy: ReasoningEchoPolicy = { maxTotalChars: 4, outOfRegion: 'keep' };
     const plan = reasoningEchoPlan(events, 0, policy);
     const r = render(baseInput(events, { reasoningEcho: policy }));
     const reasoningSeqs = r.reasoningEchoRepair.dropped.flatMap(drop => drop.reasoningSeqs).sort((a, b) => a - b);
@@ -368,7 +368,7 @@ describe('④ 对照：没撞上限的正常历史 ⇒ 一个字节都不动', (
     const r = render(baseInput(events));
     // 剥掉思维链与尾部那一条此刻层（它每步现渲染，不属于历史）再看剩下的历史 item
     const messages = r.input.filter(item => item.type !== 'reasoning'
-      && !(item.type === 'message' && item.role === 'developer' && item.content.startsWith(NOW_LAYER_BANNER)));
+      && !(item.type === 'message' && item.role === 'developer' && inputContentText(item.content).startsWith(NOW_LAYER_BANNER)));
     // 3 条用户 + 3 条 assistant：一个不少、顺序不变、类型全对
     assert.deepEqual(messages.map(item => item.type), [
       'message', 'message', 'message', 'message', 'message', 'message',
@@ -472,7 +472,7 @@ describe('⑥ 窗口改写读数：默认不改写；撞硬上限才改写（且
 
   function historyOf(request: { input: InputItem[]; nowLayerFull: string }): InputItem[] {
     return request.input.filter(item => !(item.type === 'message' && item.role === 'developer'
-      && item.content.startsWith(NOW_LAYER_BANNER)));
+      && inputContentText(item.content).startsWith(NOW_LAYER_BANNER)));
   }
 
   test('默认（全量）⇒ 第 4 条到达也不改写：`windowRewrites` 空、历史逐字节相同', () => {
@@ -568,7 +568,7 @@ describe('⑦ v75：超限之后一次挤够、本轮不再移动（前缀稳定
   /** 挑掉尾部那条此刻层：剩下的就是"历史"（前缀比较只看它） */
   function historyOf(request: { input: InputItem[] }): InputItem[] {
     return request.input.filter(item => !(item.type === 'message' && item.role === 'developer'
-      && item.content.startsWith(NOW_LAYER_BANNER)));
+      && inputContentText(item.content).startsWith(NOW_LAYER_BANNER)));
   }
 
   /** 两串字节的**最长公共前缀**长度（LCP）：前缀稳定性的唯一读数 */
@@ -592,7 +592,7 @@ describe('⑦ v75：超限之后一次挤够、本轮不再移动（前缀稳定
     assert.equal(plan.totalChars, 300_001 - 37_500, '回落带 = 32,000（min(32K, 上限/8) 取绝对值那一支）');
     assert.equal(plan.overChars, 0, '这一笔本身没顶穿（挤够了才有这个 0）');
     // 无上限 ⇒ 一条都不丢（v75 没动 v73 那条主修）
-    assert.deepEqual(reasoningEchoPlan(events, 0, { maxTotalChars: null }).dropped, []);
+    assert.deepEqual(reasoningEchoPlan(events, 0, { maxTotalChars: null, outOfRegion: 'keep' }).dropped, []);
   });
 
   test('② 三笔同头：headItems 逐字节相同，history 是"严格前缀延长"（只尾部增长）', () => {
@@ -796,7 +796,7 @@ describe('⑧ 区外开关（outOfRegion）：默认 keep 一个字节不变；o
     assert.equal(second.reasoningEchoRepair.omitted.items, 0, '同一轮里没有区外 reasoning 可裁');
     // 前缀延长：第 1 步的 history item 必须是第 2 步 history 的前缀（此刻层除外）
     const historyOf = (request: { input: InputItem[] }): InputItem[] => request.input.filter(item =>
-      !(item.type === 'message' && item.role === 'developer' && item.content.startsWith(NOW_LAYER_BANNER)));
+      !(item.type === 'message' && item.role === 'developer' && inputContentText(item.content).startsWith(NOW_LAYER_BANNER)));
     const before = historyOf(first);
     const after = historyOf(second);
     assert.equal(JSON.stringify(after.slice(0, before.length)), JSON.stringify(before),

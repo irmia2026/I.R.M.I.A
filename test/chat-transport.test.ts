@@ -312,6 +312,7 @@ test('错误分类 · HTML/空正文（信封取不到）⇒ 两套都按状态�
 function chatTransportClassify(input: TransportErrorInput): DsClientError {
   const fn = chatCompletionsTransport.classifyError;
   assert.equal(typeof fn, 'function', 'Chat 必须实现 classifyError（用户 2026-10-21 拍）');
+  assert.ok(fn !== undefined);
   return fn.call(chatCompletionsTransport, input);
 }
 

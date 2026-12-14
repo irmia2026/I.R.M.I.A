@@ -143,11 +143,11 @@ import test, { type TestContext } from 'node:test';
 
 import { EventLog } from '../src/log/event-log.ts';
 import type {
-  AppEvent, CompactionSummary, ModelLane, Projection, TurnEnd, TurnStart,
+  AppEvent, CompactionSummary, ModelLane, Projection, TurnEnd, TurnStart, UserMessage,
 } from '../src/log/types.ts';
 import { defaultVisibility } from '../src/log/types.ts';
 import type { DsClient, DsRequest, DsStreamResult } from '../src/model/ds-client.ts';
-import { render, type InputItem, type RenderInput } from '../src/model/render.ts';
+import { inputContentText, render, type InputItem, type RenderInput } from '../src/model/render.ts';
 import {
   REASONING_ECHO_POLICY, reasoningEchoOf, reasoningEchoPlan,
 } from '../src/model/render.ts';
@@ -584,7 +584,7 @@ test('M5-2 单条年龄衰减：最近 1/4 满预算，往前 1/4 只给 1/4，�
 
 test('M5-2 摘要写入后遮蔽生效：coveredUpToSeq 之前的事件不再以事件流形态出现在 render 结果里', () => {
   resetFactory();
-  const shadowed = evt('message/user', { text: `${SHADOWED}：这段历史应该被摘要替代`, source: 'human' }, { seq: 1, ts: tsAfter(1) });
+  const shadowed = evt<UserMessage>('message/user', { text: `${SHADOWED}：这段历史应该被摘要替代`, source: 'human' }, { seq: 1, ts: tsAfter(1) });
   const visible = evt('wake/manual', { note: VISIBLE }, { seq: 2, ts: tsAfter(2) });
   const base = {
     persona: { identity: '我是 Irmia。', constitution: '底线若干。', style: '简短。', state: '待命。' },
@@ -600,7 +600,7 @@ test('M5-2 摘要写入后遮蔽生效：coveredUpToSeq 之前的事件不再以
   // 对照：没有摘要时，那条历史以 user 消息形态进请求
   const before = render({ ...base, events: [shadowed, visible] } satisfies RenderInput);
   assert.equal(
-    before.input.some(item => item.type === 'message' && item.role === 'user' && item.content.includes(SHADOWED)),
+    before.input.some(item => item.type === 'message' && item.role === 'user' && inputContentText(item.content).includes(SHADOWED)),
     true,
     '前置条件：未被遮蔽时历史以 user 消息形态进请求',
   );
@@ -619,7 +619,7 @@ test('M5-2 摘要写入后遮蔽生效：coveredUpToSeq 之前的事件不再以
 
   // 遮蔽生效：coveredUpToSeq 之前的 model 事件不再以事件流形态出现
   assert.equal(
-    request.input.some(item => item.type === 'message' && item.role === 'user' && item.content.includes(SHADOWED)),
+    request.input.some(item => item.type === 'message' && item.role === 'user' && inputContentText(item.content).includes(SHADOWED)),
     false,
     '遮蔽点之前的事件不再进请求的事件流',
   );
@@ -917,7 +917,7 @@ function fakeModel(): DsClient {
       outputItems: [],
       usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0, reasoningTokens: 0 },
       incompleteReason: null,
-      model: request.model,
+      model: request.model ?? null,
       responseId: 'resp_1',
       durationMs: 3,
       interrupted: false,

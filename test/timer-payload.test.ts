@@ -38,7 +38,7 @@ import { PAYLOAD_SHAPE_TEXT, SCHEDULING_TEXT } from '../src/model/self-brief.ts'
 import { renderWake } from '../src/model/render.ts';
 import { fold, applyOne } from '../src/state/fold.ts';
 import { RealLoop } from '../src/runtime/real-loop.ts';
-import { createAdminTools, TIMER_FRAMEWORK_CHORE_KINDS, TIMER_WAIT_PAYLOAD_KIND, isOwnerFacingTimer, timerWaitPayloadOf, type TimerStore as TimerStoreType } from '../src/tools/admin.ts';
+import { createAdminTools, TIMER_FRAMEWORK_CHORE_KINDS, TIMER_WAIT_PAYLOAD_KIND, isOwnerFacingTimer, timerWaitPayloadOf } from '../src/tools/admin.ts';
 import { MEMORY_MAINTAIN_PAYLOAD_KIND } from '../src/persona/memory-maintain.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { TimerWakeSource } from '../src/wake/sources.ts';
@@ -147,7 +147,7 @@ function fakeDs(requests: unknown[]): DsClient {
 
 interface PayloadRig {
   clock: VirtualClock;
-  timers: TimerStoreType;
+  timers: TimerStore;
   projection: ReturnType<typeof fold>;
   call: (action: string, extra?: Record<string, unknown>) => Promise<{ isError?: unknown; content: string }>;
   /** 时钟推进 N 毫秒（把定时器回调与微任务都放出来） */

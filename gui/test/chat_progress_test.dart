@@ -71,22 +71,36 @@ class _FakeChatApi extends IrmiaApi {
     return <String, dynamic>{'ok': true};
   }
 
-  @override
-  Future<dynamic> post(String path, Map<String, dynamic> body, {String? confirm, Duration? timeout}) async =>
-      <String, dynamic>{'ok': true};
+  final postedPaths = <String>[];
+  final lastEventIds = <int?>[];
 
   @override
-  Stream<Map<String, dynamic>> events({int? lastEventId}) => feed.stream;
+  Future<dynamic> post(String path, Map<String, dynamic> body, {String? confirm, Duration? timeout}) async {
+    postedPaths.add(path);
+    return <String, dynamic>{'ok': true};
+  }
+
+  @override
+  Stream<Map<String, dynamic>> events({int? lastEventId}) {
+    lastEventIds.add(lastEventId);
+    return feed.stream;
+  }
 
   /// 灌一条**实时**事件（走 SSE 那条路，`seq` 自增以保证不被去重丢掉）。
-  ///
-  /// 等的是 `Future.value()` 而不是 `Future.delayed(Duration.zero)`：后者在
-  /// `testWidgets` 的假时钟下是一个**永不触发的定时器**——用例会在这里死等，
-  /// 表现为整条用例挂到 runner 超时（实测踩到过，一开始还以为是动效不静止）。
-  /// `Future.value` 只排一个微任务，`tester.pump()` 就会把它排干。
-  Future<void> emit(String type, [Map<String, dynamic> data = const {}]) async {
+  Future<void> emit(String type, [Map<String, dynamic> data = const {}, String? agentId]) async {
     seq += 1;
-    feed.add(<String, dynamic>{'type': type, 'seq': seq, 'data': data});
+    feed.add(<String, dynamic>{
+      'type': type,
+      'seq': seq,
+      'data': data,
+      if (agentId != null) 'agentId': agentId,
+    });
+    await Future<void>.value();
+  }
+
+  /// 灌一条无 `id:` / 无 `seq` 的进程内临时流帧（`text/delta` / `text/delta-reset`）。
+  Future<void> emitLive(String type, [Map<String, dynamic> data = const {}]) async {
+    feed.add(<String, dynamic>{'type': type, 'data': data});
     await Future<void>.value();
   }
 }
@@ -1183,6 +1197,119 @@ void main() {
       await _settle(tester);
       expect(find.byKey(const ValueKey('chat-turn-failure')), findsOneWidget);
       expect(find.text('服务端没给原因'), findsOneWidget);
+    });
+  });
+
+  // ─────────── Phase 2 新交互：打字机流式气泡、运行态急停、模型降级、子代理隔离 ───────────
+
+  group('打字机流式气泡（无 id: SSE text/delta）', () {
+    testWidgets('text/delta 实时拼接展示，text/delta-reset 与 message/assistant 清空临时槽', (tester) async {
+      final api = await bootChat(tester);
+
+      await api.emitLive('text/delta', <String, dynamic>{
+        'turn': 50,
+        'step': 1,
+        'engine': 'native',
+        'delta': '正在整理',
+        'chunkSeq': 1,
+        'target': 'gui',
+      });
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-streaming-bubble')), findsOneWidget);
+      expect(find.text('正在整理'), findsOneWidget);
+
+      await api.emitLive('text/delta', <String, dynamic>{
+        'turn': 50,
+        'step': 1,
+        'engine': 'native',
+        'delta': '思路中…',
+        'chunkSeq': 2,
+        'target': 'gui',
+      });
+      await _settle(tester);
+      expect(find.text('正在整理思路中…'), findsOneWidget);
+
+      // 重置信号清空临时流式气泡
+      await api.emitLive('text/delta-reset', <String, dynamic>{
+        'turn': 50,
+        'step': 1,
+        'reason': 'retry',
+      });
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-streaming-bubble')), findsNothing);
+
+      // 重新流式输出后，正式 message/assistant 落地即清空临时槽
+      await api.emitLive('text/delta', <String, dynamic>{
+        'turn': 50,
+        'step': 2,
+        'engine': 'native',
+        'delta': '最终结论',
+        'chunkSeq': 1,
+        'target': 'gui',
+      });
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-streaming-bubble')), findsOneWidget);
+
+      await api.emit('message/assistant', <String, dynamic>{'turn': 50, 'step': 2, 'text': '最终结论。'});
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-streaming-bubble')), findsNothing);
+      expect(find.text('最终结论。'), findsOneWidget);
+    });
+  });
+
+  group('运行态 /stop 按钮与模型降级提醒', () {
+    testWidgets('思考/运行态切换为红色停止键并调用 POST /api/commands/stop', (tester) async {
+      final api = await bootChat(tester);
+      expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-stop')), findsNothing);
+
+      await api.emit('turn/start', <String, dynamic>{'turn': 60});
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-stop')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-send')), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('chat-stop')));
+      await _settle(tester);
+      expect(api.postedPaths, contains('/api/commands/stop'));
+
+      await api.emit('turn/end', <String, dynamic>{
+        'turn': 60,
+        'reason': <String, dynamic>{'kind': 'aborted', 'cause': 'stop'},
+      });
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-stop')), findsNothing);
+    });
+
+    testWidgets('model/degraded 展示降级提醒条，model/restored 自动收起', (tester) async {
+      final api = await bootChat(tester);
+      expect(find.byKey(const ValueKey('chat-model-degraded')), findsNothing);
+
+      await api.emit('model/degraded', <String, dynamic>{
+        'lane': 'heavy',
+        'from': 'primary-model',
+        'to': 'fallback-model',
+        'reason': 'rate_limited',
+      });
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-model-degraded')), findsOneWidget);
+      expect(find.text('已临时切换至备用模型'), findsOneWidget);
+      expect(find.textContaining('primary-model'), findsOneWidget);
+      expect(find.textContaining('fallback-model'), findsOneWidget);
+
+      await api.emit('model/restored', <String, dynamic>{'lane': 'heavy'});
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('chat-model-degraded')), findsNothing);
+    });
+
+    testWidgets('子代理 turn/start 与 message/assistant 不污染主代理思考行与主对话流', (tester) async {
+      final api = await bootChat(tester);
+      await api.emit('turn/start', <String, dynamic>{'turn': 70}, 'sub-agent-a');
+      await api.emit('message/assistant', <String, dynamic>{'text': '子代理回复'}, 'sub-agent-a');
+      await _settle(tester);
+      expect(find.textContaining('思考中'), findsNothing);
+      expect(find.byKey(const ValueKey('chat-stop')), findsNothing);
+      expect(find.text('子代理回复'), findsNothing);
     });
   });
 }

@@ -171,6 +171,7 @@ test('① `context.trust` 落在账上；**字段名与值都不出现在她收�
 
   const consumed = consumedOf(await harness.readAll())[0];
   assert.ok(consumed !== undefined, '前提：这一拍记了账');
+  assert.ok(consumed.data.context !== undefined, '前提：这一拍记录了 context 拆分');
   // 正面钉：这一格**在**（它不在，下面那条"不进请求体"就没有对象）
   assert.equal(consumed.data.context.trust, 'external', '宿主给的那一档原样落在账上');
 
@@ -193,6 +194,7 @@ test('① 宿主没给那一档 ⇒ 字段不出现（不编一个 owner）', as
 
   const consumed = consumedOf(await harness.readAll())[0];
   assert.ok(consumed !== undefined);
+  assert.ok(consumed.data.context !== undefined, '前提：这一拍记录了 context 拆分');
   assert.equal('trust' in consumed.data.context, false, '"没记"与"记成某一档"是两件事');
   // 请求形状照旧（这一格是本条改动**唯一**的外部可见差别）
   assert.equal(sentText(model.requests[0]!).includes('"trust"'), false);
@@ -309,11 +311,12 @@ test('③ 心跳轮（索引不注入）→ 人说的轮（索引注入）：**�
   ];
 
   const found = detectCacheBreak(prev, cur, DEFAULT_CACHE_BREAK_THRESHOLDS, window);
+  const foundReason = found?.reason;
   // **一次都不许报**：跨轮的前缀本来就不可比（BUG-2 那条判据在逐段比对之前就短路了）
   assert.equal(found, null, '跨轮的两拍不报段失守 —— 这正是 06:27 那张卡要消失的原因');
   // 反面：谁把"跨轮不比段"拆了，这一条会立刻红——那时就该轮到形状差异判据兜住
   assert.notEqual(
-    found?.reason.includes('她自己刚改了资产'), true,
+    foundReason?.includes('她自己刚改了资产'), true,
     '**没有** `persona/updated`、也**没有**写 MEMORIES 的证据 ⇒ 不许说"她改了资产"',
   );
 });

@@ -29,7 +29,7 @@ import test, { type TestContext } from 'node:test';
 
 import { defaultConfig } from '../src/config/config.ts';
 import { EventLog } from '../src/log/event-log.ts';
-import type { AppEvent } from '../src/log/types.ts';
+import type { AppEvent, AppEventType, WakeManual } from '../src/log/types.ts';
 import { emptyProjection } from '../src/log/types.ts';
 import { TURN_BLOCK_BANNER } from '../src/model/render.ts';
 import { RealLoop } from '../src/runtime/real-loop.ts';
@@ -39,6 +39,7 @@ import { startWebServer, type WebServer } from '../src/web/server.ts';
 import type { DsClient } from '../src/model/ds-client.ts';
 import type { PersonaAssets } from '../src/persona/loader.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
 
 const TZ = 'Asia/Shanghai';
 const TEST_TOKEN = 'test-token-mcp-decl-wake';
@@ -112,11 +113,6 @@ function textOfRequest(request: unknown): string {
   return parts.join('\n');
 }
 
-interface WakeEvent extends AppEvent {
-  type: 'wake/manual';
-  data: { note: string; via?: string; person?: string; dedupeKey?: string };
-}
-
 interface McpWakeRig {
   dir: string;
   configPath: string;
@@ -136,7 +132,7 @@ interface McpWakeRig {
   /** 盘上全部事件（含折叠之后的） */
   events: () => Promise<AppEvent[]>;
   /** 盘上某类事件 */
-  ofType: <T extends string>(type: T) => Promise<AppEvent[]>;
+  ofType: <T extends AppEventType>(type: T) => Promise<Array<Extract<AppEvent, { type: T }>>>;
   /** 投影里那几条**还没被认领**的唤醒的类型（"它是待办的活"的判据） */
   pendingTypes: () => Promise<string[]>;
   /** 配置文档（**盘上那一份**，不是内存里的回执） */
@@ -244,8 +240,8 @@ async function makeRig(t: TestContext, reloadWired = true): Promise<McpWakeRig> 
     lastRequestText: () => (requests.length === 0 ? '' : textOfRequest(requests[requests.length - 1])),
     tick: async () => { await loop.tickOnce(); },
     events,
-    ofType: async <T extends string>(type: T): Promise<AppEvent[]> =>
-      (await events()).filter((event) => event.type === type),
+    ofType: async <T extends AppEventType>(type: T): Promise<Array<Extract<AppEvent, { type: T }>>> =>
+      eventsOfType(await events(), type),
     pendingTypes: async () => {
       const out: string[] = [];
       for (const item of projection.pending) {
@@ -281,9 +277,8 @@ async function makeRig(t: TestContext, reloadWired = true): Promise<McpWakeRig> 
 }
 
 /** 盘上全部 `wake/manual` 里 `via === 'mcp'` 的那些（MCP 通报的唯一判据） */
-async function mcpWakes(rig: McpWakeRig): Promise<WakeEvent[]> {
-  return (await rig.ofType('wake/manual'))
-    .filter((event): event is WakeEvent => (event as WakeEvent).data.via === 'mcp');
+async function mcpWakes(rig: McpWakeRig): Promise<WakeManual[]> {
+  return (await rig.ofType('wake/manual')).filter((event) => event.data.via === 'mcp');
 }
 
 // ──────────────────────── ① 加一个 server：事件 + pending + 真 turn + 正文进请求 ────────────────────────

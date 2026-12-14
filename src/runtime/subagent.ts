@@ -53,6 +53,7 @@ import {
 import type { HookRunner } from '../hook/hooks.js';
 import { BudgetGuard } from './budget-guard.ts';
 import { runTurn, type AgentLoopBudget, type AgentLoopDeps, type AgentLoopPersona } from './agent-loop.ts';
+import type { SubagentRegistry, SubagentResumeRunner } from './subagent-registry.js';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -178,6 +179,8 @@ export interface TaskRuntime {
   blobOffload?: BlobOffloadOptions | undefined;
   /** 外部取消（父 turn 的信号）：透传给子代理的模型请求与工具执行 */
   signal?: AbortSignal | undefined;
+  /** 可选：子代理控制面注册表（挂接后自动追踪运行态、支持取消/发消息/恢复与事件投影） */
+  subagentRegistry?: SubagentRegistry | undefined;
 }
 
 /**
@@ -283,6 +286,10 @@ export interface TaskToolDeps {
   blobOffload?: BlobOffloadOptions;
   /** 结局摘要的观测出口（宿主可在自己的日志里留一行） */
   onFinish?: (summary: TaskRunSummary) => void;
+  /** 可选：子代理控制面注册表（测试或静态形状可直接传；生产装配走 runtime） */
+  subagentRegistry?: SubagentRegistry | undefined;
+  /** 可选：子代理角色 ID（缺省 `'task'`） */
+  profileId?: string | undefined;
 }
 
 /**
@@ -331,6 +338,8 @@ function runtimeOf(deps: TaskToolDeps): TaskRuntime | null {
   if (blobOffload !== null) rt.blobOffload = blobOffload;
   const signal = pick(deps.signal, source?.signal ?? null);
   if (signal !== null) rt.signal = signal;
+  const subagentRegistry = pick(deps.subagentRegistry, source?.subagentRegistry ?? null);
+  if (subagentRegistry !== null) rt.subagentRegistry = subagentRegistry;
   return rt;
 }
 
@@ -518,6 +527,10 @@ class SubagentRun {
   private lastText: string | null = null;
   /** 分配到的 turn 号（= turnBase + 1，写在摘要里） */
   private turn = 0;
+  private readonly agentId: string;
+  private readonly profileId: string;
+  private readonly abortController = new AbortController();
+  private readonly startedAtMs = Date.now();
 
   constructor(options: SubagentRunOptions) {
     this.deps = options.deps;
@@ -533,33 +546,103 @@ class SubagentRun {
     this.guard = options.rt.guard ?? new BudgetGuard({ ...FALLBACK_LIMITS });
     this.projection = childProjectionOf(options.rt.projection);
     this.baselineTokensTask = this.projection.budget.tokensTask;
+    this.agentId = options.callId;
+    this.profileId = options.deps.profileId ?? 'task';
   }
 
   async execute(): Promise<ToolHandlerResult> {
-    // ① 输入事件：任务描述就是本轮唯一的输入。它带 parentCallId，所以不会进父的待处理队列
-    //   （fold 的归属分流），却能被 runTurn 正常认领（认领只看 wakeEvents 参数）。
-    const input = this.write('wake/manual', { note: this.taskText });
+    const onParentAbort = (): void => {
+      if (!this.abortController.signal.aborted) {
+        this.abortController.abort(this.signal?.reason ?? new Error('parent-aborted'));
+      }
+    };
+    if (this.signal !== undefined) {
+      if (this.signal.aborted) onParentAbort();
+      else this.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
 
-    // ② turn 号：子代理的事件视图是空的（看不见主日志的 turn），必须由日志高水位给出全局下限，
-    //   再与父 turn 取大值——子代理的 turn 永远排在派它的那次调用之后。
-    const turnBase = Math.max(await allocateTurnBase(this.rt.log), this.parentTurn);
-    this.turn = turnBase + 1;
+    const tokenLimit = this.guard.limitOf?.('task') ?? 0;
+    const subagentRegistry = this.rt.subagentRegistry;
 
-    // ③ 工具集与子代理循环
-    const registry = this.buildRegistry();
-    const reason = await runTurn(this.loopDeps(registry, turnBase), [input]);
+    try {
+      // 0. 登记到 SubagentRegistry 并落盘 subagent/started（internal）
+      if (subagentRegistry !== undefined) {
+        subagentRegistry.registerRunning({
+          agentId: this.agentId,
+          profileId: this.profileId,
+          parentCallId: this.callId,
+          parentTurn: this.parentTurn,
+          abortController: this.abortController,
+          ...(tokenLimit > 0 ? { tokenLimit } : {}),
+          taskText: this.taskText,
+          workspaceRoot: this.workspaceRoot,
+          ...(this.boundaryRoot !== undefined ? { boundaryRoot: this.boundaryRoot } : {}),
+          createdAt: this.rt.now(),
+        });
+      }
+      const startedEvent = this.write('subagent/started', {
+        agentId: this.agentId,
+        profileId: this.profileId,
+        parentCallId: this.callId,
+        parentTurn: this.parentTurn,
+        status: 'running',
+        task: this.taskText.slice(0, MAX_DESCRIPTION_CHARS),
+        ...(tokenLimit > 0 ? { tokenLimit } : {}),
+      });
+      subagentRegistry?.ingestEvent(startedEvent);
 
-    // ④ 撞刹车时把事实写下来：判定版 guard 不持有事件写入通道（那是宿主的 emit），
-    //   而"哪一层、上限多少、实际多少"只有此刻知道——由本模块补这一条，且只补一次。
-    this.settleBreach(reason);
+      // ① 输入事件：任务描述就是本轮唯一的输入。它带 parentCallId，所以不会进父的待处理队列
+      //   （fold 的归属分流），却能被 runTurn 正常认领（认领只看 wakeEvents 参数）。
+      const input = this.write('wake/manual', { note: this.taskText });
 
-    const summary = this.summarize(reason);
-    this.deps.onFinish?.(summary);
+      // ② turn 号：子代理的事件视图是空的（看不见主日志的 turn），必须由日志高水位给出全局下限，
+      //   再与父 turn 取大值——子代理的 turn 永远排在派它的那次调用之后。
+      const turnBase = Math.max(await allocateTurnBase(this.rt.log), this.parentTurn);
+      this.turn = turnBase + 1;
 
-    const text = renderSummary(summary);
-    return reason.kind === 'completed'
-      ? okResult(text)
-      : errorResult(text, TASK_ERROR_CODES.incomplete);
+      // ③ 工具集与子代理循环
+      const registry = this.buildRegistry();
+      const reason = await runTurn(this.loopDeps(registry, turnBase), [input]);
+
+      // ④ 撞刹车时把事实写下来：判定版 guard 不持有事件写入通道（那是宿主的 emit），
+      //   而"哪一层、上限多少、实际多少"只有此刻知道——由本模块补这一条，且只补一次。
+      this.settleBreach(reason);
+
+      const summary = this.summarize(reason);
+      this.settleSubagent(reason, summary);
+      this.deps.onFinish?.(summary);
+
+      const text = renderSummary(summary);
+      return reason.kind === 'completed'
+        ? okResult(text)
+        : errorResult(text, TASK_ERROR_CODES.incomplete);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!subagentRegistry?.hasTerminalEventWritten(this.agentId)) {
+        const failedEvent = this.write('subagent/failed', {
+          agentId: this.agentId,
+          profileId: this.profileId,
+          parentCallId: this.callId,
+          parentTurn: this.parentTurn,
+          status: 'failed',
+          error: msg,
+          code: TASK_ERROR_CODES.incomplete,
+          tokensUsed: this.projection.budget.tokensTask - this.baselineTokensTask,
+          ...(tokenLimit > 0 ? { tokenLimit } : {}),
+        });
+        subagentRegistry?.ingestEvent(failedEvent);
+      }
+      subagentRegistry?.markSettled(this.agentId, 'failed', {
+        error: msg,
+        tokensUsed: this.projection.budget.tokensTask - this.baselineTokensTask,
+        ...(tokenLimit > 0 ? { tokenLimit } : {}),
+      });
+      throw err;
+    } finally {
+      if (this.signal !== undefined) {
+        this.signal.removeEventListener('abort', onParentAbort);
+      }
+    }
   }
 
   // ── 装配 ──
@@ -600,7 +683,8 @@ class SubagentRun {
     if (rt.skillCatalog !== undefined) deps.skillCatalog = rt.skillCatalog;
     // 单条回执上限与父同一把尺：不给它，子代理自己的上下文就没有这条界
     if (rt.blobOffload !== undefined) deps.blobOffload = rt.blobOffload;
-    if (this.signal !== undefined) deps.signal = this.signal;
+    // 透传子代理专属 AbortSignal（同时级联父 signal 与控制面 cancel）
+    deps.signal = this.abortController.signal;
     // 计划模式门**必须与父共用同一个实例**：子代理手里的工具与父是同一批（含 pwsh /
     // http_post / safe_write），不传它就等于"用 task 派一个子代理"能绕过事前人审——
     // 而那正是 planMode 唯一要防的事。executor 的拦截点读的就是这个门。
@@ -611,10 +695,20 @@ class SubagentRun {
 
   private budgetHook(): AgentLoopBudget {
     const guard = this.guard;
+    const subagentRegistry = this.rt.subagentRegistry;
+    const agentId = this.agentId;
     const hook: AgentLoopBudget = {
       checkBeforeStep: (projection) => guard.checkBeforeStep(projection),
     };
-    if (guard.softHint !== undefined) hook.softHint = (projection) => guard.softHint!(projection);
+    if (guard.softHint !== undefined || subagentRegistry !== undefined) {
+      hook.softHint = (projection) => {
+        const baseHint = guard.softHint?.(projection) ?? null;
+        const injected = subagentRegistry?.drainPendingMessages(agentId) ?? [];
+        if (injected.length === 0) return baseHint;
+        const msgBlock = `[来自宿主的追加消息]\n${injected.join('\n')}`;
+        return baseHint === null ? msgBlock : `${baseHint}\n\n${msgBlock}`;
+      };
+    }
     if (guard.stepCallLimit !== undefined) hook.stepCallLimit = () => guard.stepCallLimit!();
     if (guard.noteStepOverflow !== undefined) {
       hook.onStepOverflow = (actual) => guard.noteStepOverflow!(actual);
@@ -740,9 +834,131 @@ class SubagentRun {
     if (event.type === 'step/start') this.steps += 1;
     if (event.type === 'message/assistant') {
       const text = event.data.text;
-      if (text !== null && text.trim() !== '') this.lastText = text;
+      if (text !== null && text.trim() !== '') {
+        this.lastText = text;
+        const used = this.projection.budget.tokensTask - this.baselineTokensTask;
+        const limit = this.guard.limitOf?.('task') ?? 0;
+        const reportEvent = this.write('subagent/report', {
+          agentId: this.agentId,
+          profileId: this.profileId,
+          parentCallId: this.callId,
+          parentTurn: this.parentTurn,
+          status: 'running',
+          report: text,
+          tokensUsed: used,
+          ...(limit > 0 ? { tokenLimit: limit } : {}),
+        });
+        this.rt.subagentRegistry?.ingestEvent(reportEvent);
+      }
     }
   }
+
+  /** 按终态写且仅写一次 subagent/finished | subagent/canceled | subagent/failed */
+  private settleSubagent(reason: TurnEndReason, summary: TaskRunSummary): void {
+    const subagentRegistry = this.rt.subagentRegistry;
+    const limit = summary.tokens.limit ?? 0;
+    const durationMs = Math.max(0, Date.now() - this.startedAtMs);
+    const alreadyWritten = subagentRegistry?.hasTerminalEventWritten(this.agentId) === true;
+
+    if (reason.kind === 'completed') {
+      if (!alreadyWritten) {
+        const ev = this.write('subagent/finished', {
+          agentId: this.agentId,
+          profileId: this.profileId,
+          parentCallId: this.callId,
+          parentTurn: this.parentTurn,
+          status: 'completed',
+          ...(summary.text !== null ? { report: summary.text } : {}),
+          tokensUsed: summary.tokens.used,
+          ...(limit > 0 ? { tokenLimit: limit } : {}),
+          durationMs,
+        });
+        subagentRegistry?.ingestEvent(ev);
+      }
+      subagentRegistry?.markSettled(this.agentId, 'completed', {
+        report: summary.text,
+        error: null,
+        tokensUsed: summary.tokens.used,
+        ...(limit > 0 ? { tokenLimit: limit } : {}),
+      });
+      return;
+    }
+
+    if (reason.kind === 'aborted') {
+      if (!alreadyWritten) {
+        const ev = this.write('subagent/canceled', {
+          agentId: this.agentId,
+          profileId: this.profileId,
+          parentCallId: this.callId,
+          parentTurn: this.parentTurn,
+          status: 'canceled',
+          reason: reason.cause,
+          tokensUsed: summary.tokens.used,
+          ...(limit > 0 ? { tokenLimit: limit } : {}),
+        });
+        subagentRegistry?.ingestEvent(ev);
+      }
+      subagentRegistry?.markSettled(this.agentId, 'canceled', {
+        report: summary.text,
+        tokensUsed: summary.tokens.used,
+        ...(limit > 0 ? { tokenLimit: limit } : {}),
+      });
+      return;
+    }
+
+    const errText = describeReason(reason);
+    if (!alreadyWritten) {
+      const ev = this.write('subagent/failed', {
+        agentId: this.agentId,
+        profileId: this.profileId,
+        parentCallId: this.callId,
+        parentTurn: this.parentTurn,
+        status: 'failed',
+        error: errText,
+        code: TASK_ERROR_CODES.incomplete,
+        tokensUsed: summary.tokens.used,
+        ...(limit > 0 ? { tokenLimit: limit } : {}),
+      });
+      subagentRegistry?.ingestEvent(ev);
+    }
+    subagentRegistry?.markSettled(this.agentId, 'failed', {
+      report: summary.text,
+      error: errText,
+      tokensUsed: summary.tokens.used,
+      ...(limit > 0 ? { tokenLimit: limit } : {}),
+    });
+  }
+}
+
+/**
+ * 为 `SubagentRegistry` 构造基于 `TaskRuntimeResolver` 的后台恢复执行器。
+ * 宿主装配时调用 `registry.setResumeRunner(createSubagentResumeRunner(resolver, registry))` 即可启用恢复。
+ */
+export function createSubagentResumeRunner(
+  resolver: TaskRuntimeResolver,
+  registry: SubagentRegistry,
+): SubagentResumeRunner {
+  return async (req) => {
+    const rt = resolver();
+    if (rt === null) {
+      registry.markSettled(req.agentId, 'failed', { error: '宿主运行期尚未就绪，无法恢复子代理' });
+      return;
+    }
+    const wiredRt: TaskRuntime = { ...rt, subagentRegistry: registry };
+    const run = new SubagentRun({
+      deps: { runtime: resolver, subagentRegistry: registry, profileId: req.profileId },
+      rt: wiredRt,
+      depth: 1,
+      maxDepth: DEFAULT_MAX_DEPTH,
+      callId: req.parentCallId,
+      parentTurn: req.parentTurn,
+      taskText: req.taskText,
+      workspaceRoot: req.workspaceRoot,
+      ...(req.boundaryRoot !== undefined ? { boundaryRoot: req.boundaryRoot } : {}),
+      signal: rt.signal,
+    });
+    await run.execute();
+  };
 }
 
 // ──────────────────────────────── 小工具 ────────────────────────────────
@@ -771,30 +987,55 @@ function childProjectionOf(parent: Projection): Projection {
 }
 
 /**
- * turn 号高水位：单实例锁保证同一时刻只有一个分配者，所以内存高水位是可靠的。
- * 首次使用时全量扫一次日志取最大值（与 recover 的编号口径同源：日志里的最大 turn + 1），
- * 之后在内存里递增——否则每次 task 调用都要扫一遍全量日志。
+ * turn 号高水位（按 EventLog 实例隔离）：
+ * - 使用 WeakMap<EventLog, ...> 避免同进程多 EventLog 实例串号，也不阻止旧实例 GC；
+ * - 首次扫描包裹 try/finally 重置 `scanning = null`，确保 `readAll()` 偶发异常后
+ *   不会留下永久 rejected 的 Promise 导致后续所有子代理死锁。
  */
-const turnHighWater = { value: 0, scanned: false };
-let scanning: Promise<void> | null = null;
+interface TurnHighWaterState {
+  value: number;
+  scanned: boolean;
+  scanning: Promise<void> | null;
+}
+
+const turnHighWaters = new WeakMap<EventLog, TurnHighWaterState>();
+
+function turnHighWaterOf(log: EventLog): TurnHighWaterState {
+  let state = turnHighWaters.get(log);
+  if (state === undefined) {
+    state = { value: 0, scanned: false, scanning: null };
+    turnHighWaters.set(log, state);
+  }
+  return state;
+}
 
 async function allocateTurnBase(log: EventLog): Promise<number> {
-  if (!turnHighWater.scanned) {
-    scanning ??= (async () => {
-      let max = turnHighWater.value;
-      for await (const event of log.readAll()) {
-        if (event.type === 'turn/start' && event.data.turn > max) max = event.data.turn;
-      }
-      turnHighWater.value = max;
-      turnHighWater.scanned = true;
-    })();
-    await scanning;
+  const state = turnHighWaterOf(log);
+  if (!state.scanned) {
+    if (state.scanning === null) {
+      state.scanning = (async () => {
+        try {
+          let max = state.value;
+          for await (const event of log.readAll()) {
+            if (event.type === 'turn/start' && event.data.turn > max) max = event.data.turn;
+          }
+          state.value = max;
+          state.scanned = true;
+        } finally {
+          state.scanning = null;
+        }
+      })();
+    }
+    await state.scanning;
   }
-  const base = turnHighWater.value;
+  const base = state.value;
   // 预占：本次子代理必然拿到 base + 1（TurnRunner 的 maxTurn() 在空视图下为 0）
-  turnHighWater.value = base + 1;
+  state.value = base + 1;
   return base;
 }
+
+/** 仅供单测验证首次扫描异常恢复与多 EventLog 实例隔离 */
+export const _allocateTurnBaseForTest = allocateTurnBase;
 
 /** 结局 → 交给父模型的文本。父模型只该看到"结论 + 代价 + 要不要接着干"，不该看到子代理的内部流水 */
 function renderSummary(summary: TaskRunSummary): string {

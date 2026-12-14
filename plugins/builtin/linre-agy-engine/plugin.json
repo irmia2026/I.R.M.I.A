@@ -1,0 +1,12 @@
+{
+  "apiVersion": 2,
+  "id": "linre-agy-engine",
+  "version": "0.1.0",
+  "engine": {
+    "irmia": ">=0.1.0-beta.14"
+  },
+  "contributions": {
+    "skills": []
+  },
+  "permissions": []
+}

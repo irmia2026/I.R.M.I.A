@@ -1,6 +1,6 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { PACKAGE_ROOT } from './paths.mjs';
@@ -158,14 +158,39 @@ export function createMemeDb(options = {}) {
   const packageRoot = options.packageRoot || PACKAGE_ROOT;
   const pluginDataDir = options.pluginDataDir;
   if (!pluginDataDir) throw new Error('pluginDataDir is required');
+  const lazyAutomaton = options.lazyAutomaton !== false;
   const bundledDir = join(packageRoot, 'data');
   const bundledPath = options.bundledPath || join(bundledDir, 'memes.db');
   const seedPath = join(pluginDataDir, 'memes.seed.db');
   const userPath = join(pluginDataDir, 'memes.db');
 
+  function findFallbackSeedPath() {
+    const candidates = [];
+    const envSeed = (process.env.MEMEWIKI_SEED_DB || '').trim();
+    if (envSeed) candidates.push(resolve(envSeed));
+    candidates.push(bundledPath, seedPath);
+    // 打包目录缺少 data/ 时，向上回溯查找仓库 data/plugin-data/linre-memewiki/memes.db
+    let cur = resolve(packageRoot);
+    for (let i = 0; i < 6; i += 1) {
+      candidates.push(join(cur, 'data', 'plugin-data', 'linre-memewiki', 'memes.db'));
+      candidates.push(join(cur, 'data', 'memes.db'));
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    for (const cand of candidates) {
+      if (cand && cand !== userPath && existsSync(cand)) {
+        try {
+          if (statSync(cand).size > 0) return cand;
+        } catch {}
+      }
+    }
+    return '';
+  }
+
   function materializeSeedPath() {
-    if (existsSync(bundledPath)) return bundledPath;
-    if (existsSync(seedPath)) return seedPath;
+    const existingSeed = findFallbackSeedPath();
+    if (existingSeed) return existingSeed;
     if (!existsSync(bundledDir)) return '';
     const partNames = readdirSync(bundledDir)
       .filter((name) => name.startsWith('memes.db.gz.part'))
@@ -174,9 +199,16 @@ export function createMemeDb(options = {}) {
     mkdirSync(pluginDataDir, { recursive: true });
     const raw = gunzipSync(Buffer.concat(partNames.map((name) => readFileSync(join(bundledDir, name)))));
     const tmp = join(pluginDataDir, `memes.seed.${process.pid}.${Date.now()}.tmp`);
-    writeFileSync(tmp, raw);
-    if (!existsSync(seedPath)) {
-      renameSync(tmp, seedPath);
+    try {
+      writeFileSync(tmp, raw);
+      if (!existsSync(seedPath)) {
+        renameSync(tmp, seedPath);
+      } else {
+        unlinkSync(tmp);
+      }
+    } catch (err) {
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch {}
+      if (!existsSync(seedPath)) throw err;
     }
     return seedPath;
   }
@@ -199,10 +231,16 @@ export function createMemeDb(options = {}) {
   function loadAutomaton(conn) {
     if (!conn) {
       automaton = { patterns: [], nodes: [{ next: new Map(), fail: 0, out: [] }] };
-      return;
+      return automaton;
     }
     const rows = conn.prepare('SELECT title, aliases FROM memes').all();
     automaton = buildAutomaton(rows);
+    return automaton;
+  }
+
+  function ensureAutomaton(conn) {
+    if (automaton !== null) return automaton;
+    return loadAutomaton(conn);
   }
 
   function getReadConn() {
@@ -212,9 +250,11 @@ export function createMemeDb(options = {}) {
       if (!readConn || !usingUser || mtime !== userMtimeMs) {
         closeRead();
         readConn = new DatabaseSync(userPath, { readOnly: true });
+        try { readConn.exec('PRAGMA busy_timeout = 5000'); } catch {}
         usingUser = true;
         userMtimeMs = mtime;
-        loadAutomaton(readConn);
+        automaton = null;
+        if (!lazyAutomaton) loadAutomaton(readConn);
       }
       return readConn;
     }
@@ -223,10 +263,12 @@ export function createMemeDb(options = {}) {
       const baseDb = materializeSeedPath();
       if (baseDb && existsSync(baseDb)) {
         readConn = new DatabaseSync(baseDb, { readOnly: true });
+        try { readConn.exec('PRAGMA busy_timeout = 5000'); } catch {}
       }
       usingUser = false;
       userMtimeMs = -1;
-      loadAutomaton(readConn);
+      automaton = null;
+      if (!lazyAutomaton) loadAutomaton(readConn);
     }
     return readConn;
   }
@@ -242,15 +284,29 @@ export function createMemeDb(options = {}) {
     if (!existsSync(userPath)) {
       const baseDb = materializeSeedPath();
       if (baseDb && existsSync(baseDb)) {
-        copyFileSync(baseDb, userPath);
+        // 先拷至临时文件再原子重命名，避免多进程冷拷贝相互写坏 SQLite
+        const tmpDb = `${userPath}.init-${process.pid}-${Date.now()}.tmp`;
+        try {
+          copyFileSync(baseDb, tmpDb);
+          if (!existsSync(userPath)) {
+            renameSync(tmpDb, userPath);
+          } else {
+            unlinkSync(tmpDb);
+          }
+        } catch (err) {
+          try { if (existsSync(tmpDb)) unlinkSync(tmpDb); } catch {}
+          if (!existsSync(userPath)) throw err;
+        }
       } else {
         const initConn = new DatabaseSync(userPath);
+        initConn.exec('PRAGMA journal_mode = WAL');
         initConn.exec(SCHEMA_SQL);
         initConn.close();
       }
     }
     const writeConn = new DatabaseSync(userPath);
     writeConn.exec('PRAGMA busy_timeout = 8000');
+    try { writeConn.exec('PRAGMA journal_mode = WAL'); } catch {}
     writeConn.exec(SCHEMA_SQL);
     return writeConn;
   }
@@ -301,9 +357,10 @@ export function createMemeDb(options = {}) {
 
   function matchMessage(text, opts = {}) {
     const conn = getReadConn();
-    if (!conn || !automaton) return [];
+    if (!conn) return [];
+    const ac = ensureAutomaton(conn);
     const limit = opts.limit ?? 2;
-    const titles = runMatch(automaton, text, limit);
+    const titles = runMatch(ac, text, limit);
     if (titles.length === 0) return [];
     const stmt = conn.prepare('SELECT * FROM memes WHERE title = ?');
     const out = [];
@@ -443,7 +500,7 @@ export function createMemeDb(options = {}) {
       conn.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(total));
       const row = conn.prepare('SELECT * FROM memes WHERE title = ?').get(title);
       invalidate();
-      getReadConn();
+      if (!lazyAutomaton) getReadConn();
       return { row, total };
     } finally {
       conn.close();
@@ -459,7 +516,7 @@ export function createMemeDb(options = {}) {
       const total = Number(conn.prepare('SELECT COUNT(*) AS n FROM memes').get()?.n || 0);
       conn.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(total));
       invalidate();
-      getReadConn();
+      if (!lazyAutomaton) getReadConn();
       return { deleted: Number(info?.changes || 0), total };
     } finally {
       conn.close();
@@ -476,11 +533,14 @@ export function createMemeDb(options = {}) {
     automaton = null;
   }
 
-  getReadConn();
+  if (!lazyAutomaton) {
+    getReadConn();
+  }
 
   return {
     bundledPath,
     userPath,
+    isAutomatonLoaded: () => automaton !== null,
     getStats,
     getAllTitlesAndSlugs,
     getByTitle,

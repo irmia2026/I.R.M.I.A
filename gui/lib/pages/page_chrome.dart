@@ -41,7 +41,7 @@ class PageHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(26, 22, 26, 0),
       child: Column(
@@ -61,16 +61,18 @@ class PageHeader extends StatelessWidget {
                           fontSize: 10,
                           fontWeight: FontWeight.w800,
                           letterSpacing: 1.1,
-                          color: scheme.primary,
+                          color: mood.primary,
                         ),
                       ),
                       const SizedBox(height: 7),
                     ],
                     Text(title,
                         style: TextStyle(
-                            fontSize: titleSize ?? 20, fontWeight: FontWeight.w600)),
+                            fontSize: titleSize ?? 20,
+                            fontWeight: FontWeight.w600,
+                            color: mood.heading)),
                     const SizedBox(height: 4),
-                    Text(subtitle, style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant)),
+                    Text(subtitle, style: TextStyle(fontSize: 13, color: mood.muted)),
                   ],
                 ),
               ),
@@ -85,37 +87,38 @@ class PageHeader extends StatelessWidget {
 }
 
 /// 空态引导条，固定句式：[图标] 还没有 X。从这里开始：[按钮]
-/// hint 补一句下一步说明（可选），tone 用于失败类引导
+/// [onAction] 为 null 时退化为纯说明态（不补「从这里开始：」与动作按钮）；
+/// hint 补一句下一步说明（可选），tone 用于失败类引导。
 class GuideBar extends StatelessWidget {
   const GuideBar({
     super.key,
     required this.icon,
     required this.text,
-    required this.actionLabel,
-    required this.onAction,
+    this.actionLabel = '',
+    this.onAction,
     this.hint,
     this.tone,
   });
 
   final IconData icon;
 
-  /// 状态句，以「还没有 X。」结尾；「从这里开始：」由本组件补足
+  /// 状态句，以「还没有 X。」结尾；有 [onAction] 时由本组件补足「从这里开始：」
   final String text;
   final String actionLabel;
-  final VoidCallback onAction;
+  final VoidCallback? onAction;
   final String? hint;
   final Color? tone;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final color = tone ?? scheme.primary;
+    final mood = MoodPalette.of(context);
+    final color = tone ?? mood.primary;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+        color: Color.alphaBlend(color.withValues(alpha: 0.06), mood.card),
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
         border: Border.all(color: color.withValues(alpha: 0.28)),
       ),
       child: Column(
@@ -127,24 +130,25 @@ class GuideBar extends StatelessWidget {
             runSpacing: 2,
             children: [
               Icon(icon, size: 16, color: color),
-              Text('$text从这里开始：',
-                  style: TextStyle(fontSize: 13, height: 1.5, color: scheme.onSurface)),
-              TextButton(
-                onPressed: onAction,
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  minimumSize: const Size(0, 30),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              Text(onAction == null ? text : '$text从这里开始：',
+                  style: TextStyle(fontSize: 13, height: 1.5, color: mood.ink)),
+              if (onAction != null)
+                TextButton(
+                  onPressed: onAction,
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    minimumSize: const Size(0, 30),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(actionLabel),
                 ),
-                child: Text(actionLabel),
-              ),
             ],
           ),
           if (hint != null)
             Padding(
               padding: const EdgeInsets.only(left: 24, top: 2),
               child: Text(hint!,
-                  style: TextStyle(fontSize: 12, height: 1.6, color: scheme.onSurfaceVariant)),
+                  style: TextStyle(fontSize: 12, height: 1.6, color: mood.muted)),
             ),
         ],
       ),
@@ -206,7 +210,7 @@ class _DetailFoldState extends State<DetailFold> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -221,9 +225,9 @@ class _DetailFoldState extends State<DetailFold> {
             margin: const EdgeInsets.only(top: 6),
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
             decoration: BoxDecoration(
-              color: scheme.surfaceContainer,
+              color: mood.chipBg,
               borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
-              border: Border.all(color: scheme.outlineVariant),
+              border: Border.all(color: mood.edge),
             ),
             child: widget.child,
           ),

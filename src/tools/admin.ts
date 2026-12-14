@@ -60,7 +60,7 @@ import {
   CQ_CODE_PATTERN_SOURCE, ONEBOT_CHANNEL_NAME, ONEBOT_REPLY_SCHEME, isOneBotFamilyChannel,
   parseReplyUrl as parseOneBotReplyUrl, replyUrlOf as oneBotReplyUrlOf,
 } from '../channel/onebot.ts';
-import { CHAT_TYPE_LABELS, channelForNamespace, normalizeSid, parseSid, sessionLabelOf, type SessionEntry } from '../channel/sessions.ts';
+import { CHAT_TYPE_LABELS, channelForNamespace, normalizeSid, parseSid, sessionLabelOf, sidOf, type SessionEntry } from '../channel/sessions.ts';
 // 群里动静（notice）的形状与**逐字行文**都只有一处实现（`noticeLineText`）：这里只负责
 // "给它一个查得到名字的口"，不另写一份渲染（两处各写一遍迟早给出两种说法）
 import { noticeLineText, type ChannelNoticeView, type NoticeNamer } from '../channel/self-identity.ts';
@@ -351,8 +351,10 @@ const REPORT_TEXT_MAX = 64000;
  * （超出就把剩下的直接发完，不让工具被自己的节奏拖死），工具超时 120 秒兜底。
  * `speak.typingEffect=false` 时全部立即发出（等待为 0）。测试里 sleep 可注入，不拖慢用例。
  */
-const SPEAK_MAX_DELAY_MS = 10_000;
+const SPEAK_MAX_DELAY_MS = 4_000;
 const SPEAK_TOTAL_BUDGET_MS = 90_000;
+/** 后置贴图在 speak 回执前最多内联等待毫秒数；超时后转后台完成，绝不让 OneBot 15s 超时锁死全局主循环 */
+const STICKER_INLINE_WAIT_MS = 2_500;
 
 /** 打断检查的粒度：等待被切成小片，每片看一眼"他是不是又说话了" */
 const SPEAK_INTERRUPT_POLL_MS = 100;
@@ -399,11 +401,24 @@ async function sleepUnlessInterrupted(
     return true;
   }
   if (probe.epoch() !== probe.start) return false;
-  let waited = 0;
-  while (waited < ms) {
-    const slice = Math.min(SPEAK_INTERRUPT_POLL_MS, ms - waited);
+  if (sleepOverriddenForTest) {
+    let waited = 0;
+    while (waited < ms) {
+      const slice = Math.min(SPEAK_INTERRUPT_POLL_MS, ms - waited);
+      await sleepFn(slice);
+      waited += slice;
+      if (probe.epoch() !== probe.start) return false;
+    }
+    return true;
+  }
+  // 生产环境用 Date.now() 真实墙钟控制剩余时长，避免 Windows 15.625ms 定时器粒度
+  // 把 100ms 切片循环放大 ~12%
+  const deadline = Date.now() + ms;
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const slice = Math.min(SPEAK_INTERRUPT_POLL_MS, remaining);
     await sleepFn(slice);
-    waited += slice;
     if (probe.epoch() !== probe.start) return false;
   }
   return true;
@@ -434,11 +449,14 @@ function numberedUnreleased(segments: readonly string[]): string {
 }
 
 /** 可注入的 sleep（测试里换成不等待） */
-let sleepFn: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const defaultSleepFn = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+let sleepFn: (ms: number) => Promise<void> = defaultSleepFn;
+let sleepOverriddenForTest = false;
 
 /** 测试用：把等待换成立即返回，不拖慢用例 */
 export function setSleepForTest(fn: ((ms: number) => Promise<void>) | null): void {
-  sleepFn = fn ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
+  sleepOverriddenForTest = fn !== null;
+  sleepFn = fn ?? defaultSleepFn;
 }
 
 // 这里原本还有一个「拆分随机源」注入点，给"逗号按概率切"那套用。用户把口径改成
@@ -463,6 +481,8 @@ export interface PersonaUpdatedPayload {
   diffHash: string;
   by: 'agent' | 'human';
 }
+
+export const SPEAK_REPLY_TO_RE = /^[A-Za-z0-9_.:-]{1,128}$/u;
 
 export interface SpeakSentPayload {
   channel: SpeakChannel;
@@ -498,6 +518,8 @@ export interface SpeakSentPayload {
    * 一行只放一个 id，而"她开口的第一条"是这一行最自然的锚（要撤这一段，从它撤起）。
    */
   messageId?: string;
+  /** 引用回复的目标消息 id（仅显式指定时落键） */
+  replyTo?: string;
 }
 
 export type SpeakChannel = 'log' | 'notify' | 'reply-url';
@@ -541,6 +563,8 @@ export function deliverToSession(input: {
    *（协议端不回 id）——那时这一格缺席，不是缺陷。
    */
   messageId?: string;
+  /** 引用回复的目标消息 id（空值不落键） */
+  replyTo?: string;
 }): SpeakSentPayload {
   return {
     channel: 'reply-url',
@@ -553,6 +577,7 @@ export function deliverToSession(input: {
     // 空串与缺席**分开**：通道层已经把"给不出"归一成缺席了（不带这一格），
     // 这里再兜一次，免得一个 `messageId: ''` 落到日志里被读成"这个 id 是空串"。
     ...(input.messageId === undefined || input.messageId === '' ? {} : { messageId: input.messageId }),
+    ...(input.replyTo === undefined || input.replyTo === '' ? {} : { replyTo: input.replyTo }),
   };
 }
 
@@ -691,6 +716,8 @@ export interface ReplyTarget {
    * 单聊恰好有主动权限，所以这个问题只在群里现形；她还为此连着重试了五次。
    */
   msgId?: string;
+  /** 引用回复的目标消息 id（仅 OneBot 首条气泡附带，官方通道显式忽略） */
+  replyTo?: string;
 }
 
 export type ReplyOutcome =
@@ -787,6 +814,47 @@ export interface MediaRequest {
    *     的地方）把政策判完、把字节读出来，投递口只负责发。**接口没变，填法多了一条**。
    */
   data?: Uint8Array;
+  /** 可选表情包投递标记（由 speak.sticker / linre-stickers 透传至 OneBot sub_type=1） */
+  isSticker?: boolean;
+  subType?: number;
+  stickerSummary?: string;
+}
+
+export interface SpeakStickerSelectInput {
+  mode: 'active' | 'passive';
+  tag?: string;
+  text: string;
+  sid: string;
+  turn?: number;
+  nowMs?: number;
+  recentToolFailure?: boolean;
+}
+
+export interface SpeakStickerSelectResult {
+  send: boolean;
+  mode?: 'active' | 'passive';
+  position?: 'before' | 'after';
+  fallback?: boolean;
+  id?: string;
+  tag?: string;
+  path?: string;
+  reason?: string;
+}
+
+export interface SpeakStickerCommitInput {
+  id: string;
+  mode: 'active' | 'passive';
+  sid: string;
+  channel: string;
+  turn?: number;
+  messageId?: string;
+  nowMs?: number;
+}
+
+/** `speak` 的可选表情包决策与提交钩子（接入 `linre-stickers` 的 `sticker/select` & `sticker/commit`） */
+export interface SpeakStickerAdvisor {
+  select(input: SpeakStickerSelectInput): Promise<SpeakStickerSelectResult | null>;
+  commit(input: SpeakStickerCommitInput): Promise<void>;
 }
 
 /**
@@ -831,7 +899,12 @@ export interface AdminToolsOptions {
    * 一并给出那条唤醒的 `wakeSeq`：回执引用的是哪一条，销账就得销哪一条
    * （见 `ToolContext.claimInterruption`）。
    */
-  userSpoke?: () => { text: string; wakeSeq: number } | null;
+  userSpoke?: (scope?: string | null) => { text: string; wakeSeq: number } | null;
+  /**
+   * 按会话作用域与基准 epoch 消费自 `sinceEpoch` 之后的新插话（支持等待期连发多句全量销账）。
+   * 缺省时回退到 `userSpoke?.(scope)` 以兼容既有测试与调用方。
+   */
+  userSpokeSince?: (scope: string | null | undefined, sinceEpoch: number) => { text: string; wakeSeqs: number[] } | null;
   /** 回投实现，默认用全局 fetch */
   replyPoster?: ReplyPoster;
   /**
@@ -928,7 +1001,10 @@ export interface AdminToolsOptions {
    */
   mentionMessage?: () => { sid: string; messageId: string } | null;
   /** 媒体投递口（`send_media` 用）：宿主注入，缺省时那个工具如实报"没有接线" */
+  /** 媒体投递口（`send_media` 与 `speak.sticker` 用） */
   mediaPoster?: MediaPoster;
+  /** 可选表情包钩子（接入 `linre-stickers` 的 `sticker/select` & `sticker/commit`） */
+  stickerAdvisor?: SpeakStickerAdvisor;
   /**
    * 单个媒体的大小上限（`send_media` 的"读之前先 `stat`"那道闸）：缺省 {@link MEDIA_MAX_BYTES}。
    *
@@ -2774,23 +2850,19 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         text: {
           type: 'string',
           description:
-            '要说的内容（可用 \\n 分气泡，自动断句）。聊天消息：短、口语，'
-            + '允许残缺/倒装/省略，每条至多两短句。'
-            + `建议 ≤${SPEAK_TEXT_SUGGESTED_MAX} 字，超 ${SPEAK_TEXT_MAX} 字直接退回（不截断）；长内容用 report。`,
+            `口语短句，\\n 分气泡；超 ${SPEAK_TEXT_MAX} 字退回，长文用 report`,
         },
         to: {
           type: 'string',
-          // **这里只说"发给谁"**：平台侧的主动/被动、权限、配额那一类机制**不进描述**
-          // （2026-10-07 用户的口径：那是过时知识，"本来就不需要知道"）。理由有两层：
-          //   ① 它是**通道专属**的，而这里的话对每条通道一起说——OneBot 上"要权限、有配额"
-          //      这句是假的（那边发一条就是一条普通消息），她照它行事会少说该说的话；
-          //   ② 发不出去时**回执本来就会如实说清原因**，不需要她在动手之前先背一套平台政策。
-          // 改这里要连带看 `send_media` 的描述与 self-brief 第 ④ 段（同一件事的三处落点）。
-          //
-          // v74（R5）：删掉"发不出去时回执会说清原因"那半句——它是**回执的承诺**，不是这个
-          // 参数的用法；参数格只回答"填什么"。`to` 本身**绝不能删**（发到指定会话必须有它）。
-          description:
-            '发给哪个会话（sid 见外部会话清单）；省略 = 回到本轮叫你说话的那个会话。',
+          description: '目标会话 sid（见会话清单）；省略回本轮会话',
+        },
+        replyTo: {
+          type: 'string',
+          description: '引用消息 id（msg= 或 ·m<id>）；多气泡仅首条带',
+        },
+        sticker: {
+          type: 'string',
+          description: '表情包标签（before: 先发）',
         },
         level: {
           type: 'string',
@@ -2852,6 +2924,28 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // `SELF_BRIEF` §2.1 与工具描述（她**发之前**就能看到），不再靠事后叨叨
         // （回执是最高频、会被后续 160 多个请求反复读回的一行）。
         const level = readNotifyLevel(args);
+        const rawReplyTo = args['replyTo'];
+        let replyTo: string | undefined;
+        if (rawReplyTo !== undefined) {
+          if (typeof rawReplyTo !== 'string') {
+            return errorResult('replyTo 必须是消息 id 字符串（见 msg= 或 ·m<id>）。', TOOL_ERROR_CODES.invalidArgs);
+          }
+          const trimmedReplyTo = rawReplyTo.trim();
+          if (trimmedReplyTo !== '') {
+            if (!SPEAK_REPLY_TO_RE.test(trimmedReplyTo)) {
+              return errorResult(
+                `replyTo 包含非法字符或超长（仅允许字母/数字/_.:-，长度 1..128）：${trimmedReplyTo.slice(0, 32)}`,
+                TOOL_ERROR_CODES.invalidArgs,
+              );
+            }
+            replyTo = trimmedReplyTo;
+          }
+        }
+        const rawSticker = args['sticker'];
+        if (rawSticker !== undefined && typeof rawSticker !== 'string') {
+          return errorResult('sticker 必须是表情包标签字符串。', TOOL_ERROR_CODES.invalidArgs);
+        }
+        const requestedSticker = typeof rawSticker === 'string' ? rawSticker.trim() : '';
         const chars = text.length;
         const lines: string[] = [];
 
@@ -2910,9 +3004,24 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         const perCharMs = typing.typingEffect ? 60_000 / typing.charsPerMinute : 0;
         /** 这一条投递回执的归并键：`read_channel` 按它把一次 speak 归成一行（见 SpeakSentPayload） */
         const spokenKey = { callId: ctx.callId, turn: ctx.turn };
-        // 本次发言的插话基准：取的是"我开口那一刻"的计数，之后只有**又**有人开口才算被打断
+        // 本次发言的插话基准：按会话作用域隔离（桌面='gui'，外部会话=规范化 sid），
+        // 避免群 B 或外部杂讯跨会话误掐断当前正在分段发送的消息。
+        const interruptScope = (() => {
+          if (target === null) return 'gui';
+          const parsedUrl = parseReplyUrlAny(target.url);
+          if (parsedUrl.ok) {
+            return normalizeSid(sidOf(parsedUrl.channel, parsedUrl.chatType, parsedUrl.chatId));
+          }
+          const parsedSid = parseSid(target.url);
+          if (parsedSid !== null && isOneBotFamilyChannel(parsedSid.namespace)) {
+            return normalizeSid(sidOf(parsedSid.namespace, parsedSid.chatType, parsedSid.chatId));
+          }
+          return normalizeSid(target.url);
+        })();
         const epochOf = ctx.interruptEpoch;
-        const probe = epochOf === undefined ? null : { epoch: epochOf, start: epochOf() };
+        const probe = epochOf === undefined
+          ? null
+          : { epoch: () => epochOf(interruptScope), start: epochOf(interruptScope) };
         let waitedMs = 0;
         let sent = 0;
         let emitted = 0;
@@ -2958,12 +3067,80 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         let imNote: string | null = null;
         /** 一段都没开始发之前不许取消——见循环开头那段说明 */
         let started = false;
-        // **开口之前那一次"正在输入"**：一次 speak 至多一次，且在第一个字出去之前
-        //（在打字停顿之前）。它绝不改变这次发言的结果——见 `notifyTypingBeforeSpeaking`。
-        // 两个条件缺一不可：有目标（没目标就没有会话可显示状态）且**真打算说话**
-        //（走到这里说明过了硬门、目标也合法）。被硬门退回的那次一个字都不发，
-        // 那就不该先亮一个"正在输入"再什么都不说。
+        // 表情包选图（Phase 1B）：接入 linre-stickers 的 sticker/select & sticker/commit。
+        // 仅在存在 IM 目标且同时注入 stickerAdvisor + mediaPoster 时生效；插件异常不阻塞正常说话。
+        const stickerMode: 'active' | 'passive' = requestedSticker !== '' ? 'active' : 'passive';
+        let stickerPlan: SpeakStickerSelectResult | null = null;
+        let stickerDeliveredTag: string | null = null;
+        if (
+          target !== null
+          && segments.length > 0
+          && options.stickerAdvisor !== undefined
+          && options.mediaPoster !== undefined
+        ) {
+          try {
+            const candidate = await options.stickerAdvisor.select({
+              mode: stickerMode,
+              ...(requestedSticker !== '' ? { tag: requestedSticker } : {}),
+              text,
+              sid: target.url,
+              turn: ctx.turn,
+            });
+            if (
+              candidate !== null
+              && candidate.send === true
+              && typeof candidate.id === 'string'
+              && candidate.id !== ''
+              && typeof candidate.path === 'string'
+              && candidate.path !== ''
+            ) {
+              stickerPlan = candidate;
+            }
+          } catch {
+            // 插件故障静默降级，不阻塞文本发送
+          }
+        }
+        const deliverSticker = async (): Promise<void> => {
+          if (
+            stickerPlan === null
+            || target === null
+            || options.stickerAdvisor === undefined
+            || options.mediaPoster === undefined
+            || typeof stickerPlan.id !== 'string'
+            || typeof stickerPlan.path !== 'string'
+          ) return;
+          try {
+            const outcome = await options.mediaPoster.post(target, {
+              fileType: 1,
+              path: stickerPlan.path,
+              isSticker: true,
+              subType: 1,
+              ...(typeof stickerPlan.tag === 'string' && stickerPlan.tag !== ''
+                ? { stickerSummary: `[表情包:${stickerPlan.tag}]` }
+                : {}),
+            });
+            if (!outcome.ok) return;
+            const parsedTarget = parseReplyUrlAny(target.url);
+            const channelName = parsedTarget.ok ? parsedTarget.channel : 'unknown';
+            await options.stickerAdvisor.commit({
+              id: stickerPlan.id,
+              mode: stickerPlan.mode ?? stickerMode,
+              sid: target.url,
+              channel: channelName,
+              turn: ctx.turn,
+              ...(outcome.messageId !== undefined && outcome.messageId !== '' ? { messageId: outcome.messageId } : {}),
+            });
+            stickerDeliveredTag = typeof stickerPlan.tag === 'string' && stickerPlan.tag !== ''
+              ? stickerPlan.tag
+              : stickerPlan.id;
+          } catch {
+            // 发图或 commit 异常不破坏文本发送结果，且失败绝不预扣冷却
+          }
+        };
         if (target !== null && segments.length > 0) await notifyTypingBeforeSpeaking(target);
+        if (stickerPlan?.position === 'before') {
+          await deliverSticker();
+        }
         for (let index = 0; index < segments.length; index += 1) {
           const segment = segments[index]!;
           // 每段开头都回头看一眼"他是不是又开口了"，而不是只在等待里看。
@@ -2999,8 +3176,12 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           started = true;
           // IM 紧跟同一段：本地先落（那一跳永远可用），再发出去（那一跳可能失败）。
           // 发出去的就是这一段本身——逐字节原样，与上面那条日志同一份字节。
+          // 多气泡铁律：仅首条（index === 0）附带 replyTo，后续气泡剥离避免刷屏重复引用。
           if (target !== null && imFailure === null) {
-            const outcome = await replyPoster.post(target, segment);
+            const postTarget: ReplyTarget = index === 0 && replyTo !== undefined
+              ? { ...target, replyTo }
+              : target;
+            const outcome = await replyPoster.post(postTarget, segment);
             if (outcome.ok) {
               sent += 1;
               deliveredSegments.push(segment);
@@ -3016,11 +3197,20 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
         // 被打断：把"已经说了什么、什么没说"如实摆出来，再说清那不是故障
         if (interrupted) {
-          const spoke = options.userSpoke?.() ?? null;
-          // 销账：她是**因为看见这条**才被打断的，把它补记进本轮认领账——不记，它就一直
-          // 留在待办里，下一轮被重新认领、同一个问题再答一遍（docs/review.md「未了结」）。
+          const spokeBatch = probe !== null && options.userSpokeSince !== undefined
+            ? options.userSpokeSince(interruptScope, probe.start)
+            : (() => {
+                const single = options.userSpoke?.(interruptScope) ?? null;
+                return single === null ? null : { text: single.text, wakeSeqs: [single.wakeSeq] };
+              })();
+          // 销账：她是**因为看见这些插话**才被打断的，把它们全部补记进本轮认领账——
+          // 不记，就会留在待办里被下一轮重新认领、同一个问题再答一遍（docs/review.md「未了结」）。
           // **只在这个分支里销账**：没被打断说明她没看见它，销了等于把那条消息整个吞掉。
-          if (spoke !== null) ctx.claimInterruption?.(spoke.wakeSeq);
+          if (spokeBatch !== null) {
+            for (const wakeSeq of spokeBatch.wakeSeqs) {
+              ctx.claimInterruption?.(wakeSeq);
+            }
+          }
           // **已经吐出去的那几条，照样是"她说出去的话"**：收不回来，read_channel 里就该有
           // ——不记的话她会以为自己没说（而群里已经看到了）。只记送成的那些（`sent`），
           // 一个字都不多记；一条都没送成（本地那几段不算"发到那个会话"）就不写这条回执。
@@ -3037,13 +3227,14 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
               parts: sent,
               // 这一段的平台 id（拿得到就带；一行只放一个，见 firstMessageIdOfDelivered）
               ...deliveredIdKey(),
+              ...(replyTo === undefined ? {} : { replyTo }),
               ...spokenKey,
             }) satisfies SpeakSentPayload);
           }
           const said = segments.slice(0, emitted).join('／');
           const unreleased = segments.slice(emitted);
           return okResult([
-            spoke === null ? '发言被打断：他刚发来新消息。' : `发言被打断：他刚说「${spoke.text}」。`,
+            spokeBatch === null ? '发言被打断：他刚发来新消息。' : `发言被打断：他刚说「${spokeBatch.text}」。`,
             `- 已经发出去的（收不回来了）：${emitted === 0 ? '一条都没发' : `${emitted} 条——${said}`}`,
             `- 没来得及发的（${unreleased.length} 条）：${numberedUnreleased(unreleased)}`,
             ...(imNote === null ? [] : [`- ${imNote}`]),
@@ -3103,6 +3294,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             parts: segments.length,
             // 整段跑完：id 是这一整段第一条气泡的（见 firstMessageIdOfDelivered）
             ...deliveredIdKey(),
+            ...(replyTo === undefined ? {} : { replyTo }),
             ...spokenKey,
           }) satisfies SpeakSentPayload);
           // v74（用户 2026-10-20 的**最终口径**）：成功回执不印坐标、不回显正文、
@@ -3137,6 +3329,23 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
            */
           lines.push(`已进 ${target.url} 的聊天记录——read_channel 里行首「${SELF_SPEAK_LABEL}」那一行`
             + '就是你刚说的这句（要核对或撤回都看它）');
+          if (stickerPlan !== null && stickerPlan.position !== 'before') {
+            // 有界内联等待：正常内网发图 100ms~2s 内完成后照常附带回执；
+            // 一旦 OneBot 图床/网络抽风超 2.5s，立即释放 speak 返回并在后台完成贴图，绝不锁死主循环
+            const stickerTask = deliverSticker().catch(() => undefined);
+            let inlineTimer: ReturnType<typeof setTimeout> | null = null;
+            await Promise.race([
+              stickerTask,
+              new Promise<void>((resolveWait) => {
+                inlineTimer = setTimeout(resolveWait, STICKER_INLINE_WAIT_MS);
+                inlineTimer.unref?.();
+              }),
+            ]);
+            if (inlineTimer !== null) clearTimeout(inlineTimer);
+          }
+          if (stickerDeliveredTag !== null) {
+            lines.push(`已附发表情包（${stickerDeliveredTag}）`);
+          }
         }
         // 降级提醒单独一行，且**排在投递结论之后**：先答"发没发出去"，再答"发成什么样"。
         // 它只在通道明确带回降级事实时出现（例如 markdown 被拒、按纯文本发的）——
@@ -3190,6 +3399,28 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         const args = argsRecord(rawArgs, 'report');
         const text = requiredString(args, 'text', { maxLength: REPORT_TEXT_MAX });
         const level = readNotifyLevel(args);
+        const rawReplyTo = args['replyTo'];
+        let replyTo: string | undefined;
+        if (rawReplyTo !== undefined) {
+          if (typeof rawReplyTo !== 'string') {
+            return errorResult('replyTo 必须是消息 id 字符串（见 msg= 或 ·m<id>）。', TOOL_ERROR_CODES.invalidArgs);
+          }
+          const trimmedReplyTo = rawReplyTo.trim();
+          if (trimmedReplyTo !== '') {
+            if (!SPEAK_REPLY_TO_RE.test(trimmedReplyTo)) {
+              return errorResult(
+                `replyTo 包含非法字符或超长（仅允许字母/数字/_.:-，长度 1..128）：${trimmedReplyTo.slice(0, 32)}`,
+                TOOL_ERROR_CODES.invalidArgs,
+              );
+            }
+            replyTo = trimmedReplyTo;
+          }
+        }
+        const rawSticker = args['sticker'];
+        if (rawSticker !== undefined && typeof rawSticker !== 'string') {
+          return errorResult('sticker 必须是表情包标签字符串。', TOOL_ERROR_CODES.invalidArgs);
+        }
+        const requestedSticker = typeof rawSticker === 'string' ? rawSticker.trim() : '';
         const chars = text.length;
         const lines: string[] = [];
         const resolved = resolveTarget(
@@ -4289,7 +4520,24 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          * 她 report 出站后那一篇是一条 `speak/sent`、不是平台消息；不含它的话，"刚报告过、
          * 回头核对"必然得到「没有新消息」——她要找的那一行永远拿不到，她会据此再发一遍。
          */
-        const unread = firstSight ? pool : pool.filter((item) => eventSeqOf(item) > prevSeq);
+        const unread = firstSight
+          ? pool
+          : pool.filter((item) => {
+              const seq = eventSeqOf(item);
+              if (seq <= prevSeq) return false;
+              // 重启后若水位早于当前外部取数窗口（prevSeq === 0 且 durableMark > 0），
+              // 早于取数窗口下界 fetchFloor 的多日前历史 `（我）` 不应混入当前屏 unread 挤占最新外部消息
+              if (
+                prevSeq === 0
+                && durableMark > 0
+                && windowItems.length > 0
+                && isChannelSpoken(item)
+                && seq < fetchFloor
+              ) {
+                return false;
+              }
+              return true;
+            });
         /**
          * 往回翻的落点（＝页脚或"没有新消息"那句话里让她填进 `before` 的那个数）。
          *
@@ -4999,16 +5247,37 @@ function incrementalWindow(
    *（写这条时刚踩到：6 行她自己的话 + 8 条新消息 = 14 行，而她要的是 8 行）。
    */
   const unreadSeqs = new Set(unread.map((item) => eventSeqOf(item)));
-  for (let i = 0; i < pool.length; i += 1) {
+  const hasNonSpokenUnread = unread.some((item) => !isChannelSpoken(item));
+  // 存在外部未读消息时，优先预占的她自己的发言不得吃光全部名额（最多预占剩余名额的一半；
+  // 若外部新消息较少，后面从新往旧的补位循环照样会把其余未读发言补进同一屏）
+  const remainingBeforeSpoken = Math.max(0, limit - kept.size);
+  const maxSpokenPriority = hasNonSpokenUnread
+    ? (remainingBeforeSpoken <= 1 ? 0 : Math.floor(remainingBeforeSpoken / 2))
+    : remainingBeforeSpoken;
+  let spokenPriorityAdded = 0;
+  for (let i = pool.length - 1; i >= 0 && spokenPriorityAdded < maxSpokenPriority; i -= 1) {
     const item = pool[i]!;
     if (!isChannelSpoken(item) || !unreadSeqs.has(eventSeqOf(item))) continue;
     let back = i;
     while (back > 0 && isChannelSpoken(pool[back - 1]!)) back -= 1;
     let forward = i;
     while (forward + 1 < pool.length && isChannelSpoken(pool[forward + 1]!)) forward += 1;
-    for (let k = back; k <= forward; k += 1) kept.set(eventSeqOf(pool[k]!), pool[k]!);
+    // 块内从最新往旧纳入，保住她最近刚说出去的话且绝不撑破配额
+    for (let k = forward; k >= back && spokenPriorityAdded < maxSpokenPriority; k -= 1) {
+      const seq = eventSeqOf(pool[k]!);
+      if (!kept.has(seq)) {
+        kept.set(seq, pool[k]!);
+        spokenPriorityAdded += 1;
+      }
+    }
+    i = back;
   }
-  // 剩下的名额给**最近的新消息**（从新往旧数，凑满 limit 就停）——丢的是最旧的那几条
+  // 剩下的名额优先给非 spoken 的最近新消息，若还有富余再补齐剩余未读发言（从新往旧，凑满 limit 就停）
+  for (let i = unread.length - 1; i >= 0 && kept.size < limit; i -= 1) {
+    const item = unread[i]!;
+    if (isChannelSpoken(item)) continue;
+    kept.set(eventSeqOf(item), item);
+  }
   for (let i = unread.length - 1; i >= 0 && kept.size < limit; i -= 1) {
     const item = unread[i]!;
     kept.set(eventSeqOf(item), item);

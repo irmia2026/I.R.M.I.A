@@ -26,7 +26,7 @@ import type {
   ReasoningMessage, RenderHistoryRewrite, StepEnd, StepStart, ToolCall, ToolResult, TurnEnd, TurnStart,
 } from '../src/log/types.ts';
 import { defaultVisibility } from '../src/log/types.ts';
-import { DsClientError, type DsClient, type DsRequest, type DsStreamResult } from '../src/model/ds-client.ts';
+import { DsClientError, type DsClient, type DsInputMessage, type DsRequest, type DsStreamResult } from '../src/model/ds-client.ts';
 import { NOW_LAYER_BANNER, RENDER_VERSION, TURN_BLOCK_BANNER } from '../src/model/render.ts';
 import { planTodoWrite } from '../src/persona/todo-state.ts';
 import {
@@ -37,6 +37,8 @@ import type { ReasoningEchoRepair } from '../src/model/render.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
+import { assertDsInputItems, contentText, isDsMessageItem } from './helpers/render-assert.ts';
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
 
@@ -312,10 +314,10 @@ test('M2-3/M2-6 一轮工具调用：两阶段落库、step/end 两条、第二�
   // 所以下面这条断言同时是一道**回归闸**：谁再按区段级加一条"段首必须 reasoning"的
   // fail-closed，这里就会在发送前抛、本用例当场红。
   const second = model.requests[1]!;
-  const items = second.input as Array<Record<string, unknown>>;
-  assert.equal(items.filter(item => item['type'] === 'function_call').length, 1);
-  assert.equal(items.filter(item => item['type'] === 'function_call_output').length, 1);
-  assert.equal(items.some(item => item['type'] === 'reasoning'), false);
+  const items = assertDsInputItems(second.input);
+  assert.equal(items.filter(item => item.type === 'function_call').length, 1);
+  assert.equal(items.filter(item => item.type === 'function_call_output').length, 1);
+  assert.equal(items.some(item => item.type === 'reasoning'), false);
 });
 
 // ──────────────────────────────── ③ 流式中断 ────────────────────────────────
@@ -792,17 +794,17 @@ test('v31 回归：todo 工具写进 STATE 的清单，在同轮后续 step 的�
 
   /** 某一步请求里此刻层那条的全文（任务卡就在里面） */
   const nowLayerOf = (n: number): string => {
-    const items = (model.requests[n]!.input ?? []) as Array<Record<string, unknown>>;
-    const hit = items.find(item =>
-      typeof item['content'] === 'string' && String(item['content']).includes(NOW_LAYER_BANNER));
+    const items = assertDsInputItems(model.requests[n]!.input);
+    const hit = items.find((item): item is DsInputMessage =>
+      isDsMessageItem(item) && contentText(item.content).includes(NOW_LAYER_BANNER));
     assert.ok(hit !== undefined, `第 ${n + 1} 步的请求里必须有此刻层`);
-    return String(hit!['content']);
+    return contentText(hit.content);
   };
   /** 这一步的请求里有几条固定块（v31：第 2 步起 0 条） */
   const blockCountOf = (n: number): number => {
-    const items = (model.requests[n]!.input ?? []) as Array<Record<string, unknown>>;
+    const items = assertDsInputItems(model.requests[n]!.input);
     return items.filter(item =>
-      typeof item['content'] === 'string' && String(item['content']).includes(TURN_BLOCK_BANNER)).length;
+      isDsMessageItem(item) && contentText(item.content).includes(TURN_BLOCK_BANNER)).length;
   };
 
   // ① 第 1 步：清单还没写（它写在这一步里），此刻层里当然没有未完成项
@@ -865,7 +867,7 @@ test('M2-2 请求可重建：同一批日志事件重新派生，请求字节一
 
   // 比的是**发往模型的那四个键**（model / instructions / input / tools）：请求字节由 agent-loop 的
   // toDsRequest 显式装配，`context` 是 2026-10-03 加的渲染副产物（上下文归因），不在这四键里。
-  const wire = (r: { model: string; instructions: string; input: unknown; tools: unknown }): string =>
+  const wire = (r: { model?: string; instructions?: string; input: unknown; tools?: unknown }): string =>
     JSON.stringify({ model: r.model, instructions: r.instructions, input: r.input, tools: r.tools });
   assert.equal(wire(rebuilt), wire(captured));
   // 归因同样可重建：运行期把它写进了 budget/consumed，重放派生出来的必须是同一份（重放保真）
@@ -1009,7 +1011,7 @@ test('⑥b 首步超时：结局是可读的 error，输入**退回队列**（�
   assert.equal(ofType(events, 'input/discarded').length, 0, '退回 ≠ 作废');
 
   // 观测两格：耗时是**实测值**（原来写死 0），重试计数走 `error.attempts - 1`（测试替身没有订阅口）
-  const consumed = ofType(events, 'budget/consumed').filter(e => e.data.finishReason === 'failed');
+  const consumed = eventsOfType(events, 'budget/consumed').filter(e => e.data.finishReason === 'failed');
   assert.equal(consumed.length, 1);
   assert.ok(consumed[0]!.data.durationMs >= 0);
   assert.notEqual(consumed[0]!.data.durationMs, undefined);
@@ -1050,7 +1052,7 @@ test('⑥b 非首步超时：step 标失败但本轮的活不作废 —— **输
   assert.equal(ofType(events, 'input/discarded').length, 0);
   assert.equal(harness.projection.pending.length, 0, '这一轮认领的输入留在这一轮（不再回队列）');
 
-  const consumed = ofType(events, 'budget/consumed').filter(e => e.data.finishReason === 'failed');
+  const consumed = eventsOfType(events, 'budget/consumed').filter(e => e.data.finishReason === 'failed');
   assert.equal(consumed.length, 1);
   assert.equal(consumed[0]!.data.step, 2, '记在失败的那一步上');
 });
@@ -1599,6 +1601,7 @@ function repairOf(
 ): ReasoningEchoRepair {
   return {
     dropped, restored: [], orphanItems: 0, orphanAssistants: [], overChars: 0,
+    omitted: { groups: 0, items: 0, chars: 0 },
     kept: { groups: 0, items: 0, chars: 0 }, ok: true, ...extra,
   };
 }

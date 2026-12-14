@@ -182,3 +182,104 @@ rl.on('line', async (line) => {
   });
   assert.deepEqual(resolveCalls, [{ id: 'with-cap', params: { attachmentId: 'deadbeef' } }]);
 });
+
+test('AdapterSupervisor 启动崩溃捕获脱敏 stderr、只报一次 onFailure，并支持修复后自动恢复', async (t) => {
+  const dir = tempDirSync('irmia-adapter-crash-');
+  const workerFile = join(dir, 'worker.mjs');
+  writeFileSync(workerFile, `
+process.stderr.write('boom: Authorization: Bearer super_secret_token_999\\n');
+process.exit(1);
+`, 'utf8');
+
+  const bus = new AfterCommitEventBus({ handlerTimeoutMs: 2_000 });
+  const failures: Array<{ id: string; message: string }> = [];
+  const supervisor = new AdapterSupervisor({
+    eventBus: bus,
+    handshakeTimeoutMs: 2_000,
+    requestTimeoutMs: 2_000,
+    onFailure: (id, error) => failures.push({ id, message: error instanceof Error ? error.message : String(error) }),
+  });
+  t.after(async () => {
+    await supervisor.stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const spec = {
+    id: 'crash-worker',
+    version: '1.0.0',
+    contentHash: '3'.repeat(64),
+    worker: workerFile,
+    capabilities: ['event.observe'],
+    cwd: dir,
+  };
+
+  await supervisor.start([spec]);
+  assert.equal(failures.length, 1, '握手启动失败只应触发一次 onFailure（不重复回调）');
+  const statusAfterCrash = supervisor.statuses().find((s) => s.id === 'crash-worker');
+  assert.equal(statusAfterCrash?.state, 'failed');
+  assert.match(statusAfterCrash?.error ?? '', /boom:/u, '错误信息必须包含捕获到的 stderr');
+  assert.doesNotMatch(statusAfterCrash?.error ?? '', /super_secret_token_999/u, 'stderr 里的敏感凭据必须脱敏');
+
+  // 修复 worker 后，即使 contentHash 未变，再次 start/apply 仍应从 failed 恢复为 ready
+  writeFileSync(workerFile, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
+  } else if (msg.method === 'ping') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { pong: true } }) + '\\n');
+  }
+});
+`, 'utf8');
+
+  await supervisor.apply([spec]);
+  assert.equal(supervisor.hasReadyWorker('crash-worker'), true);
+  const pong = await supervisor.request('crash-worker', 'ping');
+  assert.deepEqual(pong, { pong: true });
+});
+
+test('AdapterSupervisor 握手超时自动清理子进程并防事件订阅泄漏', async (t) => {
+  const dir = tempDirSync('irmia-adapter-hang-');
+  const workerFile = join(dir, 'hang-worker.mjs');
+  writeFileSync(workerFile, `
+setInterval(() => {}, 1000);
+`, 'utf8');
+
+  const bus = new AfterCommitEventBus({ handlerTimeoutMs: 500 });
+  let failureCount = 0;
+  const supervisor = new AdapterSupervisor({
+    eventBus: bus,
+    handshakeTimeoutMs: 200,
+    requestTimeoutMs: 500,
+    onFailure: () => { failureCount += 1; },
+  });
+  t.after(async () => {
+    await supervisor.stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await supervisor.start([{
+    id: 'hang-worker',
+    version: '1.0.0',
+    contentHash: '4'.repeat(64),
+    worker: workerFile,
+    capabilities: ['event.observe'],
+    cwd: dir,
+  }]);
+
+  assert.equal(failureCount, 1, '握手超时只记一次失败');
+  assert.equal(supervisor.statuses().find((s) => s.id === 'hang-worker')?.state, 'failed');
+  // 验证挂起子进程已被杀掉
+  const internalMap = (supervisor as unknown as { workers: Map<string, { child: { pid?: number; exitCode: number | null; signalCode: string | null } }> }).workers;
+  const state = internalMap.get('hang-worker');
+  assert.ok(state !== undefined);
+  const deadline = Date.now() + 3_000;
+  while (state.child.exitCode === null && state.child.signalCode === null && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.ok(state.child.exitCode !== null || state.child.signalCode !== null, '握手超时的子进程必须已被终止，不能泄漏');
+});

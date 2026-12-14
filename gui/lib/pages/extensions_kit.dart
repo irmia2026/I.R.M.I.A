@@ -305,40 +305,36 @@ Widget _row({
 /// 排版与设置页的 `_SectionCard` 对齐（标题 15/w600、说明另起一行、内边距 18/16、卡片间距 18）：
 /// 前几版里这些卡各写各的——标题字号差 1.5、说明挤在标题右边、间距一个靠 margin 一个靠
 /// SizedBox，攒在一起就是"这个页面跟别的页不像"（v28 记的正是这件事）。
-Widget _card({required String title, required String hint, required List<Widget> children}) {
+Widget _card({required String title, required String hint, required List<Widget> children, IconData icon = Icons.extension_outlined}) {
   return Builder(builder: (context) {
-    final s = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 18),
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      decoration: BoxDecoration(
-        color: s.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: s.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-          if (hint.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(hint, style: TextStyle(fontSize: 12.5, height: 1.5, color: s.onSurfaceVariant)),
+    final mood = MoodPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: MoodPanelFrame(
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            MoodPanelTop(icon: icon, title: title),
+            if (hint.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(hint, style: TextStyle(fontSize: 12.5, height: 1.5, color: mood.muted)),
+              ),
+            const SizedBox(height: 10),
+            CappedChildren(
+              children: [
+                for (final child in children)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    decoration: BoxDecoration(border: Border(top: BorderSide(color: mood.edge))),
+                    child: child,
+                  ),
+              ],
             ),
-          const SizedBox(height: 10),
-          CappedChildren(
-            children: [
-              for (final child in children)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  decoration: BoxDecoration(border: Border(top: BorderSide(color: s.outlineVariant))),
-                  child: child,
-                ),
-            ],
-          ),
-        ],
+          ],
+        ),
       ),
     );
   });
@@ -351,30 +347,30 @@ Widget _card({required String title, required String hint, required List<Widget>
 /// 所以一律放在最下面——读完了自然会看到，要用的时候也找得到。
 Widget _guide({required IconData icon, required List<String> lines}) {
   return Builder(builder: (context) {
-    final s = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.only(top: 2),
       padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
       decoration: BoxDecoration(
-        color: s.surfaceContainer,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
-        border: Border.all(color: s.outlineVariant),
+        color: mood.chipBg,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: mood.edge),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(icon, size: 15, color: s.onSurfaceVariant),
+              Icon(icon, size: 15, color: mood.primary),
               const SizedBox(width: 8),
-              Text('从这里开始', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: s.onSurface)),
+              Text('从这里开始', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: mood.title)),
             ],
           ),
           for (final line in lines)
             Padding(
               padding: const EdgeInsets.only(left: 23, top: 4),
-              child: Text(line, style: TextStyle(fontSize: 12, height: 1.6, color: s.onSurfaceVariant)),
+              child: Text(line, style: TextStyle(fontSize: 12, height: 1.6, color: mood.muted)),
             ),
         ],
       ),
@@ -384,19 +380,19 @@ Widget _guide({required IconData icon, required List<String> lines}) {
 
 /// 纪律说明条：不是"跳转去改"的入口，是把一条**边界**说清楚（Hooks 的 agent 只读）
 Widget _notice(String text) => Builder(builder: (context) {
-      final s = Theme.of(context).colorScheme;
+      final mood = MoodPalette.of(context);
       return Container(
         margin: const EdgeInsets.only(bottom: 12),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         decoration: BoxDecoration(
-          color: s.surfaceContainer,
-          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
-          border: Border.all(color: s.outlineVariant),
+          color: mood.chipBg,
+          borderRadius: BorderRadius.circular(MoodPalette.radius),
+          border: Border.all(color: mood.edge),
         ),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(Icons.lock_outline_rounded, size: 15, color: s.onSurfaceVariant),
+          Icon(Icons.lock_outline_rounded, size: 15, color: mood.muted),
           const SizedBox(width: 8),
-          Expanded(child: Text(text, style: TextStyle(fontSize: 12.5, height: 1.6, color: s.onSurfaceVariant))),
+          Expanded(child: Text(text, style: TextStyle(fontSize: 12.5, height: 1.6, color: mood.muted))),
         ]),
       );
     });

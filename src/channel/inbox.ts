@@ -134,22 +134,62 @@ export interface WakeCriteria {
   mentionKeywords: readonly string[];
 }
 
+const LEADING_QUOTES_RE = /^(?:\[引用[^\]]*\]\s*)+/u;
+const EXPANDED_FORWARD_HEADER_RE = /^\[合并转发 #[^\]\n]+（共\d+条）\](?:…)?$/u;
+const EXPANDED_FORWARD_NODE_RE = /^(?:  )*- [^:\n]+: .*$/u;
+const EXPANDED_FORWARD_TRUNCATED_LINE = '…（已截断，完整内容可调 linre-onebot query_action get_forward_msg 查看）';
+const INLINE_FORWARD_PLACEHOLDER_RE = /\[合并转发 #[^\]\n]+\]/gu;
+
+/**
+ * 剥离入站消息中的转述块（头部连续 `[引用 ...]` 与未展开/已展开 `[合并转发 #...]` 块），
+ * 只保留说话人自身正文，绝不误吞合并转发块之后的正常发言。
+ */
+function stripRelayBlocksForMention(text: string): string {
+  const withoutQuote = text.replace(LEADING_QUOTES_RE, '');
+  if (!withoutQuote.includes('[合并转发 #')) return withoutQuote;
+
+  const lines = withoutQuote.split('\n');
+  const kept: string[] = [];
+  let inExpandedForward = false;
+
+  for (const line of lines) {
+    if (inExpandedForward) {
+      if (EXPANDED_FORWARD_NODE_RE.test(line)) continue;
+      if (line.trim() === EXPANDED_FORWARD_TRUNCATED_LINE) {
+        inExpandedForward = false;
+        continue;
+      }
+      inExpandedForward = false;
+    }
+
+    if (EXPANDED_FORWARD_HEADER_RE.test(line.trim())) {
+      inExpandedForward = true;
+      continue;
+    }
+
+    const cleaned = line.replace(INLINE_FORWARD_PLACEHOLDER_RE, ' ');
+    if (cleaned.trim() !== '') kept.push(cleaned);
+  }
+
+  return kept.join('\n');
+}
+
 /**
  * 正文里有没有人在叫她（关键词匹配）。
  *
- * 三条刻意的规则：
- *   • **大小写不敏感**：英文名（Irmia / irmia）不该因为大小写漏掉；
- *   • **空词忽略**：列表里混进空串不该让每条消息都命中；
- *   • **只匹配正文**：附件名、消息 id 不参与——那些不是"人在叫她"。
- *
- * 不做词边界判断（中文没有词边界，做了反而更糟）：代价是"伊尔弥亚的粉丝"这类也会命中，
- * 而那正是"她在群里被提到"的常见形态——多醒一次比漏听一句便宜。
+ * 规则：
+ *   • **只匹配说话人自身正文**：匹配前剥离头部 `[引用 ...]` 与 `[合并转发 #...]` 转述段（保留转发块后的发言）；
+ *   • **NFKC + 大小写不敏感**：全角/半角与英文大小写归一，不因格式漏掉；
+ *   • **空词忽略**：列表里混进空串不该让每条消息都命中，剥离后无自身正文则返回 false；
+ *   • **不做词边界判断**：中文没有词边界，多醒一次比漏听一句便宜。
  */
 export function mentionsKeyword(text: string, keywords: readonly string[]): boolean {
   if (text === '' || keywords.length === 0) return false;
-  const haystack = text.toLowerCase();
+  const speakerText = stripRelayBlocksForMention(text).trim();
+  if (speakerText === '') return false;
+  const haystack = speakerText.normalize('NFKC').toLowerCase();
   return keywords.some((word) => {
-    const needle = word.trim().toLowerCase();
+    const needle = word.normalize('NFKC').trim().toLowerCase();
     return needle !== '' && haystack.includes(needle);
   });
 }

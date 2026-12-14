@@ -333,7 +333,7 @@ test('写入点走 defaultVisibility：这条账是 internal，且**不进她的
   // v74 起这里不能用"她的收尾文本"了：`speak` 写的那段 assistant 正文没有配对 reasoning，
   // 按 v74 的②**整条不发**（见 render.ts v74 那篇）；用本轮那条唤醒的原文当正对照。
   assert.ok(sent.includes('看一眼'), '同一次请求里本轮输入要在');
-  assert.equal(request.tools.length, 2, '请求里带的是**新的**那份清单（账与请求同源）');
+  assert.equal(request.tools?.length, 2, '请求里带的是**新的**那份清单（账与请求同源）');
 });
 
 test('账里的指纹只认"名字 + 可见性"：描述改了不算变（口径落在事件里）', async (t) => {
@@ -367,6 +367,7 @@ test('重放保真：这一条账不改请求字节 —— 同一份输入派生
     taskCard: null,
     now: NOW,
     model: 'fake-heavy',
+    channelRender: null,
   }));
   assert.equal(derived(), derived(), '同一份输入 ⇒ 同一串字节（观测事件不参与渲染）');
   // 而且那条账**确实在**这一步的事件视图里（否则上面这条断言是空转的）

@@ -310,6 +310,17 @@ void main() {
   /// GET /api/protocol-side 的回执（v34）；protocolFails = 让它 500（"读不到协议端状态"）
   Map<String, dynamic> protocolSide = protocolView();
   bool protocolFails = false;
+  /// GET /api/engine 的回执（双引擎热切）
+  Map<String, dynamic> engineView = <String, dynamic>{
+    'mode': 'native',
+    'desiredMode': 'native',
+    'phase': 'idle',
+    'pendingSwitch': false,
+    'activeTurn': false,
+    'nativeReady': true,
+    'lastError': null,
+  };
+  Map<String, dynamic>? engineSwitchReply;
   /// 一键安装（v35）的回执：默认成功；失败路径的用例改写它
   Map<String, dynamic> installSideReply = <String, dynamic>{};
   /// 装了几次——"安装中不许重复点"那条靠它断言（只发一次请求才算数）
@@ -373,6 +384,16 @@ void main() {
     installReply = <String, dynamic>{'ok': true, 'step': 'done', 'version': '1.1.0.38'};
     protocolSide = protocolView();
     protocolFails = false;
+    engineView = <String, dynamic>{
+      'mode': 'native',
+      'desiredMode': 'native',
+      'phase': 'idle',
+      'pendingSwitch': false,
+      'activeTurn': false,
+      'nativeReady': true,
+      'lastError': null,
+    };
+    engineSwitchReply = null;
     installCalls = 0;
     installGate = null;
     // 一键安装的回执：**照真服务端的形状**给（含逐行 log——那是给人看的进度）
@@ -467,12 +488,26 @@ void main() {
         final raw = await utf8.decoder.bind(req).join();
         sideBody = raw.isEmpty ? <String, dynamic>{} : (jsonDecode(raw) as Map<String, dynamic>);
         response.write(jsonEncode(path == '/api/protocol-side/config' ? sideWriteReply : sideActionReply));
+      } else if (path == '/api/engine') {
+        response.write(jsonEncode(engineView));
       } else if (path.startsWith('/api/commands/')) {
         postCount += 1;
         lastPath = path;
         lastPost = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastConfirm = req.headers.value('X-Confirm');
-        response.write(jsonEncode(installReply));
+        if (path == '/api/commands/engine-switch') {
+          final target = '${lastPost?['mode'] ?? 'native'}';
+          final reply = engineSwitchReply ??
+              <String, dynamic>{
+                ...engineView,
+                'desiredMode': target,
+                'pendingSwitch': true,
+              };
+          engineView = reply;
+          response.write(jsonEncode(reply));
+        } else {
+          response.write(jsonEncode(installReply));
+        }
       } else {
         response.statusCode = 404;
         response.write(jsonEncode({'error': {'message': '接口不存在'}}));
@@ -634,7 +669,7 @@ void main() {
   });
 
   testWidgets('发言分区：打字节奏开关与速度输入，都写 config.speak', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 2400));
+    await pumpSettings(tester, size: const Size(1350, 2900));
 
     // 开关反映生效值（示例配置 speak.typingEffect = true）
     final speakSwitch = inCard('她说话时的节奏', find.byType(Switch));
@@ -981,12 +1016,12 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(tester.getRect(find.text('版本')).top, lessThan(before), reason: '「关于」分区应滚到视口上方');
     final active = tester.widget<Text>(find.text('关于').first);
-    expect(active.style?.color, IrmiaTheme.light().colorScheme.primary, reason: '被点中的锚点应高亮');
+    expect(active.style?.color, MoodPalette.light.primary, reason: '被点中的锚点应高亮');
   });
 
   testWidgets('手动滚动时高亮跟着走，不再钉死在「模型」', (tester) async {
     await pumpSettings(tester);
-    final primary = IrmiaTheme.light().colorScheme.primary;
+    final primary = MoodPalette.light.primary;
     Color? colorOf(String label) => tester.widget<Text>(find.text(label).first).style?.color;
 
     expect(colorOf('模型'), primary, reason: '一开始在最上面，高亮就是「模型」');
@@ -1304,7 +1339,7 @@ void main() {
   // ── 协议端卡片（v34） ──
 
   testWidgets('协议端卡片：锚点 + 状态徽章 + detail 全文 + 对接点 + 登录入口', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     // 锚点（左栏）与卡头各一处
     expect(find.text('协议端'), findsOneWidget, reason: '锚点栏要有它');
@@ -1400,7 +1435,7 @@ void main() {
 
   testWidgets('协议端卡片：目录可编辑、保存走 PUT、回填服务端归一化后的路径', (tester) async {
     // 同上：目录那一格在「一键安装」之下，视口要给够才点得到
-    await pumpSettings(tester, size: const Size(1350, 4000));
+    await pumpSettings(tester, size: const Size(1350, 4400));
 
     final field = find.byKey(const ValueKey('protocol-side-dir'));
     expect(tester.widget<TextField>(field).controller?.text, 'D:/SnowLuma');
@@ -1448,7 +1483,7 @@ void main() {
       },
       'webuiLogin': null,
     };
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     // 没在跑：不给「打开面板」（那个页面此刻打不开），「启动」可用、「停止」禁用
     expect(find.widgetWithText(FilledButton, '打开面板'), findsNothing);
@@ -1497,7 +1532,7 @@ void main() {
       },
       'webuiLogin': null,
     };
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     expect(inProtocolCard(find.text('需重启')), findsOneWidget);
     expect(find.textContaining('要重启进程才接管'), findsOneWidget);
@@ -1529,7 +1564,7 @@ void main() {
       'installed': false,
       'entryPath': null,
     };
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     expect(find.text('还没配置内置协议端。'), findsOneWidget);
     // 引导必须在：下载地址是纯文本给出来的（框架从官方代下载，但自己下的那条路一直在）
@@ -1548,7 +1583,7 @@ void main() {
 
   testWidgets('协议端状态读不到：只灰这张卡，且不给写入控件（不在盲写）', (tester) async {
     protocolFails = true;
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await pumpUntil(tester, find.textContaining('协议端状态读取失败'));
 
     expect(find.textContaining('协议端状态读取失败'), findsOneWidget);
@@ -1565,7 +1600,7 @@ void main() {
   });
 
   testWidgets('协议端状态正常时不该挂着报错文案（反向断言）', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await pumpUntil(tester, find.text('协议端（可选）'));
     expect(find.textContaining('协议端状态读取失败'), findsNothing);
   });
@@ -1827,7 +1862,7 @@ void main() {
   // 现在要锁的是"只动这一行、只写这一行、取消就丢、改不了的行没有胶囊"。
 
   testWidgets('系统卡：默认只露 4 行，其余收在「查看全部」后面，展开后能再收起', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     // 默认露出来的正是那 4 项：监听地址 / 时区 / 预算 · 每日 token 上限 / 数据目录
     // （用户 ⑭ 点名："最常看/最常调的先摆"）。读数就是 config.json 里的原值。
@@ -1860,7 +1895,7 @@ void main() {
   });
 
   testWidgets('系统卡：点「编辑」只让那一行就地变输入框，别行照旧是只读值', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     await tapInCard(tester, sysEdit('timezone'));
 
@@ -1892,7 +1927,7 @@ void main() {
   });
 
   testWidgets('系统卡：行内「保存」只发一条 config-update，body 里只有这一行的字段', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     await tapInCard(tester, sysEdit('budget.dailyTokens'));
     await tester.enterText(find.byKey(const ValueKey('sys-field-budget.dailyTokens')), '5000000');
@@ -1917,7 +1952,7 @@ void main() {
     // 判据：提示值 = **出厂默认值**（`src/config/config.ts` 的 `buildDefaults`）。出厂从 2M 改成
     // 100M 之后，这里若还写着 2000000，就是在教人填一个会被心跳自己吃穿的值。这条测试同时钉住
     // "只动了日额度那一个"——其余五个提示**没有**跟着改（防"顺手一起改"）。
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     /// 点开某一行的编辑态，读那一格输入框的 hint，再用「取消」把这行收回去
@@ -1941,7 +1976,7 @@ void main() {
   });
 
   testWidgets('系统卡：非法值当场拦下，一个字节都不写盘（六种取值逐个试）', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     // 六次里有两次落在默认收起的那几行上（软阈值 / 步内工具调用上限），先把整张表展开
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
@@ -1980,7 +2015,7 @@ void main() {
   });
 
   testWidgets('系统卡：行内「取消」丢弃这一行的改动，一个请求都不发', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     await tapInCard(tester, sysEdit('timezone'));
     await tester.enterText(find.byKey(const ValueKey('sys-field-timezone')), 'Europe/Paris');
@@ -1999,7 +2034,7 @@ void main() {
   });
 
   testWidgets('系统卡：数据目录只读，destructive 策略这一行是唯一能改它的地方', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     // 两条只读行没有胶囊，也没有输入框（键就是点路径/行 id，找不到即证明它不可编辑）
@@ -2055,7 +2090,7 @@ void main() {
   });
 
   testWidgets('系统卡：监听地址那一行编辑时是两个框，保存时两个字段一起写', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     expect(sysValue(tester, 'web'), '127.0.0.1:7788', reason: '一行一个读数：host:port');
 
@@ -2087,7 +2122,7 @@ void main() {
   //      轻则没意义，重则把"每次改心跳都要带危险短语"变成习惯，那句话本身就不值钱了。
 
   testWidgets('系统卡 · 心跳频率：这一行渲染盘上那份的值（15），标签与说明是人话', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     // 它在默认收起的那几行里：先展开整张表（与上面几条系统卡用例同一条路）
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
@@ -2119,7 +2154,7 @@ void main() {
     // 上一条用的是 15（= 出厂默认），所以它证明不了"读的是配置"——写死 15 也能过。
     // 这一条把盘上那份改成 40：读数必须跟着变，而那正是用户按这个框时看到的起始值。
     config['wake'] = {'heartbeatFloorMin': 5, 'heartbeatCeilMin': 60, 'heartbeatTargetMeanMin': 40};
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     expect(sysValue(tester, 'wake.heartbeatTargetMeanMin'), '40',
@@ -2130,7 +2165,7 @@ void main() {
     await drain(tester);
   });
 
-  testWidgets('系统卡 · 心跳频率：改值保存走 config-update，fields 就是这一个字段、X-Confirm 不带字段短语', (tester) async {    await pumpSettings(tester, size: const Size(1350, 3400));
+  testWidgets('系统卡 · 心跳频率：改值保存走 config-update，fields 就是这一个字段、X-Confirm 不带字段短语', (tester) async {    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     await tapInCard(tester, sysEdit('wake.heartbeatTargetMeanMin'));
@@ -2155,7 +2190,7 @@ void main() {
   });
 
   testWidgets('系统卡 · 心跳频率：越界的值当场拦下（一个字节都不写盘）', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     // 逐条按这一行的边界试（6~59）。文案由 _SysField.problem 生成，与别的数值行同一套口径。
@@ -2190,7 +2225,7 @@ void main() {
     // 手改 config.json 不会当拍接管），生效那份 200000。这一行画出来的必须是**现在按什么跑**的数。
     config['persona'] = {'compactionThresholdTokens': 100000};
     liveConfig['persona'] = {'compactionThresholdTokens': 200000};
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     expect(inSystemCard(find.text('上下文 · 压缩线（token 估算）')), findsOneWidget);
@@ -2217,7 +2252,7 @@ void main() {
   });
 
   testWidgets('压缩线：保存走 set-compaction-threshold（立刻生效那条路），越界的值当场拦下', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     // 越界三条：**一个字节都不写**（文案由 _SysField.problem 生成，与别的数值行同一套口径），
@@ -2264,7 +2299,7 @@ void main() {
 
   testWidgets('记忆卡：开关读 persona.memoryEnabled，点一下走 config-update 写它', (tester) async {
     config['persona'] = {'memoryEnabled': false, 'contacts': <String, dynamic>{}};
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     final toggle = find.byKey(const ValueKey('memory-enabled'));
     // 读：开关显示的是**盘上那份**的值，不是一个写死的默认（否则"关着却显示开着"没人能发现）
@@ -2289,7 +2324,7 @@ void main() {
       'source': 'saved',
       'restartRequired': <String>['persona.memoryEnabled'],
     };
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     final cost = find.text('代价：她可能忘记整理，facts.md 会一直长下去，索引也不再更新——这些都归她自己。');
     expect(cost, findsOneWidget, reason: '关掉是一句"什么都不会报错、代价过几天才显形"的选择，代价必须摆在旁边');
@@ -2306,7 +2341,7 @@ void main() {
   });
 
   testWidgets('记忆卡：开着时不摆那句代价（它是"关掉"这一种状态的话）', (tester) async {
-    await pumpSettings(tester, size: const Size(1350, 3400));
+    await pumpSettings(tester, size: const Size(1350, 4000));
 
     expect(tester.widget<Switch>(find.byKey(const ValueKey('memory-enabled'))).value, isTrue);
     expect(find.textContaining('代价：她可能忘记整理'), findsNothing);
@@ -2470,11 +2505,56 @@ void main() {
     await tester.pump();
     expect(tester.widget<FilledButton>(saveBtn).onPressed, isNotNull);
 
+    await tester.ensureVisible(saveBtn);
+    await tester.pump();
     await tester.tap(saveBtn);
     await tester.pump();
     await pumpUntil(tester, find.text('已保存模型设置，进程重启后生效'));
     expect(lastPost?['fields'], {'vision.model': 'custom-vision'});
     expect(lastConfirm, 'config-update');
+    await drain(tester);
+  });
+
+  testWidgets('运行期引擎热切卡：展示 AGY/Native 选项、确认切换带 X-Confirm 并显示排队态', (tester) async {
+    const zh = ZhStrings();
+    await pumpSettings(tester, size: const Size(1350, 1200));
+    await pumpUntil(tester, find.byKey(const ValueKey('settings-engine-card')));
+
+    expect(find.text(zh.settingsEngineTitle), findsOneWidget);
+    expect(find.text(zh.settingsEngineBoundaryNote), findsOneWidget);
+    expect(find.byKey(const ValueKey('engine-option-agy')), findsOneWidget);
+    expect(find.byKey(const ValueKey('engine-option-native')), findsOneWidget);
+    expect(find.byKey(const ValueKey('engine-pending-note')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('engine-option-agy')));
+    await tester.pump();
+    await pumpUntil(tester, find.text(zh.settingsEngineConfirmTitle));
+    await tester.tap(find.widgetWithText(FilledButton, zh.settingsEngineConfirmAction));
+    await pumpUntil(tester, find.byKey(const ValueKey('engine-pending-note')));
+
+    expect(lastPath, '/api/commands/engine-switch');
+    expect(lastPost, {'mode': 'agy', 'persist': true});
+    expect(lastConfirm, 'engine-switch');
+    expect(
+      find.text(zh.settingsEnginePendingNote(zh.settingsEngineOptionAgy)),
+      findsOneWidget,
+    );
+    await drain(tester);
+  });
+
+  testWidgets('协议端卡：oneClickInstallSupported=false 时隐藏一键安装并显示手动安装提示', (tester) async {
+    const zh = ZhStrings();
+    protocolSide = <String, dynamic>{
+      ...protocolView(),
+      'configured': false,
+      'enabled': false,
+      'oneClickInstallSupported': false,
+    };
+    await pumpSettings(tester, size: const Size(1350, 3600));
+    await pumpUntil(tester, find.text(zh.settingsManualProtocolInstall));
+
+    expect(find.byKey(const ValueKey('protocol-side-install')), findsNothing);
+    expect(find.text(zh.settingsManualProtocolInstall), findsOneWidget);
     await drain(tester);
   });
 }

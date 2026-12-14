@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$Repo = '',
   [int]$IntervalSeconds = 10,
   [switch]$Once,
@@ -7,16 +7,21 @@ param(
   [switch]$StartGuiMinimized,
   [switch]$KeepGui,
   [switch]$NoTray,
-  [int]$NodeMaxOldSpaceMb = 512
+  # -1 = 读取环境变量 IRMIA_MAX_OLD_SPACE_MB，未设置时默认 1024（与 runtime/node-memory.ts 同源）；0 = 不设上限
+  [int]$NodeMaxOldSpaceMb = -1
 )
 
 $ErrorActionPreference = 'Continue'
+try {
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [Console]::OutputEncoding = $utf8NoBom
+  $OutputEncoding = $utf8NoBom
+} catch { }
+
 if ([string]::IsNullOrEmpty($Repo)) { $Repo = $PSScriptRoot }
 $Repo = (Resolve-Path -LiteralPath $Repo).Path
-$AgentRoot = 'C:\Users\admin\AppData\Local\Irmia\Agent'
 $NodeExe = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 $ServerJs = Join-Path $Repo 'dist\main.js'
-$GuiExe = Join-Path $AgentRoot 'gui\irmia_gui.exe'
 $DataDir = Join-Path $Repo 'data'
 $LogDir = Join-Path $DataDir 'logs'
 $CfgPath = Join-Path $Repo 'config.json'
@@ -24,7 +29,35 @@ $PidPath = Join-Path $DataDir 'linre-keepalive.pid'
 $LoopPidPath = Join-Path $DataDir 'linre-keepalive-loop.pid'
 $Sentinel = Join-Path $DataDir 'linre-keepalive.off'
 
-if (Test-Path -LiteralPath $LoopPidPath) { Remove-Item -LiteralPath $LoopPidPath -Force -ErrorAction SilentlyContinue }
+# 动态解析 GUI 可执行路径，绝不写死某台机器的用户名目录
+function Resolve-GuiExe {
+  $candidates = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:IRMIA_GUI_EXE)) {
+    $candidates += $env:IRMIA_GUI_EXE.Trim()
+  }
+  if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $candidates += (Join-Path $env:LOCALAPPDATA 'Irmia\Agent\gui\irmia_gui.exe')
+  }
+  $candidates += (Join-Path $Repo 'gui\build\windows\x64\runner\Release\irmia_gui.exe')
+  foreach ($candidate in $candidates) {
+    if (Test-Path -LiteralPath $candidate) { return $candidate }
+  }
+  return $candidates[0]
+}
+$GuiExe = Resolve-GuiExe
+
+# 与 src/runtime/node-memory.ts 同源：优先显式参数 → IRMIA_MAX_OLD_SPACE_MB → 缺省 1024
+$ResolvedMaxOldSpaceMb = 1024
+if ($NodeMaxOldSpaceMb -ge 0) {
+  $ResolvedMaxOldSpaceMb = $NodeMaxOldSpaceMb
+} else {
+  $envMem = [string]$env:IRMIA_MAX_OLD_SPACE_MB
+  if ($envMem.Trim() -match '^-?\d+$') {
+    $ResolvedMaxOldSpaceMb = [int]$envMem.Trim()
+  } else {
+    $ResolvedMaxOldSpaceMb = 1024
+  }
+}
 
 function Write-Log([string]$Message) {
   $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -58,9 +91,48 @@ function Test-PortOpen([int]$Port) {
 
 function Get-BackendProcesses {
   try {
+    $targetKey = $ServerJs.Replace('/', '\').ToLowerInvariant()
     return @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction Stop |
-      Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($ServerJs.ToLower()) })
+      Where-Object {
+        $_.CommandLine -and $_.CommandLine.Replace('/', '\').ToLowerInvariant().Contains($targetKey)
+      })
   } catch { return @() }
+}
+
+function Get-ExistingKeepaliveProcesses {
+  try {
+    $scriptKey = ([string]$PSCommandPath).Replace('/', '\').ToLowerInvariant()
+    $repoKey = $Repo.Replace('/', '\').ToLowerInvariant()
+    return @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction Stop |
+      Where-Object {
+        $_.ProcessId -ne $PID -and
+        $_.CommandLine -and
+        $_.CommandLine.Replace('/', '\').ToLowerInvariant().Contains($scriptKey) -and
+        ($_.CommandLine -notmatch '(?i)(?:^|\s)-(Stop|Status|Once)(?:\s|$)') -and
+        (
+          $_.CommandLine.Replace('/', '\').ToLowerInvariant().Contains($repoKey) -or
+          $_.CommandLine -notmatch '(?i)(?:^|\s)-Repo(?:\s|$)'
+        )
+      })
+  } catch { return @() }
+}
+
+function Stop-KeepalivePidFile([string]$FilePath) {
+  if (-not (Test-Path -LiteralPath $FilePath)) { return }
+  try {
+    $raw = (Get-Content -LiteralPath $FilePath -Raw -ErrorAction SilentlyContinue)
+    $value = if ($null -ne $raw) { $raw.Trim() } else { '' }
+    if ($value -match '^\d+$') {
+      $targetId = [int]$value
+      if ($targetId -gt 0 -and $targetId -ne $PID) {
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$targetId" -ErrorAction SilentlyContinue
+        if ($null -ne $proc -and $proc.CommandLine -and $proc.CommandLine.ToLowerInvariant().Contains('linre-keepalive.ps1')) {
+          Stop-Process -Id $targetId -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  } catch { }
+  Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
 }
 
 function Start-Backend([int]$Port) {
@@ -73,14 +145,14 @@ function Start-Backend([int]$Port) {
   $out = Join-Path $LogDir ("linre-$stamp.out.log")
   $err = Join-Path $LogDir ("linre-$stamp.err.log")
   $argList = @()
-  if ($NodeMaxOldSpaceMb -gt 0) { $argList += ('--max-old-space-size=' + $NodeMaxOldSpaceMb) }
+  if ($ResolvedMaxOldSpaceMb -gt 0) { $argList += ('--max-old-space-size=' + $ResolvedMaxOldSpaceMb) }
   $argList += $ServerJs
   $env:IRMIA_DATA_DIR = $DataDir
   $env:IRMIA_WEB_PORT = "$Port"
   try {
     $process = Start-Process -FilePath $NodeExe -ArgumentList $argList -WorkingDirectory $Repo -WindowStyle Hidden `
       -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-    Write-Log ("Linre 后端已启动：pid={0}，端口={1}，日志={2}" -f $process.Id, $Port, $out)
+    Write-Log ("Linre 后端已启动：pid={0}，端口={1}，老生代上限={2}MB，日志={3}" -f $process.Id, $Port, $ResolvedMaxOldSpaceMb, $out)
   } catch {
     Write-Log ("启动 Linre 后端失败：{0}" -f $_.Exception.Message)
   }
@@ -102,9 +174,21 @@ public class GuiWin {
 '@ -ErrorAction SilentlyContinue
 }
 
+function Get-GuiProcesses {
+  if ([string]::IsNullOrWhiteSpace($GuiExe)) { return @() }
+  $full = [System.IO.Path]::GetFullPath($GuiExe)
+  $leaf = [System.IO.Path]::GetFileNameWithoutExtension($full)
+  return @(Get-Process -Name $leaf -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -ieq $full) } catch { $false }
+  })
+}
+
 function Open-Gui {
-  if (-not (Test-Path -LiteralPath $GuiExe)) { Write-Log ("GUI 不存在：{0}" -f $GuiExe); return }
-  $procs = @(Get-Process -Name 'irmia_gui' -ErrorAction SilentlyContinue)
+  if ([string]::IsNullOrWhiteSpace($GuiExe) -or -not (Test-Path -LiteralPath $GuiExe)) {
+    Write-Log ("GUI 不存在：{0}" -f $GuiExe)
+    return
+  }
+  $procs = @(Get-GuiProcesses)
   if ($procs.Count -gt 0) {
     $ids = @{}
     foreach ($process in $procs) { $ids[[uint32]$process.Id] = $true }
@@ -133,6 +217,7 @@ function Open-Gui {
   try {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $GuiExe
+    $startInfo.WorkingDirectory = Split-Path -Parent $GuiExe
     $startInfo.UseShellExecute = $true
     [System.Diagnostics.Process]::Start($startInfo) | Out-Null
     Write-Log 'Linre GUI 已拉起'
@@ -149,7 +234,7 @@ function Invoke-LoopTick {
     Start-Backend $port
   }
   if ($KeepGui -and (Test-PortOpen $port)) {
-    if (-not (Get-Process -Name 'irmia_gui' -ErrorAction SilentlyContinue)) { Open-Gui }
+    if ((Get-GuiProcesses).Count -eq 0) { Open-Gui }
   }
 }
 
@@ -157,22 +242,25 @@ if ($Status) {
   $port = Get-Port
   $portState = if (Test-PortOpen $port) { '监听中' } else { '未监听' }
   $backendIds = ((Get-BackendProcesses | ForEach-Object ProcessId) -join ',')
-  $guiProcs = @(Get-Process -Name 'irmia_gui' -ErrorAction SilentlyContinue)
+  $guiProcs = @(Get-GuiProcesses)
   $guiState = if ($guiProcs.Count -eq 0) { '未运行' } else { "$($guiProcs.Count) 个进程，主窗口句柄 $($guiProcs[0].MainWindowHandle)" }
   $sentinelState = if (Test-Path -LiteralPath $Sentinel) { '已暂停' } else { '未暂停' }
   $trayState = if (Test-Path -LiteralPath $PidPath) { '在' } else { '不在' }
-  Write-Host ("Linre repo: {0}`n端口: {1}（{2}）`n后端: {3}`n界面: {4}`n托盘: {5}`n哨兵: {6}" -f `
-    $Repo, $port, $portState, $backendIds, $guiState, $trayState, $sentinelState)
+  $loopState = if (Test-Path -LiteralPath $LoopPidPath) { '在' } else { '不在' }
+  Write-Host ("Linre repo: {0}`n端口: {1}（{2}）`n后端: {3}`n界面: {4}`n托盘: {5}`n无托盘循环: {6}`n哨兵: {7}" -f `
+    $Repo, $port, $portState, $backendIds, $guiState, $trayState, $loopState, $sentinelState)
   exit 0
 }
 
 if ($Stop) {
-  if (Test-Path -LiteralPath $PidPath) {
-    $value = (Get-Content -LiteralPath $PidPath -Raw -ErrorAction SilentlyContinue).Trim()
-    if (-not [string]::IsNullOrEmpty($value)) { Stop-Process -Id ([int]$value) -Force -ErrorAction SilentlyContinue }
-    Remove-Item -LiteralPath $PidPath -Force -ErrorAction SilentlyContinue
+  Stop-KeepalivePidFile $PidPath
+  Stop-KeepalivePidFile $LoopPidPath
+  foreach ($kp in @(Get-ExistingKeepaliveProcesses)) {
+    Stop-Process -Id ([int]$kp.ProcessId) -Force -ErrorAction SilentlyContinue
   }
-  foreach ($process in @(Get-BackendProcesses)) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
+  foreach ($process in @(Get-BackendProcesses)) {
+    Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
+  }
   Write-Log 'Linre 后端与保活已停止'
   exit 0
 }
@@ -186,24 +274,36 @@ if ($Once) {
   exit 0
 }
 
+# 单实例防多开：已有同仓库保活实例在跑则直接退出，不叠加双份托盘/循环
+$existingKeepalive = @(Get-ExistingKeepaliveProcesses)
+if ($existingKeepalive.Count -gt 0) {
+  $existingIds = ($existingKeepalive | ForEach-Object ProcessId) -join ','
+  Write-Log ("已有 Linre 保活实例在运行（pid={0}），本次退出避免重复启动" -f $existingIds)
+  exit 0
+}
+
 $script:lastStart = $null
 
 if ($NoTray) {
+  New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
   Set-Content -LiteralPath $LoopPidPath -Value $PID -Encoding UTF8
-  while ($true) {
-    Start-Sleep -Seconds ([Math]::Max(2, $IntervalSeconds))
-    Invoke-LoopTick
+  try {
+    while ($true) {
+      Start-Sleep -Seconds ([Math]::Max(2, $IntervalSeconds))
+      Invoke-LoopTick
+    }
+  } finally {
+    Remove-Item -LiteralPath $LoopPidPath -Force -ErrorAction SilentlyContinue
   }
 }
 
-$existing = @(Get-Process -Name 'pwsh' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
 $current = [Threading.Thread]::CurrentThread.GetApartmentState()
 if ($current -ne [Threading.ApartmentState]::STA) {
   $pwshExe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
   if (-not [string]::IsNullOrEmpty($pwshExe)) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden',
       '-File', $PSCommandPath, '-Repo', $Repo, '-IntervalSeconds', $IntervalSeconds,
-      '-NodeMaxOldSpaceMb', $NodeMaxOldSpaceMb)
+      '-NodeMaxOldSpaceMb', $ResolvedMaxOldSpaceMb)
     if ($StartGuiMinimized) { $argList += '-StartGuiMinimized' }
     if ($KeepGui) { $argList += '-KeepGui' }
     Start-Process -FilePath $pwshExe -ArgumentList $argList -WindowStyle Hidden
@@ -211,17 +311,20 @@ if ($current -ne [Threading.ApartmentState]::STA) {
   }
 }
 
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 Set-Content -LiteralPath $PidPath -Value $PID -Encoding UTF8
 
 if (-not (Test-PortOpen (Get-Port))) { Start-Backend (Get-Port) }
-if ($KeepGui -and -not (Get-Process -Name 'irmia_gui' -ErrorAction SilentlyContinue)) { Open-Gui }
+if ($KeepGui -and (Get-GuiProcesses).Count -eq 0) { Open-Gui }
 
 try {
   Add-Type -AssemblyName System.Windows.Forms
   Add-Type -AssemblyName System.Drawing
 
   $notify = New-Object System.Windows.Forms.NotifyIcon
-  try { $notify.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($GuiExe) } catch { }
+  if (-not [string]::IsNullOrWhiteSpace($GuiExe) -and (Test-Path -LiteralPath $GuiExe)) {
+    try { $notify.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($GuiExe) } catch { }
+  }
   if ($null -eq $notify.Icon) { $notify.Icon = [System.Drawing.SystemIcons]::Application }
   $notify.Text = 'Linre 后端'
   $notify.Visible = $true
@@ -251,18 +354,25 @@ try {
   $timer = New-Object System.Windows.Forms.Timer
   $timer.Interval = [Math]::Max(5000, $IntervalSeconds * 1000)
   $timer.add_Tick({
-    if (-not (Test-PortOpen (Get-Port))) {
+    # 哨兵文件在场 ⇒ 暂停拉起后端，只更新托盘文案
+    if (Test-Path -LiteralPath $Sentinel) {
+      if ($null -ne $script:notify) {
+        try { $script:notify.Text = 'Linre 后端：已暂停' } catch { }
+      }
+      return
+    }
+    $port = Get-Port
+    $portOpen = Test-PortOpen $port
+    if (-not $portOpen) {
       if ($null -eq $script:lastStart -or ((Get-Date) - $script:lastStart).TotalSeconds -ge 90) {
         $script:lastStart = Get-Date
-        Start-Backend (Get-Port)
+        Start-Backend $port
       }
     } else {
       $script:lastStart = $null
     }
     if ($null -ne $script:notify) {
-      $label = if (Test-Path -LiteralPath $Sentinel) { 'Linre 后端：已暂停' }
-               elseif (Test-PortOpen (Get-Port)) { 'Linre 后端：在线' }
-               else { 'Linre 后端：正在启动' }
+      $label = if ($portOpen) { 'Linre 后端：在线' } else { 'Linre 后端：正在启动' }
       try { $script:notify.Text = $label } catch { }
     }
   })
@@ -278,9 +388,15 @@ try {
   Write-Log '托盘已退出'
   exit 0
 } catch {
+  Remove-Item -LiteralPath $PidPath -Force -ErrorAction SilentlyContinue
   Write-Log ("托盘创建失败，退回无图标常驻：{0}" -f $_.Exception.Message)
-  while ($true) {
-    Start-Sleep -Seconds ([Math]::Max(2, $IntervalSeconds))
-    Invoke-LoopTick
+  Set-Content -LiteralPath $LoopPidPath -Value $PID -Encoding UTF8
+  try {
+    while ($true) {
+      Start-Sleep -Seconds ([Math]::Max(2, $IntervalSeconds))
+      Invoke-LoopTick
+    }
+  } finally {
+    Remove-Item -LiteralPath $LoopPidPath -Force -ErrorAction SilentlyContinue
   }
 }

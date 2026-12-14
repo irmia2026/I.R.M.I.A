@@ -14,7 +14,13 @@ const _eventGroups = <String, List<String>>{
   '唤醒与队列': ['wake/timer', 'wake/file', 'wake/webhook', 'wake/manual', 'wake/heartbeat', 'wake/intention', 'wake/job', 'wake/channel', 'timer/set', 'timer/fired', 'timer/cancelled', 'input/claimed', 'input/dead-letter', 'input/requeued'],
   '预算': ['budget/consumed', 'budget/rollover', 'budget/exhausted', 'budget/topped-up', 'budget/resumed'],
   '策略与审计': ['policy/denied', 'log/repaired', 'instance/takeover', 'alarm/sent', 'review/resolved', 'snapshot/checkpoint', 'compaction/summary', 'persona/updated', 'config/changed'],
-  '扩展面': ['mcp/server-started', 'mcp/server-stopped', 'skill/installed', 'hook/fired', 'speak/sent', 'intention/raised', 'intention/acted', 'todo/updated', 'job/started', 'job/finished', 'human/asked', 'human/answered', 'human/expired', 'model/degraded', 'model/restored'],
+  '扩展面': [
+    'mcp/server-started', 'mcp/server-stopped', 'skill/installed', 'hook/fired', 'speak/sent',
+    'intention/raised', 'intention/acted', 'todo/updated', 'job/started', 'job/finished',
+    'human/asked', 'human/answered', 'human/expired', 'model/degraded', 'model/restored',
+    'affect/appraised', 'sticker/sent', 'sticker/skipped', 'sticker/harvested', 'sticker/tagged',
+    'sticker/reviewed', 'presence/entered', 'presence/left',
+  ],
 };
 
 /// 过滤器里的「人话名字」：条目的**值仍然是事件类型**（过滤是服务端按 `types=` 做的，
@@ -34,6 +40,39 @@ const _eventGroups = <String, List<String>>{
 const _typeLabels = <String, String>{
   'budget/consumed': '上下文归因',
 };
+
+/// 事件类型 → 人话标签：情绪 / 表情包 / 频道进出走 AppStrings（中英双语 + 可覆盖），
+/// 同时兼容 `plugin/linre-affect/*` 与 `plugin/linre-stickers/*`；其余类型保持原样。
+String _typeLabel(AppStrings s, String type) {
+  switch (type) {
+    case 'affect/appraised':
+    case 'plugin/linre-affect/appraised':
+      return s.logsTypeAffectAppraised;
+    case 'sticker/sent':
+    case 'plugin/linre-stickers/sent':
+      return s.logsTypeStickerSent;
+    case 'sticker/skipped':
+    case 'plugin/linre-stickers/skipped':
+      return s.logsTypeStickerSkipped;
+    case 'sticker/harvested':
+    case 'plugin/linre-stickers/harvested':
+      return s.logsTypeStickerHarvested;
+    case 'sticker/tagged':
+    case 'plugin/linre-stickers/tagged':
+      return s.logsTypeStickerTagged;
+    case 'sticker/reviewed':
+    case 'plugin/linre-stickers/reviewed':
+      return s.logsTypeStickerReviewed;
+    case 'presence/entered':
+      return s.chatPresenceEnteredTitle;
+    case 'presence/left':
+      return s.chatPresenceLeftTitle;
+    default:
+      if (type.startsWith('plugin/linre-affect/')) return s.logsTypeAffectAppraised;
+      if (type.startsWith('plugin/linre-stickers/')) return s.logsTypeStickerSent;
+      return type;
+  }
+}
 
 // ─── 取值与格式化 ───
 
@@ -165,15 +204,8 @@ String? _detailLine(Map<String, dynamic> ev) {
 }
 
 Widget _card(BuildContext context, Widget child) {
-  final scheme = Theme.of(context).colorScheme;
-  return Container(
+  return MoodPanelFrame(
     padding: const EdgeInsets.all(16),
-    decoration: BoxDecoration(
-      color: scheme.surface,
-      borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-      border: Border.all(color: scheme.outlineVariant),
-      boxShadow: IrmiaTheme.hairline,
-    ),
     child: child,
   );
 }
@@ -188,10 +220,14 @@ Color? _reasonTone(String? kind) {
 
 Color _typeTone(BuildContext context, String type) {
   final scheme = Theme.of(context).colorScheme;
+  final mood = MoodPalette.of(context);
   const danger = ['policy/denied', 'input/dead-letter', 'log/repaired'];
   if (danger.contains(type) || type.startsWith('tool/zombie')) return IrmiaTheme.danger;
   if (type.startsWith('budget/')) return IrmiaTheme.warn;
   if (type.startsWith('tool/')) return scheme.primary;
+  if (type.startsWith('affect/') || type.startsWith('plugin/linre-affect/')) return mood.tonePurple;
+  if (type.startsWith('sticker/') || type.startsWith('plugin/linre-stickers/')) return mood.toneBlue;
+  if (type.startsWith('presence/')) return mood.toneGreen;
   return scheme.onSurfaceVariant;
 }
 
@@ -206,13 +242,13 @@ class _TabBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainer,
+        color: mood.tabBg,
         borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
-        border: Border.all(color: scheme.outlineVariant),
+        border: Border.all(color: mood.edge),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -220,20 +256,29 @@ class _TabBar extends StatelessWidget {
           for (var i = 0; i < labels.length; i++)
             Padding(
               padding: EdgeInsets.only(right: i < labels.length - 1 ? 3 : 0),
-              child: Material(
-                color: i == index ? scheme.surface : Colors.transparent,
-                borderRadius: BorderRadius.circular(6),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(6),
-                  onTap: () => onPick(i),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-                    child: Text(
-                      labels[i],
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: i == index ? FontWeight.w600 : FontWeight.w400,
-                        color: i == index ? scheme.primary : scheme.onSurfaceVariant,
+              child: Container(
+                decoration: i == index
+                    ? BoxDecoration(
+                        color: mood.card,
+                        borderRadius: BorderRadius.circular(7),
+                        boxShadow: mood.tabShadow,
+                      )
+                    : null,
+                child: Material(
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(7),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(7),
+                    onTap: () => onPick(i),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+                      child: Text(
+                        labels[i],
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: i == index ? FontWeight.w600 : FontWeight.w400,
+                          color: i == index ? mood.tabActive : mood.muted,
+                        ),
                       ),
                     ),
                   ),

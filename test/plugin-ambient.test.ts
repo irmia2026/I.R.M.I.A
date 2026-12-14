@@ -147,8 +147,10 @@ test('环境感知 worker：prompt/render、ui/handle 与 ui/invoke 配置持久
 
     const rendered = await supervisor.request('linre-ambient', 'prompt/render', { slot: 'now-layer', maxChars: 160 }) as { lines: string[]; text: string };
     assert.equal(rendered.lines.length, 1);
-    assert.match(rendered.lines[0], /^环境：/);
-    assert.ok([...rendered.lines[0]].length <= 160);
+    const firstLine = rendered.lines[0];
+    assert.ok(firstLine !== undefined);
+    assert.match(firstLine, /^环境：/);
+    assert.ok([...firstLine].length <= 160);
 
     const uiDoc = await supervisor.request('linre-ambient', 'ui/handle', { path: '/ui/ambient' }) as { title: string; blocks: Array<{ type: string }> };
     assert.equal(uiDoc.title, '环境感知');

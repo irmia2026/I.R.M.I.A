@@ -52,7 +52,13 @@
  */
 
 import type { ModelRetryConfig } from '../config/config.js';
-import type { DsClient, DsRequest, DsStreamCallbacks, DsStreamResult } from '../model/ds-client.js';
+import type { DsClient, DsRequest, DsStreamCallbacks, DsStreamResult, RetryInfo } from '../model/ds-client.js';
+import type { LiveStreamHub, LiveStreamTarget } from './live-stream.js';
+import {
+  appendPresenceInlineNotice,
+  type PresenceStateMachine,
+} from './presence-state.ts';
+import type { PresenceHook } from './presence-hook.js';
 import { isDsClientError, isReasoningEchoRejection } from '../model/ds-client.ts';
 // **400 飞行记录器**（2026-10-22）：把"被拒的那一发"的现场提炼成一条 internal 事件。
 // 判据（`serverRejectionOf`）与脱敏/区段口径都在那个模块里，本文件只负责"什么时候写、写哪份"。
@@ -91,7 +97,7 @@ import { allEventsOf } from '../state/event-snapshot.ts';
 //（recover.ts 的 settleClaimedInputs 也用它）——两处各写一个数，迟早会分岔。
 import { offloadIfLarge, type BlobOffloadOptions } from '../state/blob-store.ts';
 import type {
-  ExecutionContext, IsolationConfig, ToolCallRequest, ToolExecutionResult, ToolPlanGate,
+  ExecutionContext, IsolationConfig, ToolCallHook, ToolCallRequest, ToolExecutionResult, ToolPlanGate,
 } from '../tools/executor.js';
 import { executeToolCalls } from '../tools/executor.ts';
 import { notedWarningsOf } from '../channel/injection.ts';
@@ -308,6 +314,8 @@ export const STEP_PREWARM_TIMEOUT_MS = 5_000;
 export const REASONING_PROGRESS_FAST_MS = 5_000;
 export const REASONING_PROGRESS_SLOW_MS = 15_000;
 export const REASONING_PROGRESS_FAST_WINDOW_MS = 120_000;
+/** `model/retry-progress` 最小发射间隔（毫秒，LINRE-001：3 秒节流 + 同 attempt 去重） */
+export const RETRY_PROGRESS_THROTTLE_MS = 3_000;
 
 /**
  * **"什么算同一个目标"的唯一判据**——工具层与循环层都不许再判一遍。
@@ -558,7 +566,7 @@ export interface AgentLoopDeps {
    * 计数让"重新组织语言再开口"成为可能：新的一次发言取新基准，只有基准之后**又来**了
    * 插话才算被打断。目前只有 `speak` 消费它。
    */
-  interruptEpoch?: () => number;
+  interruptEpoch?: (scope?: string | null) => number;
   /** 进模型清单的工具口径；默认 {}，即 destructive 工具默认不列（§4.10 第三级门） */
   modelVisibility?: ListForModelOptions;
   /**
@@ -853,7 +861,7 @@ export interface AgentLoopDeps {
    * 执行点钩子（design §4.19）：Wake 点在唤醒注入，PreToolUse/PostToolUse 由执行器调用。
    * 不配即无钩子，行为与 M2 完全一致。
    */
-  hooks?: HookRunner;
+  hooks?: ToolCallHook & Partial<Pick<HookRunner, 'wake' | 'size'>>;
   /**
    * 上下文隔离（design §4.21 子代理）：只有通过过滤的事件才进本 turn 的渲染快照。
    * 子代理用它把父历史与外部事件挡在请求之外——过滤之后事件流就是「从空事件序列起」的那一份，
@@ -897,6 +905,18 @@ export interface AgentLoopDeps {
    * 之所以由宿主递进来而不是循环层读配置：本模块与 config 解耦（测试与子代理都不带配置）。
    */
   cacheBreakThresholds?: CacheBreakThresholds;
+  /**
+   * 进程内临时流式广播中心（不落盘 EventLog）：
+   * 在 `stream()` 文本增量回调中实时推送 `text/delta`，重试/急停/错误时广播 `text/delta-reset`。
+   */
+  liveStream?: LiveStreamHub;
+  /**
+   * 宿主级 Presence 频道进出状态机（Phase 1B Workpack C3）：
+   * 工具回执末尾附加 `inlineNotice`，单步整批工具提交后由 `drainPendingEvents()` 安全落盘 `presence/*`。
+   */
+  presence?: PresenceStateMachine;
+  /** 进程内声明式 Presence Hook（增量消息推送、跨会话提及提示与智能销账） */
+  presenceHook?: PresenceHook;
 }
 
 /**
@@ -1578,6 +1598,10 @@ export class TurnRunner {
   private readonly unsubscribeRetry: (() => void) | null;
   /** 重试计数走的是**订阅通道**吗（否则退回 `error.attempts - 1`，见 `failStep`） */
   private readonly retrySubscribed: boolean;
+  /** `model/retry-progress` 节流与去重状态（按 step 重置） */
+  private retryProgressStep = 0;
+  private lastRetryProgressAtMs: number | null = null;
+  private readonly emittedRetryAttempts = new Set<number>();
 
   constructor(deps: AgentLoopDeps, wakeEvents: readonly AppEvent[]) {
     this.deps = deps;
@@ -1598,7 +1622,13 @@ export class TurnRunner {
      * 订阅挂在 runner 上、在 `run()` 的 finally 里摘掉，所以"谁在听"跟着轮次走。
      */
     this.unsubscribeRetry = typeof deps.ds.subscribeRetry === 'function'
-      ? deps.ds.subscribeRetry(() => { this.retryCount += 1; })
+      ? deps.ds.subscribeRetry((info) => {
+        this.retryCount += 1;
+        if (info.lane === this.lane && this.turn > 0 && this.step > 0) {
+          this.deps.liveStream?.reset({ turn: this.turn, step: this.step, reason: 'retry' });
+          this.emitRetryProgress(info);
+        }
+      })
       : null;
     // 测试替身与子代理链的假客户端没有这个口（它们不是 `DsClient` 实例）：
     // 那时 `failStep` 退回 `error.attempts - 1`——老口径，行为一个字节不变。
@@ -1703,6 +1733,7 @@ export class TurnRunner {
     // 子代理的事件视图是隔离的（看不见主日志已有的 turn），全局下限由 turnBase 给出。
     this.turn = Math.max(this.maxTurn(), this.deps.turnBase ?? 0) + 1;
     const start = this.write('turn/start', { turn: this.turn }, { sync: true });
+    this.deps.presenceHook?.onTurnStart(this.turn);
     // 压缩的闸蔽点就用本 turn 的起始 seq（§4.13：闸蔽段由 coveredUpToSeq 唯一确定）
     this.turnStartSeq = start.seq;
     // 上一轮中途插入的唤醒记在集合里；新的一轮重新开始记（它只用来防同一轮重复落账）
@@ -1872,6 +1903,12 @@ export class TurnRunner {
       }
     }
 
+    // 流式终态无有效输出（仅思维链或全空，transport 已将其标为 status='incomplete', failure=null, incompleteReason=null）：
+    // 与非流式 EMPTY_MAX_ATTEMPTS 对齐，做至多 2 次空输出重试（共 3 次尝试），杜绝调完工具后直接 completed 待机。
+    if (isEmptyUsableStreamResult(result) && this.deps.signal?.aborted !== true) {
+      result = await this.emptyStreamRetry({ step, request, initial: result });
+    }
+
     // **失败判据的唯一来源**（客户端合同，见 `DsStreamResult.failure` 的注释）：
     // `failure !== null` ⇔ 这次调用没有正常收尾 —— 上游终态 `response.failed` 与"没收到终态"
     // （断流 / 超时 / 调用方中断）两类都落在这一格里。
@@ -1880,18 +1917,32 @@ export class TurnRunner {
     // 走了"成功收尾"（半截调用被拿去执行、turn 记 completed、输入不退回）。
     const failure = result.failure;
     const failed = failure !== null;
+    const emptyExhausted = !failed && isEmptyUsableStreamResult(result);
+    const truncated = result.incompleteReason === 'max_output_tokens'
+      || result.incompleteReason === 'content_filter';
+    if (failed || emptyExhausted) {
+      this.deps.liveStream?.reset({
+        turn: this.turn,
+        step,
+        reason: failure?.code === 'aborted' ? 'aborted' : 'error',
+      });
+    } else {
+      this.deps.liveStream?.finish(this.turn, step);
+    }
     const text = result.text.length > 0 ? result.text : null;
-    // 没跑完的调用一律丢弃（schema §3 / M2-9）：被截断的 arguments 拿去执行就是
-    //「拿着半个参数做有副作用的事」——上游终态 failed 与断流同一条纪律。
-    const calls: ToolCallRequest[] = failed ? [] : result.toolCalls.map(cloneCall);
+    // 没跑完或被上游截断（max_output_tokens / content_filter）的调用一律丢弃（schema §3 / M2-9）：
+    // 截断时既可能残留半截 arguments，又会在执行后立刻终止 Turn 无法消费结果。
+    const calls: ToolCallRequest[] = (failed || emptyExhausted || truncated)
+      ? []
+      : result.toolCalls.map(cloneCall);
 
     const assistant: Record<string, unknown> = {
       text,
       toolCalls: calls.map(call => ({ callId: call.callId, name: call.name, arguments: call.arguments })),
     };
     // 落库那格沿用既有的 `interrupted` 语义（"已推送的部分，别当完整回答读"）：
-    // 终态 failed 同样没说完，标记一致；不新增事件字段 ⇒ 不动 RENDER_VERSION。
-    if (failed) assistant['interrupted'] = true;
+    // 终态 failed 与空输出重试耗尽同样没说完，标记一致；不新增事件字段 ⇒ 不动 RENDER_VERSION。
+    if (failed || emptyExhausted) assistant['interrupted'] = true;
     this.write('message/assistant', assistant, { sync: true });
     if (text !== null && text.trim() !== '') this.spoke = true;
 
@@ -1901,7 +1952,7 @@ export class TurnRunner {
       // 沉默轮里"她那句话"的唯一来源（见 lastThought / idleReasonFor）：只记原文，不在这里压
       this.lastThought = result.reasoning;
     }
-    this.accountStep(step, result, failed, model, request, this.retryCount - retriesBeforeStep);
+    this.accountStep(step, result, failed || emptyExhausted, model, request, this.retryCount - retriesBeforeStep);
 
     // 单步刹车（§4.6 单 step 层）：超出上限的调用不执行，返回值是被拦下的条数
     let overLimit = 0;
@@ -1949,6 +2000,14 @@ export class TurnRunner {
         kind: 'error',
         message: failure.message === '' ? '模型这次没有正常收尾（未收到正常终态）' : failure.message,
         code: failure.code,
+      };
+    }
+    if (emptyExhausted) {
+      return {
+        kind: 'error',
+        code: 'empty_response',
+        message: '模型流式响应终态无有效输出（重试后仍无正文或工具调用）',
+        retry: firstStep ? 'next-turn' : 'none',
       };
     }
     // 输出被截断与"说完了"是两件事（schema §2）：截断优先作为结局，即使本步还带着工具调用
@@ -2105,6 +2164,7 @@ export class TurnRunner {
     let result: DsStreamResult | null = null;
     let second: { code: string; detail: string } | null = null;
     try {
+      this.deps.liveStream?.reset({ turn: this.turn, step: args.step, reason: 'retry' });
       result = await this.deps.ds.stream(
         toDsRequest(full, this.lane, this.deps.signal),
         this.reasoningProgressReporter(args.step),
@@ -2133,6 +2193,14 @@ export class TurnRunner {
     return { result, request: full };
   }
 
+  /** 供零字节重试与流式空输出重试共用的重发入口（保持单一重发调用点与 heavy/high 档位） */
+  private async invokeRetryStream(request: RenderedRequest, step: number): Promise<DsStreamResult> {
+    return await this.deps.ds.stream(
+      toDsRequest(request, this.lane, this.deps.signal),
+      this.reasoningProgressReporter(step),
+    );
+  }
+
   private async zeroByteRetry(args: {
     error: unknown;
     step: number;
@@ -2143,13 +2211,17 @@ export class TurnRunner {
     const policy = this.deps.modelRetry ?? ZERO_BYTE_RETRY_DEFAULT;
     let waitedMs = policy.initialDelayMs;
     for (let attempt = 1; attempt <= policy.maxAttempts; attempt += 1) {
-      await new Promise<void>(resolve => { setTimeout(resolve, waitedMs); });
+      this.deps.liveStream?.reset({ turn: this.turn, step: args.step, reason: 'retry' });
+      this.emitRetryProgress({
+        attempt,
+        delayMs: waitedMs,
+        kind: known.kind,
+        lane: this.lane,
+      });
+      await waitRetryDelay(waitedMs, this.deps.signal);
       if (this.deps.signal?.aborted === true) return null;
       try {
-        const result = await this.deps.ds.stream(
-          toDsRequest(args.request, this.lane, this.deps.signal),
-          this.reasoningProgressReporter(args.step),
-        );
+        const result = await this.invokeRetryStream(args.request, args.step);
         this.write('model/zero-byte-retry', {
           turn: this.turn, step: args.step, kind: known.kind, code: known.code,
           waitedMs, outcome: 'recovered',
@@ -2164,6 +2236,44 @@ export class TurnRunner {
       waitedMs: policy.initialDelayMs, outcome: 'failed',
     }, { sync: true });
     return null;
+  }
+
+  /**
+   * 流式终态无有效输出（`status === 'incomplete' && failure === null && incompleteReason === null`
+   * 且正文为空、无工具调用）的自动重试：与非流式 `EMPTY_MAX_ATTEMPTS = 3` 对齐（至多额外重试 2 次）。
+   */
+  private async emptyStreamRetry(args: {
+    step: number;
+    request: RenderedRequest;
+    initial: DsStreamResult;
+  }): Promise<DsStreamResult> {
+    const policy = this.deps.modelRetry ?? ZERO_BYTE_RETRY_DEFAULT;
+    const maxRetries = Math.max(0, Math.min(2, policy.maxAttempts));
+    let latest = args.initial;
+    let waitedMs = Math.min(policy.initialDelayMs, 500);
+    for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+      this.deps.liveStream?.reset({ turn: this.turn, step: args.step, reason: 'retry' });
+      this.emitRetryProgress({
+        attempt,
+        delayMs: waitedMs,
+        kind: 'empty',
+        lane: this.lane,
+      });
+      await waitRetryDelay(waitedMs, this.deps.signal);
+      if (this.deps.signal?.aborted === true) return latest;
+      try {
+        const candidate = await this.invokeRetryStream(args.request, args.step);
+        this.retryCount += 1;
+        latest = candidate;
+        if (!isEmptyUsableStreamResult(candidate)) {
+          return candidate;
+        }
+      } catch {
+        // 重试流传输异常不吞，继续下一次尝试直至耗尽（保留最后一次可观测结果）
+      }
+      waitedMs = Math.min(Math.max(waitedMs * 2, 1), policy.maxDelayMs);
+    }
+    return latest;
   }
 
   /**
@@ -2186,12 +2296,61 @@ export class TurnRunner {
    * （重试通道是进程级多播、不带 lane，别的 lane 的重试会把我们的数误归零）见
    * `StepReasoningProgress` 的"已知偏差"那一节。
    */
+  private liveStreamTarget(): LiveStreamTarget {
+    return this.wakeEvents.length > 0 && this.wakeEvents.every((e) => e.type === 'wake/channel')
+      ? 'channel'
+      : 'gui';
+  }
+
+  /**
+   * 发射 `model/retry-progress`（LINRE-001）：
+   * 同一步内按 `attempt` 去重 + 3 秒节流，载荷恰好 `{turn, step, attempt, delayMs, kind, lane}`。
+   */
+  private emitRetryProgress(info: Pick<RetryInfo, 'attempt' | 'delayMs' | 'kind' | 'lane'>): void {
+    if (this.turn <= 0 || this.step <= 0) return;
+    if (this.retryProgressStep !== this.step) {
+      this.retryProgressStep = this.step;
+      this.lastRetryProgressAtMs = null;
+      this.emittedRetryAttempts.clear();
+    }
+    if (this.emittedRetryAttempts.has(info.attempt)) return;
+    const parsedNow = Date.parse(this.deps.now());
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    if (this.lastRetryProgressAtMs !== null && nowMs - this.lastRetryProgressAtMs < RETRY_PROGRESS_THROTTLE_MS) {
+      return;
+    }
+    this.emittedRetryAttempts.add(info.attempt);
+    this.lastRetryProgressAtMs = nowMs;
+    this.write('model/retry-progress', {
+      turn: this.turn,
+      step: this.step,
+      attempt: info.attempt,
+      delayMs: info.delayMs,
+      kind: info.kind,
+      lane: info.lane,
+    }, { sync: false });
+  }
+
   private reasoningProgressReporter(step: number): DsStreamCallbacks {
     const startedMs = Date.parse(this.deps.now());
+    const liveStream = this.deps.liveStream;
+    const target = liveStream === undefined ? null : this.liveStreamTarget();
     let chars = 0;
     let lastReported = -1;
     let lastAtMs = startedMs;
     return {
+      ...(liveStream === undefined || target === null ? {} : {
+        onTextDelta: (delta: string): void => {
+          if (delta.length === 0) return;
+          liveStream.pushDelta({
+            turn: this.turn,
+            step,
+            engine: 'native',
+            delta,
+            target,
+          });
+        },
+      }),
       onReasoningDelta: (delta: string): void => {
         if (delta.length === 0) return;
         chars += delta.length;
@@ -2404,7 +2563,25 @@ export class TurnRunner {
     if (this.deps.modelVisibility !== undefined) ctx.modelVisibility = this.deps.modelVisibility;
     if (this.deps.isolation !== undefined) ctx.isolation = this.deps.isolation;
     await executeToolCalls(ready, ctx);
+    // 单步整批工具提交完毕后统一落盘本批次暂存的 presence/* 事件，绝不切断思考模型工具调用组
+    const activePresence = this.deps.presence ?? this.deps.presenceHook?.stateMachine;
+    if (activePresence !== undefined) {
+      for (const ev of activePresence.drainPendingEvents()) {
+        const written = this.write(ev.type, ev.data, { sync: false });
+        activePresence.setCursorSeq(written.seq);
+      }
+    }
     return over.length;
+  }
+
+  private resolvePresenceFallbackTarget(): string | null {
+    for (let i = this.wakeEvents.length - 1; i >= 0; i -= 1) {
+      const ev = this.wakeEvents[i];
+      if (ev?.type === 'wake/channel') {
+        return sidOf(ev.data.channel, ev.data.chatType, ev.data.chatId);
+      }
+    }
+    return null;
   }
 
   private recordToolCall(step: number, call: ToolCallRequest, def: ToolDefinition | null): number {
@@ -2484,6 +2661,51 @@ export class TurnRunner {
       data['content'] = `${String(data['content'] ?? result.content)}\n\n${reminder}`;
     }
 
+    if (this.deps.presenceHook !== undefined) {
+      const hookRes = this.deps.presenceHook.afterToolResult({
+        toolName: call.name,
+        args: call.arguments,
+        status: result.status,
+        ...(result.isError === undefined ? {} : { isError: result.isError }),
+        content: result.content,
+        fallbackReplyTarget: this.resolvePresenceFallbackTarget(),
+        turn: this.turn,
+        callId: call.callId,
+        callSeq,
+        latestSeq: this.log.latestSeq(),
+        enqueue: true,
+        claimSeqs: (wakeSeqs) => {
+          for (const seq of wakeSeqs) this.claimInterruption(seq);
+        },
+      });
+      if (hookRes.inlineNotice !== null) {
+        data['content'] = appendPresenceInlineNotice(
+          String(data['content'] ?? result.content),
+          hookRes.inlineNotice,
+        );
+      }
+    } else if (this.deps.presence !== undefined) {
+      const transition = this.deps.presence.afterToolResult({
+        toolName: call.name,
+        args: call.arguments,
+        status: result.status,
+        ...(result.isError === undefined ? {} : { isError: result.isError }),
+        content: result.content,
+        fallbackReplyTarget: this.resolvePresenceFallbackTarget(),
+        turn: this.turn,
+        callId: call.callId,
+        callSeq,
+        latestSeq: this.log.latestSeq(),
+        enqueue: true,
+      });
+      if (transition.inlineNotice !== null) {
+        data['content'] = appendPresenceInlineNotice(
+          String(data['content'] ?? result.content),
+          transition.inlineNotice,
+        );
+      }
+    }
+
     this.write('tool/result', data, { sync: true });
   }
 
@@ -2539,7 +2761,7 @@ export class TurnRunner {
    */
   private async runWakeHooks(wakeText: string): Promise<string | null> {
     const hooks = this.deps.hooks;
-    if (hooks === undefined) return null;
+    if (hooks === undefined || hooks.wake === undefined) return null;
     try {
       const result = await hooks.wake({
         text: wakeText,
@@ -2777,6 +2999,12 @@ export class TurnRunner {
     context: { firstStep: boolean; startedMs: number; retriesBefore: number } | undefined,
   ): TurnEndReason {
     const known = isDsClientError(error);
+    const aborted = (known && error.kind === 'aborted') || this.deps.signal?.aborted === true;
+    this.deps.liveStream?.reset({
+      turn: this.turn,
+      step,
+      reason: aborted ? 'aborted' : 'error',
+    });
     const code = known ? error.code : 'UNKNOWN_MODEL_ERROR';
     // 服务端原话要带出来：400 的响应体里往往写着真正的原因（哪个字段不合法），
     // 只留一句「请求被拒绝」等于把唯一的线索丢掉——上一轮就是靠补上它才查得下去。
@@ -3095,7 +3323,8 @@ export class TurnRunner {
    */
   private claimInterruption(wakeSeq: number): void {
     const item = this.projection.pending.find(p => p.wakeSeq === wakeSeq);
-    const count = item?.claimCount ?? 0;
+    if (item === undefined) return;
+    const count = item.claimCount;
     this.claimCountsSeen(wakeSeq, count);
     this.write('input/claimed', {
       turn: this.turn,
@@ -4238,6 +4467,14 @@ function toDsRequest(rendered: RenderedRequest, lane: ModelLane, signal: AbortSi
  *   · 外部取消 ⇒ `'aborted'`（不是模型失败，不涨 `failStreak`）；
  *   · 其余没跑完（断流 / 超时 / 上游终态 `failed`）⇒ `'failed'`。
  */
+function isEmptyUsableStreamResult(result: DsStreamResult): boolean {
+  return result.status === 'incomplete'
+    && result.failure === null
+    && result.incompleteReason === null
+    && result.text.trim() === ''
+    && result.toolCalls.length === 0;
+}
+
 function finishReasonOf(
   result: DsStreamResult,
   failed: boolean,
@@ -4433,4 +4670,19 @@ export function accumulateReasoningEchoTotals(
   // ⑤ 顶破硬上限的量：取最大值（同一轮里它是同一个值）
   next.overChars = Math.max(next.overChars, repair.overChars);
   return next;
+}
+
+function waitRetryDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted === true) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

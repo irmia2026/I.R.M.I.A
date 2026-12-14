@@ -659,7 +659,7 @@ describe('timer：一件工具三个动作（v35 把 set_timer / cancel_timer / 
     );
     assert.equal(set.isError, undefined, set.content);
     const timerId = /id=(\S+?)，/.exec(set.content)?.[1];
-    assert.equal(typeof timerId, 'string', `应回报 timerId：${set.content}`);
+    assert.ok(typeof timerId === 'string', `应回报 timerId：${set.content}`);
     assert.equal(timers.list().length, 1);
     // 布防的回执必须自带"怎么撤"——合并之后撤销不再是一件独立的工具，她得从回执里知道
     assert.match(set.content, /action=cancel/, '布防回执要指出撤销走哪个动作');
@@ -1921,7 +1921,7 @@ describe('todo：全量替换语义与回调（2026-10-04 起载体是 STATE 的
     assert.equal(result.isError, undefined, result.content);
     // ① 两条账都落：todo/updated（给投影/界面）与 persona/updated（给人格缓存与归因）
     assert.deepEqual(recorder.last('todo/updated'), { items: first });
-    assert.equal(recorder.last('persona/updated')?.['file'], 'STATE.md');
+    assert.equal((recorder.last('persona/updated') as { file?: string } | undefined)?.file, 'STATE.md');
     assert.equal(seen.length, 1);
     assert.deepEqual(seen[0], first, '回调必须收到完整清单');
     assert.deepEqual(personaSeen, ['STATE.md'], '人格回调要跟着发，否则这一轮的状态快照是旧的');
@@ -3118,7 +3118,7 @@ describe('宿主接线：`buildShellTools` 给的两槽候选（PATH 优先 · �
 
     const { registry } = await buildCatalogRegistry({
       dataDir: dir,
-      timers: new TimerStore({ dir, fire: () => undefined }),
+      timers: new TimerStore(join(dir, 'timers.json')),
       emit: () => undefined,
       destructiveEnabled: true,
       deps,
@@ -3141,8 +3141,9 @@ describe('宿主接线：`buildShellTools` 给的两槽候选（PATH 优先 · �
       assert.match(env.content, /PIPCFG=None/u,
         `用系统那份时不许带上托管那份 pip.ini：${env.content.slice(0, 300)}`);
     } finally {
-      await tool.shutdown();
-      rmSync(dir, { recursive: true, force: true });
+      if ('shutdown' in tool && typeof tool.shutdown === 'function') {
+        await (tool as PwshToolDefinition).shutdown();
+      }
     }
   });
 });

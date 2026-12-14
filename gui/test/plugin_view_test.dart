@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:irmia_gui/api.dart';
 import 'package:irmia_gui/app.dart';
+import 'package:irmia_gui/pages/mood_kit.dart';
 import 'package:irmia_gui/pages/plugin_view.dart';
 import 'package:irmia_gui/theme.dart';
+import 'package:irmia_gui/widgets/smart_image.dart';
 
 const _tinyPngDataUrl =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -188,5 +192,134 @@ void main() {
     expect(api.posts.last.body['autoLookup'], false);
     expect(api.posts.last.body['trollLevel'], 50);
     expect(api.posts.last.body['nickname'], '林芮');
+  });
+
+  testWidgets('PluginViewPage _load() epoch guard ignores stale out-of-order responses',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 960);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final slowApproved = Completer<Map<String, dynamic>>();
+    final fastSettings = Completer<Map<String, dynamic>>();
+
+    Map<String, dynamic> tabsBlock(String active) => <String, dynamic>{
+          'type': 'tabs',
+          'active': active,
+          'items': const [
+            {'id': 'pending', 'label': '待审核'},
+            {'id': 'approved', 'label': '已通过'},
+            {'id': 'settings', 'label': '设置'},
+          ],
+        };
+
+    final api = _FakePluginApi(
+      (path) {
+        final tab = Uri.parse(path).queryParameters['tab'] ?? 'pending';
+        if (tab == 'approved') return slowApproved.future;
+        if (tab == 'settings') return fastSettings.future;
+        return <String, dynamic>{
+          'title': '审核台',
+          'blocks': [
+            tabsBlock('pending'),
+            const {'type': 'text', 'title': '当前视图', 'body': '初始待审内容'},
+          ],
+        };
+      },
+      (path, body) => const {'ok': true},
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      theme: IrmiaTheme.light(),
+      home: Scaffold(
+        body: PluginViewPage(
+          state: AppState(api: api),
+          pluginId: 'linre-stickers',
+          viewId: 'stickers',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('初始待审内容'), findsOneWidget);
+
+    // 连续切换两个 tab：先发出的 approved 请求晚返回，后发出的 settings 请求先返回。
+    await tester.tap(find.text('已通过'));
+    await tester.pump();
+    await tester.tap(find.text('设置'));
+    await tester.pump();
+
+    fastSettings.complete(<String, dynamic>{
+      'title': '审核台',
+      'blocks': [
+        tabsBlock('settings'),
+        const {'type': 'text', 'title': '当前视图', 'body': '最新设置页内容'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('最新设置页内容'), findsOneWidget);
+
+    // 晚到的旧 tab 响应不得覆盖当前最新 tab。
+    slowApproved.complete(<String, dynamic>{
+      'title': '审核台',
+      'blocks': [
+        tabsBlock('approved'),
+        const {'type': 'text', 'title': '当前视图', 'body': '过期旧响应内容'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('最新设置页内容'), findsOneWidget);
+    expect(find.text('过期旧响应内容'), findsNothing);
+  });
+
+  testWidgets('PluginViewPage uses SmartMediaImage with DPR ResizeImage and MoodPanelFrame',
+      (tester) async {
+    tester.view.physicalSize = const Size(2560, 1920);
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    final api = _FakePluginApi(
+      (path) => const <String, dynamic>{
+        'title': '表情包图库',
+        'blocks': [
+          {
+            'type': 'grid',
+            'title': '图库卡片',
+            'items': [
+              {
+                'id': 'stk-dpr-1',
+                'title': '高分缩略图',
+                'image': _tinyPngDataUrl,
+              },
+            ],
+          },
+        ],
+      },
+      (path, body) => const {'ok': true},
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      theme: IrmiaTheme.light(),
+      home: Scaffold(
+        body: PluginViewPage(
+          state: AppState(api: api),
+          pluginId: 'linre-stickers',
+          viewId: 'stickers',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(MoodPanelFrame), findsOneWidget);
+    expect(find.byType(MoodPanelTop), findsOneWidget);
+    final smart = tester.widget<SmartMediaImage>(find.byType(SmartMediaImage));
+    expect(smart.cacheEdge, 168);
+    expect(smart.pauseGifUntilHover, isTrue);
+
+    final img = tester.widget<Image>(find.byType(Image));
+    expect(img.image, isA<ResizeImage>());
+    final resized = img.image as ResizeImage;
+    expect(resized.width, 336);
+    expect(resized.height, 336);
+    expect(resized.policy, ResizeImagePolicy.fit);
   });
 }

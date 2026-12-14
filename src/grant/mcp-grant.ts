@@ -262,7 +262,7 @@ export function parseMcpGrantRequest(record: Record<string, unknown>): GrantPars
 
   const reasonRaw = typeof record['reason'] === 'string' ? record['reason'] : '';
   const reason = sanitizeGrantLine(reasonRaw, GRANT_REASON_MAX);
-  const disabled = record['enabled'] === false;
+  const disabled = record['disabled'] === true || record['enabled'] === false;
 
   if (kind === 'mcp-remove') {
     // 删除：**只带名字**。多带的字段一律忽略（不报错——她的单子上多写一格不该让整件事作废），
@@ -331,14 +331,18 @@ export function parseMcpGrantRequest(record: Record<string, unknown>): GrantPars
 /**
  * 一张申请单的**内容指纹**：批准那一刻要重算一次（与 `grant/requested` 里那份比）。
  *
- * 五格进散列：`name` / `command` / `args` / `env` / `desc`。**刻意不含 `reason`**：
- * 理由是"她为什么想加它"，改一句理由不该让这张单子作废（而"要落地的那份声明"变了才该）。
+ * 六格进散列：`name` / `command` / `args` / `env`（按键排序）/ `desc` / `disabled`。
+ * **刻意不含 `reason`**：理由是"她为什么想加它"，改一句理由不该让这张单子作废
+ * （而"要落地的那份声明"——包括 `disabled` 状态——任一格变了都必须作废重审）。
  * 删除类没有内容可言 ⇒ 空串（判据是"这条还在不在"，那由落地的第二次复核负责）。
  */
 export function grantContentHash(request: GrantRequest): string {
   if (request.kind !== 'mcp-add') return '';
+  const sortedEnv = Object.keys(request.env)
+    .sort()
+    .map((key) => [key, request.env[key]] as const);
   return contentKey('mcp-grant', JSON.stringify([
-    request.name, request.command, [...request.args], request.env, request.desc,
+    request.name, request.command, [...request.args], sortedEnv, request.desc, request.disabled,
   ]));
 }
 
@@ -380,10 +384,12 @@ export function grantQuestionOf(request: GrantRequest): string {
     : `${GRANT_QUESTION_PREFIX}从配置里删掉 MCP server「${request.name}」？`;
 }
 
-/** 一条 `human/asked` 是不是一张待批申请单（判据只有这一处：固定开头，见 [GRANT_QUESTION_PREFIX]） */
+/** 一条 `human/asked` 是不是一张待批申请单（判据只有这一处：固定开头，覆盖 MCP 与技能两支） */
 export function isGrantQuestion(question: string): boolean {
   return question.startsWith(`${GRANT_QUESTION_PREFIX}加一个 MCP server「`)
-    || question.startsWith(`${GRANT_QUESTION_PREFIX}从配置里删掉 MCP server「`);
+    || question.startsWith(`${GRANT_QUESTION_PREFIX}从配置里删掉 MCP server「`)
+    || question.startsWith(`${GRANT_QUESTION_PREFIX}装一个技能「`)
+    || question.startsWith(`${GRANT_QUESTION_PREFIX}删掉技能「`);
 }
 
 /**
@@ -437,7 +443,7 @@ export function grantContextOf(request: GrantRequest): string {
     lines.push(
       '批准之后：只改 config.json 的 mcp.servers[] 那一段（写回后立刻校验，失败回滚原文件）；'
       + '她的常驻索引里从下一次重大变化起会出现上面那句"它会做什么"。'
-      + 'MCP 池在启动期建好 ⇒ 重启主进程之后才真的拉起它。',
+      + 'config.json 写盘后会在约 600ms 内热加载进 MCP 池（只重连本次变动的 server，无需重启主进程）。',
     );
   } else {
     lines.push(
@@ -446,7 +452,7 @@ export function grantContextOf(request: GrantRequest): string {
     );
     lines.push(
       '批准之后：走同一条受校验的配置写入（写回后立刻校验，失败回滚原文件）。'
-      + '重启主进程之后她的 mcp 工具里不再有它。',
+      + 'config.json 写盘后会在约 600ms 内热加载进 MCP 池并移除该 server（无需重启主进程）。',
     );
   }
   if (request.reason !== '') lines.push(`她写的理由：${request.reason}`);
@@ -1153,14 +1159,14 @@ export function grantWakeNoteOf(facts: GrantWakeFacts): string {
     if (facts.kind === 'mcp-remove') {
       return `你那张申请单（${what}，id=${facts.id}）已被批准并且执行成功：`
         + `那一条已经从配置里删掉了（config.json 的 mcp.servers[] 里不再有「${facts.exec.landed ?? facts.name}」）。`
-        + 'MCP 池在启动期建好 ⇒ 下次重启进程之后它才不会被拉起；在那之前 mcp 工具里还看得到它。'
+        + 'config.json 写盘后会在约 600ms 内热加载进 MCP 池并移除该 server，无需重启主进程。'
         + '你的常驻索引不会立刻改字节（索引只在重大变化点归集，加删 server 走的是尾部追加）。'
         + GRANT_WAKE_CARD_SENTENCE;
     }
     return `你那张申请单（${what}，id=${facts.id}）已被批准并且执行成功：`
       + '那一句"它是干什么的"已经和它一起写进配置'
       + `（config.json 的 mcp.servers[] 里的「${facts.exec.landed ?? facts.name}」）。`
-      + 'MCP 池在启动期建好 ⇒ 下次重启进程之后它才会被真的拉起；在那之前 mcp 工具里看不到它。'
+      + 'config.json 写盘后会在约 600ms 内热加载进 MCP 池（未停用则按需拉起），无需重启主进程。'
       + '你的常驻索引不会立刻改字节（索引只在重大变化点归集，加删 server 走的是尾部追加）。'
       + GRANT_WAKE_CARD_SENTENCE;
   }

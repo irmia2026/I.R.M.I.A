@@ -364,7 +364,15 @@ export function noticeLineText(
       return `[${actor || member(notice.targetId) || '某个群成员'} 将一条消息设为精华]`;
     case 'notify': {
       if (notice.subType === 'poke') {
-        return `[${actor || '某人'} 戳了戳 ${subject || '某人'}]`;
+        const who = actor || '某人';
+        const whom = subject || '某人';
+        const action = (notice.detail?.['action'] ?? '').trim();
+        const suffix = (notice.detail?.['suffix'] ?? '').trim();
+        if (action !== '' || suffix !== '') {
+          const verb = action || '戳了戳';
+          return `[${who} ${verb} ${whom}${suffix}]`;
+        }
+        return `[${who} 戳了戳 ${whom}]`;
       }
       if (notice.subType === 'honor') {
         const honor = (notice.detail?.['honor_type'] ?? '').trim();
@@ -373,13 +381,22 @@ export function noticeLineText(
       // `notify` 的其他子类（`lucky_king` / `input_status` …）：不猜，整条丢掉
       return null;
     }
-    case 'request':
-      // 加好友 / 入群申请：`request_type` 由适配器写进 `subType`
-      return notice.subType === 'friend'
-        ? `[${actor || '某人'} 请求加为好友]`
-        : `[${actor || '某人'} 请求加入群聊]`;
+    case 'request': {
+      // 加好友 / 入群申请：`request_type` 由适配器写进 `subType`，`flag` / `comment` / `sub_type` 落进 `detail`
+      const who = actor || '某人';
+      const actionText = notice.subType === 'friend'
+        ? '请求加为好友'
+        : (notice.detail?.['sub_type'] === 'invite' ? '邀请我加入群聊' : '请求加入群聊');
+      const comment = (notice.detail?.['comment'] ?? '').trim();
+      const flag = (notice.detail?.['flag'] ?? '').trim();
+      const extras: string[] = [];
+      if (comment !== '') extras.push(`备注：${comment}`);
+      if (flag !== '') extras.push(`flag=${flag}`);
+      return extras.length === 0
+        ? `[${who} ${actionText}]`
+        : `[${who} ${actionText}（${extras.join(' · ')}）]`;
+    }
     default:
       return null;
   }
 }
-

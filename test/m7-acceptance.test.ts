@@ -511,6 +511,7 @@ describe('M7-4 Skill 渐进披露', () => {
       now: NOW_ISO,
       model: 'fake-heavy',
       skillCatalog: catalogText,
+      channelRender: null,
     });
     const stateLayer = (request.input[0] as { content?: string }).content ?? '';
     assert.ok(stateLayer.includes('daily-review'), 'catalog 必须进状态层');

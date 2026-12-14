@@ -1,6 +1,7 @@
 export const DEFAULT_COOLDOWN_MS = 180 * 1000;
 export const DEFAULT_FALLBACK_AFTER_SPEAKS = 5;
-export const STICKER_STATUSES = ['pending', 'approved', 'disabled'];
+export const STICKER_STATUSES = ['pending', 'approved', 'rejected', 'disabled'];
+export const INTENSITY_LEVELS = ['mild', 'obvious', 'strong'];
 
 export const EMOTIONS = [
   '开心',
@@ -32,6 +33,7 @@ const EMOTION_ALIASES = new Map([
   ['累', '难过'],
   ['困', '难过'],
   ['sad', '难过'],
+  ['sadness', '难过'],
   ['cry', '难过'],
   ['担心', '担心'],
   ['焦虑', '担心'],
@@ -40,12 +42,14 @@ const EMOTION_ALIASES = new Map([
   ['慌', '担心'],
   ['worried', '担心'],
   ['anxious', '担心'],
+  ['anxiety', '担心'],
   ['生气', '生气'],
   ['愤怒', '生气'],
   ['气', '生气'],
   ['怒', '生气'],
   ['烦', '生气'],
   ['angry', '生气'],
+  ['anger', '生气'],
   ['mad', '生气'],
   ['亲近', '亲近'],
   ['喜欢', '亲近'],
@@ -53,6 +57,10 @@ const EMOTION_ALIASES = new Map([
   ['抱', '亲近'],
   ['爱', '亲近'],
   ['温柔', '亲近'],
+  ['挂念', '亲近'],
+  ['信任', '亲近'],
+  ['longing', '亲近'],
+  ['trust', '亲近'],
   ['affection', '亲近'],
   ['love', '亲近'],
   ['好奇', '好奇'],
@@ -62,6 +70,7 @@ const EMOTION_ALIASES = new Map([
   ['惊', '好奇'],
   ['问号', '好奇'],
   ['curious', '好奇'],
+  ['curiosity', '好奇'],
   ['无语', '无语'],
   ['呆', '无语'],
   ['盯', '无语'],
@@ -76,10 +85,13 @@ const EMOTION_ALIASES = new Map([
   ['叉腰', '得意'],
   ['smug', '得意'],
   ['proud', '得意'],
+  ['pride', '得意'],
   ['害羞', '害羞'],
+  ['羞赧', '害羞'],
   ['脸红', '害羞'],
   ['尴尬', '害羞'],
   ['shy', '害羞'],
+  ['shame', '害羞'],
   ['embarrassed', '害羞'],
 ]);
 
@@ -94,6 +106,35 @@ export function normalizeEmotion(raw, fallback = '无语') {
     if (lower.includes(alias)) return canonical;
   }
   return fallback;
+}
+
+export function intensityToLevel(value) {
+  if (typeof value === 'string' && INTENSITY_LEVELS.includes(value)) return value;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 'obvious';
+  if (num <= 2) return 'mild';
+  if (num >= 4) return 'strong';
+  return 'obvious';
+}
+
+export function normalizeIntensityScore(value, fallback = 3) {
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'mild') return 2;
+    if (lower === 'obvious') return 3;
+    if (lower === 'strong') return 5;
+  }
+  const num = Number(value);
+  if (Number.isFinite(num)) return Math.max(1, Math.min(5, Math.round(num)));
+  return fallback;
+}
+
+const SERIOUS_REASON_CODES = new Set(['owner_setback', 'task_failure']);
+
+export function isSeriousContext(context = {}) {
+  if (context?.recentToolFailure === true) return true;
+  if (typeof context?.lastReasonCode === 'string' && SERIOUS_REASON_CODES.has(context.lastReasonCode)) return true;
+  return false;
 }
 
 function itemLastUsedMs(entry) {
@@ -127,6 +168,7 @@ export function pickSticker(catalog, context) {
     ? Math.max(1, Number(context.fallbackAfterSpeaks))
     : DEFAULT_FALLBACK_AFTER_SPEAKS;
   const canFallback = speaksWithoutSticker >= fallbackAfterSpeaks;
+  const strictTag = context?.strictTag === true;
 
   const eligible = [];
   for (const entry of catalog) {
@@ -135,7 +177,7 @@ export function pickSticker(catalog, context) {
     if (typeof entry.id !== 'string' || entry.id === '') continue;
     if (typeof entry.path !== 'string' || entry.path === '') continue;
     const lastUsedMs = itemLastUsedMs(entry);
-    if (lastUsedMs > 0 && nowMs - lastUsedMs < cooldownMs) continue;
+    if (cooldownMs > 0 && lastUsedMs > 0 && nowMs - lastUsedMs < cooldownMs) continue;
     const tags = Array.isArray(entry.tags)
       ? entry.tags.filter((t) => typeof t === 'string' && t.trim() !== '')
       : [];
@@ -156,10 +198,11 @@ export function pickSticker(catalog, context) {
     }
     const emotionHit = targetEmotion !== '' && (
       emotion === targetEmotion
-      || tags.some((t) => normalizeEmotion(t, '') === targetEmotion)
+      || tags.some((t) => t === targetEmotion || normalizeEmotion(t, '') === targetEmotion)
     );
+    if (strictTag && !emotionHit) continue;
     const strongHit = keywordHits > 0 || emotionHit;
-    const intensity = Number.isFinite(Number(entry.intensity)) ? Number(entry.intensity) : 3;
+    const intensity = normalizeIntensityScore(entry.intensity, 3);
     const useCount = Number.isFinite(Number(entry.useCount)) ? Number(entry.useCount) : 0;
     eligible.push({
       id: entry.id,
@@ -186,7 +229,7 @@ export function pickSticker(catalog, context) {
   let fallback = false;
   let finalPool = matched;
   if (finalPool.length === 0) {
-    if (!canFallback) return null;
+    if (strictTag || !canFallback) return null;
     fallback = true;
     finalPool = pool;
   }
@@ -194,9 +237,9 @@ export function pickSticker(catalog, context) {
   finalPool.sort((a, b) => (
     (Number(b.emotionHit) - Number(a.emotionHit))
     || (b.keywordHits - a.keywordHits)
-    || (b.intensity - a.intensity)
     || (a.lastUsedMs - b.lastUsedMs)
     || (a.useCount - b.useCount)
+    || (b.intensity - a.intensity)
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   ));
 

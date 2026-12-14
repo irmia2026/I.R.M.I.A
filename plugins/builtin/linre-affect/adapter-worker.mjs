@@ -23,8 +23,10 @@ import { triageEvent } from './lib/triage.mjs';
 
 const PLUGIN_ID = 'linre-affect';
 const EVENT_NAMESPACE = `plugin/${PLUGIN_ID}`;
-const MODEL_TIMEOUT_MS = 4000;
-const HARD_TIMEOUT_MS = 4250;
+const MODEL_TIMEOUT_MS = Number.isFinite(Number(process.env.LINRE_AFFECT_TIMEOUT_MS))
+  ? Math.max(2000, Number(process.env.LINRE_AFFECT_TIMEOUT_MS))
+  : 5000;
+const HARD_TIMEOUT_MS = MODEL_TIMEOUT_MS + 1500;
 const MAX_CANDIDATES = 8;
 const HISTORY_LIMIT = 400;
 
@@ -46,7 +48,13 @@ const APPRAISAL_SCHEMA = {
 };
 
 let dataDir = '';
-let initConfig = { ownerIds: [], trustedIds: [] };
+let initConfig = {
+  ownerIds: [],
+  trustedIds: [],
+  enabled: true,
+  configured: true,
+  evaluatorEnabled: true,
+};
 let state = emptyState(0);
 let candidates = [];
 let evaluating = false;
@@ -56,6 +64,45 @@ const pending = new Map();
 
 function stateFilePath() {
   return dataDir ? join(dataDir, 'state.json') : '';
+}
+
+function settingsFilePath() {
+  return dataDir ? join(dataDir, 'settings.json') : '';
+}
+
+function persistSettings() {
+  const path = settingsFilePath();
+  if (!path) return;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify(
+        {
+          enabled: Boolean(initConfig.enabled),
+          evaluatorEnabled: Boolean(initConfig.evaluatorEnabled),
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+  } catch {
+  }
+}
+
+function loadPersistedSettings() {
+  const path = settingsFilePath();
+  if (!path || !existsSync(path)) return;
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      if (typeof raw.enabled === 'boolean') initConfig.enabled = raw.enabled;
+      if (typeof raw.evaluatorEnabled === 'boolean') initConfig.evaluatorEnabled = raw.evaluatorEnabled;
+    }
+  } catch {
+  }
 }
 
 function persistState() {
@@ -87,8 +134,12 @@ function applyInitParams(params) {
     : {};
   if (Array.isArray(cfg.ownerIds)) initConfig.ownerIds = cfg.ownerIds.map((v) => String(v));
   if (Array.isArray(cfg.trustedIds)) initConfig.trustedIds = cfg.trustedIds.map((v) => String(v));
+  if (typeof cfg.enabled === 'boolean') initConfig.enabled = cfg.enabled;
+  if (typeof cfg.configured === 'boolean') initConfig.configured = cfg.configured;
+  if (typeof cfg.evaluatorEnabled === 'boolean') initConfig.evaluatorEnabled = cfg.evaluatorEnabled;
   if (typeof cfg.dataDir === 'string' && cfg.dataDir.trim() !== '') {
     dataDir = cfg.dataDir.trim();
+    loadPersistedSettings();
     loadPersistedState(Date.now());
   }
 }
@@ -130,11 +181,26 @@ function reply(id, body) {
 }
 
 function observe(event) {
+  if (!initConfig.enabled || !initConfig.evaluatorEnabled) return;
   const candidate = triageEvent(event, initConfig);
   if (candidate === null) return;
   if (candidates.some((item) => item.seq === candidate.seq)) return;
   candidates.push(candidate);
   if (candidates.length > MAX_CANDIDATES) candidates = candidates.slice(-MAX_CANDIDATES);
+  // 异步后台触发情绪评估，彻底移出 prompt/render 同步热路径
+  void scheduleBackgroundEvaluate();
+}
+
+function scheduleBackgroundEvaluate() {
+  if (evaluating || !initConfig.enabled || !initConfig.evaluatorEnabled || candidates.length === 0) {
+    return Promise.resolve(null);
+  }
+  return evaluateOne(Date.now()).finally(() => {
+    // 评估期间若又有更新的候选到达，继续取最新一条评估（避免丢掉刚发来的关键消息）
+    if (candidates.length > 0 && initConfig.enabled && initConfig.evaluatorEnabled) {
+      void scheduleBackgroundEvaluate();
+    }
+  });
 }
 
 const ACTOR_TIER_CN = {
@@ -161,23 +227,85 @@ function buildView(nowMs) {
   const dimensions = {};
   for (const key of DIMENSIONS) dimensions[key] = Number(current.dimensions?.[key] ?? 0);
   const dominant = dominantOf(dimensions);
-  const causes = Array.isArray(current.causes) ? current.causes : [];
+  const rawCauses = Array.isArray(current.causes) ? current.causes : [];
+  const causes = rawCauses.slice(-6).reverse().map((cause) => {
+    const dom = typeof cause?.dominantEmotion === 'string' && cause.dominantEmotion !== ''
+      ? cause.dominantEmotion
+      : (typeof cause?.dominantDimension === 'string' && cause.dominantDimension !== '' ? cause.dominantDimension : dominant);
+    return {
+      ...cause,
+      dominantEmotion: dom,
+      dominantDimension: dom,
+    };
+  });
   const lastPoint = history.length === 0 ? null : history[history.length - 1];
   return {
+    enabled: Boolean(initConfig.enabled),
+    configured: Boolean(initConfig.configured),
+    evaluatorEnabled: Boolean(initConfig.evaluatorEnabled),
     atMs: Number.isFinite(current.atMs) ? current.atMs : null,
     updatedAt: lastPoint === null ? null : new Date(lastPoint.atMs).toISOString(),
-    dimensions,
     emotions: dimensions,
+    dimensions,
+    dimensionLabels: { ...DIMENSION_LABEL_CN },
     mood: {
       valence: Number(current.mood?.valence ?? 0.2),
       arousal: Number(current.mood?.arousal ?? 0.35),
     },
     dominant,
+    dominantEmotion: dominant,
     strength: dimensions[dominant],
     neutral: isNeutralState(current, nowMs),
-    causes: causes.slice(-6).reverse(),
+    causes,
     history: history.slice(-HISTORY_LIMIT),
     renderLine: renderLine(current, nowMs, MAX_AFFECT_LINE_CHARS),
+  };
+}
+
+function handleHttp(params) {
+  const req = params && typeof params === 'object' ? params : {};
+  const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET';
+  const path = typeof req.path === 'string' ? req.path : (typeof req.route === 'string' ? req.route : '');
+  if (path === '/api/affect/settings') {
+    if (method !== 'PATCH') {
+      return { status: 405, body: { ok: false, error: 'method-not-allowed' } };
+    }
+    const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? req.body
+      : (typeof req.body === 'string' && req.body.trim() !== ''
+        ? (() => { try { return JSON.parse(req.body); } catch { return null; } })()
+        : null);
+    if (!rawBody || typeof rawBody !== 'object') {
+      return { status: 400, body: { ok: false, error: '请求体必须为 JSON 对象' } };
+    }
+    if (typeof rawBody.enabled === 'boolean') initConfig.enabled = rawBody.enabled;
+    if (typeof rawBody.evaluatorEnabled === 'boolean') initConfig.evaluatorEnabled = rawBody.evaluatorEnabled;
+    if (!initConfig.enabled || !initConfig.evaluatorEnabled) {
+      candidates = [];
+    }
+    persistSettings();
+    return {
+      status: 200,
+      headers: { 'cache-control': 'no-store' },
+      body: {
+        ok: true,
+        enabled: Boolean(initConfig.enabled),
+        evaluatorEnabled: Boolean(initConfig.evaluatorEnabled),
+        view: buildView(Date.now()),
+      },
+    };
+  }
+  if (path !== '/api/affect') {
+    return { status: 404, body: { ok: false, error: 'not-found', path } };
+  }
+  if (method !== 'GET') {
+    return { status: 405, body: { ok: false, error: 'method-not-allowed' } };
+  }
+  const nowMs = Date.now();
+  return {
+    status: 200,
+    headers: { 'cache-control': 'no-store' },
+    body: buildView(nowMs),
   };
 }
 
@@ -254,7 +382,9 @@ function buildSchema(nowMs) {
 
 async function evaluateOne(nowMs) {
   if (evaluating) return null;
-  const candidate = candidates.shift();
+  // LIFO：优先评估最新事件并丢弃过旧积压，避免卡在半小时前的旧消息上
+  const candidate = candidates.pop();
+  candidates = [];
   if (candidate === undefined) return null;
   evaluating = true;
   try {
@@ -300,6 +430,12 @@ async function evaluateOne(nowMs) {
         pluginVersion: '0.2.0',
         reasonCode: appraisal.reasonCode,
         actorTier: candidate.actorTier,
+        dominant,
+        dominantEmotion: dominant,
+        mood: {
+          valence: Number(state.mood.valence),
+          arousal: Number(state.mood.arousal),
+        },
         dimensions: state.dimensions,
       },
       visibility: 'internal',
@@ -359,13 +495,18 @@ input.on('line', (line) => {
       const params = message.params ?? {};
       const slot = typeof params.slot === 'string' ? params.slot : 'now-layer';
       const maxChars = Number.isSafeInteger(params.maxChars) && params.maxChars > 0 ? params.maxChars : MAX_AFFECT_LINE_CHARS;
-      void (async () => {
-        const nowMs = Date.now();
-        if (candidates.length > 0) await evaluateOne(nowMs);
-        let text = slot === 'now-layer' ? renderLine(state, nowMs, maxChars) : '';
-        if ([...text].length > maxChars) text = [...text].slice(0, maxChars).join('');
-        reply(id, { result: { text, lines: text ? [text] : [] } });
-      })();
+      if (!initConfig.enabled) {
+        reply(id, { result: { text: '', lines: [] } });
+        return;
+      }
+      // prompt/render 永远只读内存态毫秒返回；如队列里尚有待评候选则仅异步触发不阻塞主模型
+      if (initConfig.evaluatorEnabled && candidates.length > 0 && !evaluating) {
+        void scheduleBackgroundEvaluate();
+      }
+      const nowMs = Date.now();
+      let text = slot === 'now-layer' ? renderLine(state, nowMs, maxChars) : '';
+      if ([...text].length > maxChars) text = [...text].slice(0, maxChars).join('');
+      reply(id, { result: { text, lines: text ? [text] : [] } });
       return;
     }
     if (message.method === 'ui/handle') {
@@ -381,6 +522,10 @@ input.on('line', (line) => {
         return;
       }
       reply(id, { error: { code: -32601, message: `未知视图路径: ${path}` } });
+      return;
+    }
+    if (message.method === 'http/handle') {
+      reply(id, { result: handleHttp(message.params) });
       return;
     }
     if (message.method === 'ui/invoke') {

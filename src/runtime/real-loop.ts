@@ -36,9 +36,9 @@ import { allEventsOf } from '../state/event-snapshot.ts';
  * 并写 `snapshot/checkpoint` 事件；恢复时 runtime/recover.ts 从最近快照起算（M5-9）。
  */
 
-import { existsSync, readFileSync, readdirSync, statfsSync, unlinkSync, openSync, readSync, closeSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statfsSync, unlinkSync, openSync, readSync, closeSync, statSync } from 'node:fs';
 import { arch, platform as osPlatform, release as osRelease } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { getHeapStatistics } from 'node:v8';
 
 import type { AppEvent, BudgetLayer, CompactionWarningTier, PendingInput, Projection, TurnEndReason, WakeChannel } from '../log/types.js';
@@ -55,7 +55,7 @@ import { InjectionJudge, type InjectionVerdict } from '../channel/injection-judg
 import {
   injectionNoteOf, noteForFlagged, quotesOfHints, reasonOfHints, scanForInjection, speakerWordsOf,
 } from '../channel/injection.ts';
-import { TopicSummarizer, isUnattendedGroup } from '../channel/topic.ts';
+import { DEFAULT_TOPIC_TIMEOUT_MS, TopicSummarizer, isUnattendedGroup } from '../channel/topic.ts';
 import type { WakeEmission } from '../wake/sources.js';
 import type { EventLog } from '../log/event-log.js';
 import { AfterCommitEventBus } from '../adapter/event-bus.ts';
@@ -79,9 +79,10 @@ import { runTurn, isHeartbeatTurn, compactionCoveredUpToSeq, handoffOptionsOf, m
 // 免得「提示词告诉她能发」与「实际能不能发」变成两套口径。
 import {
   channelRenderOf, collectSessions as collectSessionsFromLog, normalizeSid, parseAliases, parseMemberAliases,
-  resolveNameForSid, resolvePersonNameFromTables, sidOf,
+  parseSid, resolveNameForSid, resolvePersonNameFromTables, sidOf,
   upsertSession as upsertSessionInto, type SessionAlias as KnownSessionAlias, type SessionEntry as KnownSession,
 } from '../channel/sessions.ts';
+import { isOneBotFamilyChannel } from '../channel/onebot.ts';
 import type { ChannelMessageView, ChannelSpoken, ContextImageFact } from '../tools/admin.js';
 import {
   CONTEXT_IMAGE_HARD_BYTES,
@@ -133,7 +134,7 @@ import {
   backfillCandidates, backfillResolvedAlarms, pausedLayers, raisedLayers, unresolvedCategories,
 } from '../alert/startup.ts';
 import { Heartbeat, HeartbeatSource, type HeartbeatFiring } from '../wake/heartbeat.ts';
-import { holdsGroupBatch } from './group-batch.ts';
+import { planInboundBatch, type InboundBatchPlan } from './group-batch.ts';
 import type { SkillManager } from '../skill/skills.js';
 // `skill/index` 的**唯一写入实现**：循环（三条判据成立时）与人工归集（`irmia skill reindex`）
 // 共用这一份，两条路写下的快照逐字段相同。理由见那个文件的文件头。
@@ -190,6 +191,13 @@ import { sha256Hex } from '../persona/versions.ts';
 import { formatTempSweepLine, tempSweptPayload, type TempSweepReport } from '../util/temp-sweep.ts';
 import type { TaskLoopRuntimeDeps } from '../tools/catalog.js';
 import type { ToolPlanGate } from '../tools/executor.js';
+import type { TurnEngine } from './turn-engine.js';
+import type { LiveStreamHub } from './live-stream.js';
+import { normalizeValidSid } from './presence-state.ts';
+import type { PresenceStateMachine } from './presence-state.js';
+import { isExternalDeliveryAllFailed } from './presence-hook.ts';
+import type { PresenceHook } from './presence-hook.js';
+import { mediaUploadsRoot } from '../web/media-upload.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -229,6 +237,13 @@ const DEFAULT_TICK_STUCK_MS = 3 * 60 * 1000;
 const TICK_PROGRESS_TYPE_RE = /^(?:turn\/start$|step\/|tool\/|message\/|budget\/|model\/|speak\/|compaction\/|image\/)/u;
 /** 单拍最多认领的输入条数（与 M2 一致：一批多条时的边界固定，便于复盘） */
 const BATCH_LIMIT = 8;
+/** 预处理窗口同域补吸最多循环轮数（防连续耗时导致无限补吸） */
+const MAX_ABSORB_ROUNDS = 2;
+/** 作用域插话队列上限（总作用域数 / 单作用域消息条数） */
+const MAX_SPOKE_SCOPES = 256;
+const MAX_SPOKE_PER_SCOPE = 32;
+/** 防抖暂缓起轮日志的限频窗口（毫秒） */
+const DEBOUNCE_HOLD_LOG_INTERVAL_MS = 5_000;
 
 /**
  * 「到的是哪一档」那一句话的素材——**唯一一处**。
@@ -971,6 +986,8 @@ export const SNAPSHOT_EVERY_EVENTS = 5000;
 //     多出来的那些这一轮不判——它们照样出现在上下文里，字面扫描那一层也照样在渲染时生效
 //     （见 model/render.ts 的 renderExternalEvent），只是少了语义那半。
 const INJECTION_JUDGE_TIMEOUT_MS = 6_000;
+/** AGY 模式下 light 车道首次冷启动可能超过 10s，给旁路（注入判定/话题概括）留足启动余量，避免被宿主超时误杀并抬高 failStreak */
+const AGY_LIGHT_BYPASS_TIMEOUT_MS = 30_000;
 const INJECTION_JUDGE_MAX_PER_BATCH = 3;
 /** 去重集合的上界（超出整份丢掉重建：代价是极少数消息被重判一次，而无限增长是内存） */
 const INJECTION_JUDGE_SEEN_MAX = 500;
@@ -1171,6 +1188,64 @@ const USER_SPOKE_TYPES: readonly string[] = ['wake/manual', 'wake/channel', 'wak
  */
 export function userSpokeTextOf(emission: WakeEmission): string | null {
   return userSpokeEventTextOf(emission.type, emission.data);
+}
+
+/**
+ * 群聊 `speak` 精准打断守门（与 `userSpokeEventTextOf` 解耦，绝不破坏 BM25 记忆推荐）：
+ *   · `wake/manual`：仅 `via === undefined`（用户桌面直聊）打断；
+ *   · `wake/webhook`：`wake !== false` 时打断；
+ *   · `wake/channel`：私聊（`c2c`）打断；群聊仅当 `chatType === 'group-at' || mentionsMe === true` 时打断
+ *     （本群普通闲话含 `wakeReason === 'presence'` 一律不打断）。
+ */
+export function shouldInterruptSpeak(type: string, data: unknown): boolean {
+  if (data === null || typeof data !== 'object') return false;
+  const rec = data as Record<string, unknown>;
+  if (type === 'wake/manual') {
+    return rec['via'] === undefined;
+  }
+  if (type === 'wake/webhook') {
+    return rec['wake'] !== false;
+  }
+  if (type === 'wake/channel') {
+    if (rec['chatType'] === 'c2c') return true;
+    return rec['chatType'] === 'group-at' || rec['mentionsMe'] === true;
+  }
+  return false;
+}
+
+/**
+ * 推导一条「有人开口」唤醒所属的打断作用域：
+ *   · 桌面直聊（wake/manual 且无 via）→ `'gui'`；
+ *   · 外部通道（wake/channel）→ 规范化 `sid`（如 `onebot:group:1082285662` / `onebot:c2c:...`）；
+ *   · webhook → `'webhook'`。
+ * 用于让 `speak` 按会话隔离插话打断，防止群 B 或外部杂讯跨会话误掐断当前发言。
+ */
+export function spokeScopeOf(type: string, data: unknown): string | null {
+  if (data === null || typeof data !== 'object') return null;
+  const rec = data as Record<string, unknown>;
+  if (type === 'wake/manual') {
+    return rec['via'] === undefined ? 'gui' : null;
+  }
+  if (type === 'wake/channel') {
+    const channel = typeof rec['channel'] === 'string' ? rec['channel'].trim() : '';
+    const chatType = typeof rec['chatType'] === 'string' ? rec['chatType'].trim() : '';
+    const chatId = typeof rec['chatId'] === 'string' ? rec['chatId'].trim() : '';
+    if (channel === '' || chatType === '' || chatId === '') return null;
+    return normalizeSid(sidOf(channel, chatType, chatId));
+  }
+  if (type === 'wake/webhook') return 'webhook';
+  return null;
+}
+
+/** 统一规范化插话作用域键（`gui` / `webhook` / 规范化 `sid`，含 `onebot-*` 家族） */
+function normalizeScopeKey(scope: string): string {
+  const trimmed = scope.trim();
+  if (trimmed === 'gui' || trimmed === 'webhook') return trimmed;
+  const parsed = parseSid(trimmed);
+  if (parsed !== null && isOneBotFamilyChannel(parsed.namespace)) {
+    return normalizeSid(sidOf(parsed.namespace, parsed.chatType, parsed.chatId));
+  }
+  return normalizeSid(trimmed);
 }
 
 /**
@@ -1465,6 +1540,14 @@ export interface RealLoopDeps {  log: EventLog;
   now: () => Date;
   timezone: string;
   ds: DsClient;
+  /** 可选主脑执行引擎覆盖（缺省走原装 `runTurn`，配置 AGY 模式时由宿主注入 `AgyTurnEngine`） */
+  turnEngine?: TurnEngine;
+  /** 进程内实时流式输出广播中心（不落盘 EventLog，供 Native/AGY 双引擎推送 text/delta） */
+  liveStream?: LiveStreamHub;
+  /** 宿主级 Presence 频道进出状态机（处理 wake/channel、wake/manual、TTL 与工具回执） */
+  presence?: PresenceStateMachine;
+  /** 进程内声明式 Presence Hook（增量消息推送、跨会话提及提示与智能销账） */
+  presenceHook?: PresenceHook;
   registry: ToolRegistry;
   persona: PersonaAssets;
   config: AppConfig;
@@ -1713,6 +1796,10 @@ export class RealLoop {
   private topUps: TopUpTotals = emptyTopUps();
   private running = false;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** 防抖精确补醒定时器与当前计划触发时刻（仅在 running === true 时布防） */
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private debounceDeadlineMs: number | null = null;
+  private lastDebounceHoldLog: { key: string; atMs: number } | null = null;
   private busy = false;
   /**
    * 「上一拍还在飞吗」——**tick 级的重叠保护**（2026-10-11，P1）。
@@ -1796,6 +1883,10 @@ export class RealLoop {
   private interruptEpoch = 0;
   /** 触发打断的那句话（写进 speak 的回执，让她知道该针对什么重新组织语言）**与是哪条唤醒** */
   private userSpokeNote: { text: string; wakeSeq: number } | null = null;
+  /** 按会话作用域隔离的插话计数（`'gui'` 或规范化 `sid`）：只增不减，防止跨群/跨端误打断 */
+  private readonly interruptEpochByScope = new Map<string, number>();
+  /** 按会话作用域隔离的有序插话队列（单作用域上限 32，总作用域上限 256；turn 结束时清空） */
+  private readonly userSpokeByScope = new Map<string, Array<{ epoch: number; text: string; wakeSeq: number }>>();
   /**
    * 已经为哪些 turn 发过"压缩后唤醒"（`via: 'compact'`）。
    *
@@ -1810,6 +1901,10 @@ export class RealLoop {
   private ready: Promise<void> | null = null;
   /** 失败刹车的暂停起点（null 表示未暂停） */
   private failPausedAtMs: number | null = null;
+  /** 本轮连续失败链中最近一次失败的时刻（用于重启后延续冷却期，而非重头倒数 30 分钟） */
+  private lastModelFailedAtMs: number | null = null;
+  /** 手动放行一次试探（由 probeFailPause 置位，下一拍 failAdmits 消费后复位） */
+  private failProbeNow = false;
   /** 上一次放行试探的时刻（半开冷却判据） */
   private lastFailProbeMs = 0;
   // 跨天记账"上次记的是哪天"曾经存在这里，现在读投影的 budget.date——内存态活不过重启，
@@ -2345,10 +2440,22 @@ export class RealLoop {
     // 任何外部事件到达即复位安静计时（design §4.12）。心跳自己不走这条路：
     // 它由 HeartbeatSource 直接落库，否则每拍都会把自己复位，命中概率永远起不来。
     this.heartbeat.noteActivity();
-    // 有人开口了：她若正在发言，立刻打断（本机对话流与消息适配器都算，见 noteUserSpoke）。
+    // 有人开口了：她若正在对同一会话发言，立刻打断（按会话作用域隔离，防止跨群误打断）。
     // 记的是**刚落的这条事件的 seq**：speak 真被打断时要拿它销账（见 claimInterruption）
     const spoke = userSpokeTextOf(emission);
-    if (spoke !== null) this.noteUserSpoke(spoke, logged.seq);
+    if (spoke !== null && shouldInterruptSpeak(emission.type, emission.data)) {
+      this.noteUserSpoke(spoke, logged.seq, spokeScopeOf(emission.type, emission.data));
+    }
+    // 运行中且空闲时，按分会话防抖规划布防精确补醒定时器（不泄漏定时器到未 start 的单测）
+    if (this.running && !this.busy) {
+      const nowMs = this.deps.now().getTime();
+      const plan = this.planBatch(this.deps.projection, nowMs);
+      if (plan.action === 'hold') {
+        this.scheduleDebounceWake(plan.nextReleaseAtMs, nowMs);
+      } else if (plan.action === 'release') {
+        this.scheduleDebounceWake(nowMs + 1, nowMs);
+      }
+    }
   }
 
   // ── 用户急停（`/stop`） ──
@@ -2484,6 +2591,45 @@ export class RealLoop {
    * 留痕与回执由紧随其后的 {@link consumeStopCommand} 落——两处共用同一个 `stopCommandOf`，
    * 于是"从界面按"与"从通道按"在日志里长得一模一样。
    */
+  /** 当前是否有正在执行的 turn（供 EngineController 热切排队判断） */
+  isBusy(): boolean {
+    return this.busy;
+  }
+
+  /**
+   * 立即执行用户急停（无需经过 wake/manual 两步中转，供 `POST /api/commands/stop` 直接调用）。
+   */
+  ownerStopDirect(where = 'Web 控制面', text = '/stop'): StopOutcome {
+    return this.handleStopCommandOwn({ where, text });
+  }
+
+  /**
+   * 手动放行一次连续失败刹车试探（只跳过冷却期等待，不篡改 failStreak 账本；成功才清零）。
+   */
+  probeFailPause(): {
+    probed: boolean;
+    failStreak: number;
+    failStreakMax: number;
+    message: string;
+  } {
+    const failStreak = this.deps.projection.failStreak;
+    if (failStreak < this.failStreakMax) {
+      return {
+        probed: false,
+        failStreak,
+        failStreakMax: this.failStreakMax,
+        message: '当前未处于连续失败暂停状态，无需试探放行。',
+      };
+    }
+    this.failProbeNow = true;
+    return {
+      probed: true,
+      failStreak,
+      failStreakMax: this.failStreakMax,
+      message: '已安排下一拍立即放行一次模型调用试探；若成功则连续失败计数自动归零。',
+    };
+  }
+
   ownerStopCommand(type: string, data: unknown): StopOutcome | null {
     const stop = this.stopCommandOf({ type, data } as WakeEmission);
     if (stop === null) return null;
@@ -2657,9 +2803,32 @@ export class RealLoop {
    * 才会有人读它。**不能在这里销账**——这个方法在她没发言时同样会跑，
    * 那样会把一条她根本没看见的消息从队列里吞掉。
    */
-  private noteUserSpoke(text: string, wakeSeq: number): void {
+  private noteUserSpoke(text: string, wakeSeq: number, scope: string | null = null): void {
     this.userSpokeNote = { text, wakeSeq };
     this.interruptEpoch += 1;
+    if (scope !== null && scope !== '') {
+      const key = normalizeScopeKey(scope);
+      const nextEpoch = (this.interruptEpochByScope.get(key) ?? 0) + 1;
+      this.interruptEpochByScope.set(key, nextEpoch);
+      let list = this.userSpokeByScope.get(key);
+      if (list === undefined) {
+        list = [];
+        this.userSpokeByScope.set(key, list);
+      }
+      list.push({ epoch: nextEpoch, text, wakeSeq });
+      if (list.length > MAX_SPOKE_PER_SCOPE) {
+        list.splice(0, list.length - MAX_SPOKE_PER_SCOPE);
+      }
+      // 有界淘汰防长跑进程 Map 无限增长
+      if (this.interruptEpochByScope.size > MAX_SPOKE_SCOPES) {
+        const oldest = this.interruptEpochByScope.keys().next().value;
+        if (oldest !== undefined) this.interruptEpochByScope.delete(oldest);
+      }
+      if (this.userSpokeByScope.size > MAX_SPOKE_SCOPES) {
+        const oldest = this.userSpokeByScope.keys().next().value;
+        if (oldest !== undefined) this.userSpokeByScope.delete(oldest);
+      }
+    }
   }
 
   /**
@@ -2675,16 +2844,84 @@ export class RealLoop {
    */
   noteUserSpokeEvent(seq: number, type: string, data: unknown): void {
     const text = userSpokeEventTextOf(type, data);
-    if (text !== null) this.noteUserSpoke(text, seq);
+    if (text !== null && shouldInterruptSpeak(type, data)) {
+      this.noteUserSpoke(text, seq, spokeScopeOf(type, data));
+    }
   }
 
-  /** 本次打断是被人开口触发的吗？是则给出他说的那句**话**与那条**唤醒**（speak 据此回执与销账） */
-  userSpokeNow(): { text: string; wakeSeq: number } | null {
+  /** 按会话作用域读取「有人插话」计数；未传作用域时退回全局计数（向后兼容旧调用方） */
+  interruptEpochFor(scope?: string | null): number {
+    if (typeof scope === 'string' && scope.trim() !== '') {
+      return this.interruptEpochByScope.get(normalizeScopeKey(scope)) ?? 0;
+    }
+    return this.interruptEpoch;
+  }
+
+  /** 本次打断是被人开口触发的吗？传作用域时只返回该会话最新一句；不传则退回全局最近一条 */
+  userSpokeNow(scope?: string | null): { text: string; wakeSeq: number } | null {
+    if (typeof scope === 'string' && scope.trim() !== '') {
+      const list = this.userSpokeByScope.get(normalizeScopeKey(scope));
+      const latest = list !== undefined && list.length > 0 ? list[list.length - 1] : undefined;
+      return latest === undefined ? null : { text: latest.text, wakeSeq: latest.wakeSeq };
+    }
     return this.userSpokeNote;
+  }
+
+  /**
+   * 消费某作用域自 `sinceEpoch` 之后到达的所有新插话（`epoch > sinceEpoch`）：
+   * 返回最新一句正文（用于回执）及全部对应的 `wakeSeqs`（用于全量 `claimInterruption` 销账），
+   * 并从该作用域队列中截除已消费条目。
+   */
+  userSpokeSince(scope: string | null | undefined, sinceEpoch: number): { text: string; wakeSeqs: number[] } | null {
+    if (typeof scope === 'string' && scope.trim() !== '') {
+      const key = normalizeScopeKey(scope);
+      const list = this.userSpokeByScope.get(key);
+      if (list === undefined || list.length === 0) return null;
+      const matched = list.filter((entry) => entry.epoch > sinceEpoch);
+      if (matched.length === 0) return null;
+      const remaining = list.filter((entry) => entry.epoch <= sinceEpoch);
+      if (remaining.length === 0) {
+        this.userSpokeByScope.delete(key);
+      } else {
+        this.userSpokeByScope.set(key, remaining);
+      }
+      return {
+        text: matched[matched.length - 1]!.text,
+        wakeSeqs: matched.map((entry) => entry.wakeSeq),
+      };
+    }
+    if (this.userSpokeNote !== null && this.interruptEpoch > sinceEpoch) {
+      const note = this.userSpokeNote;
+      this.userSpokeNote = null;
+      return { text: note.text, wakeSeqs: [note.wakeSeq] };
+    }
+    return null;
+  }
+
+  /** 供配置热更（M3）调用：重置防抖补醒定时器，记录诊断日志，并在运行且空闲时按新配置重排 */
+  onDebounceConfigUpdated(): void {
+    this.clearDebounceTimer();
+    this.lastDebounceHoldLog = null;
+    const d = this.deps.config.channels.debounce;
+    this.write(
+      `[防抖] 配置已更新：enabled=${d.enabled} baseMs=${d.baseMs} extendMs=${d.extendMs} `
+      + `maxQuietMs=${d.maxQuietMs} maxWaitMs=${d.maxWaitMs} guiBaseMs=${d.guiBaseMs} `
+      + `excludeSids=${d.excludeSids.length}`,
+    );
+    if (!this.running || this.busy) return;
+    if (this.deps.projection.pending.length === 0) return;
+    const nowMs = this.deps.now().getTime();
+    const plan = this.planBatch(this.deps.projection, nowMs);
+    if (plan.action === 'hold') {
+      this.scheduleDebounceWake(plan.nextReleaseAtMs, nowMs);
+    } else if (plan.action === 'release') {
+      this.scheduleDebounceWake(nowMs + 1, nowMs);
+    }
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.clearDebounceTimer();
     this.wakeChannelData = null;
     this.disarmTickWatchdog();
     if (this.tickProgressUnsubscribe !== null) {
@@ -2694,12 +2931,21 @@ export class RealLoop {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.heartbeatSource.stop();
+    // 主动中断在途长 Turn，避免 stop() 干等 5~6 分钟被外层强杀；不置 stoppedByOwner，保证未完成输入按普通中断安全重投
+    if (this.busy && !this.stopController.signal.aborted) {
+      this.stopController.abort(new Error('loop stopping'));
+      this.stopController = new AbortController();
+    }
     await this.tickCompletion?.catch(() => undefined);
   }
 
   async writeProjectionCache(): Promise<void> {
     const p = this.deps.projection;
-    saveProjectionCache(this.deps.dataDir, p, p.lastSeq);
+    try {
+      await saveProjectionCache(this.deps.dataDir, p, p.lastSeq);
+    } catch (err) {
+      this.write(`[投影] 写入缓存失败（不影响日志真相）：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /**
@@ -2763,7 +3009,8 @@ export class RealLoop {
     // light 模型会先审计积累消息，然后给出话题 peek，然后告示进入对话流告知 agent"——
     // 提及是"有人在叫她"，这时哪怕只攒了一两条也要给一句"那边在聊什么"，
     // 否则她只能看见被叫的那一句、看不见上下文。
-    await this.summarizeChattySessions(this.mentionSidOf(this.deps.projection.pending));
+    // 常规未读概括（busy 检查之前只扫一般未读门槛，不提前为防抖中半句话跑提及概括）
+    await this.summarizeChattySessions(null);
     // ── 手上有活就整拍让路（2026-10-11 修的重叠缺口：置位提到**判据紧邻处**）──
     //
     // 这里原来是"先 await 完 prepare 四件事，再判 busy、再置位"，于是检查与置位之间隔了
@@ -2795,9 +3042,20 @@ export class RealLoop {
     //    "这一拍跳过了认领、输入还在队列里"这种漏接。）
     if (this.busy) return;
     this.busy = true;
+    let wakeDenied = false;
+    let heldInThisTick = false;
     try {
       // 快照判定放在输入处理之前：空转拍也能落每日快照
       await this.maybeSnapshot();
+      // Presence 10 分钟 TTL 惰性巡检（空转拍也能按时离场）
+      const activePresence = this.deps.presence ?? this.deps.presenceHook?.stateMachine;
+      if (activePresence !== undefined) {
+        const expired = activePresence.checkTtl(this.deps.now().getTime(), { enqueue: false });
+        for (const ev of expired.events) {
+          const written = this.appendSync(ev.type, ev.data, ev.visibility);
+          activePresence.setCursorSeq(written.seq);
+        }
+      }
       // 人审挂起（design §4.21）：答复到位就把挂起时认领的输入送回队列（本拍就能接着跑），
       // 超过时限则按预算耗尽同等语义进入可恢复暂停。
       await this.settleHumanSuspension();
@@ -2811,15 +3069,41 @@ export class RealLoop {
       await this.handleSlashCommands();
       // 指令已把队列里那几条摘走（input/claimed），可能这一拍就没别的可做了
       if (p.pending.length === 0) return;
-      // 群消息攒批（design §4.24）：单聊每句都看，群聊攒够窗口再一起看
-      if (this.holdsGroupBatch(p)) return;
-      if (!(await this.admitWake())) return;
-      // 空拍第二拍 ⇒ 提醒一次"可以进行自我整理"（2026-10-20 用户裁决）。
-      // **必须落在下面取 `batch` 之前**：这样那条 note 与这一拍的心跳被**同一轮**认领，
-      // 不额外多花一次请求（理由见 `remindSelfOrganizeIfDue` 的方法头）。
-      this.remindSelfOrganizeIfDue();
+      // 进入批规划前先清旧防抖 deadline，避免过期 deadline 误跳过后续更晚的调度
+      this.clearDebounceTimer();
+      const planNowMs = this.deps.now().getTime();
+      let plan = this.planBatch(p, planNowMs);
+      if (plan.action === 'empty') return;
+      if (plan.action === 'hold') {
+        heldInThisTick = true;
+        this.scheduleDebounceWake(plan.nextReleaseAtMs, planNowMs);
+        this.logDebounceHold(plan, planNowMs);
+        return;
+      }
+      this.lastDebounceHoldLog = null;
+      if (!(await this.admitWake())) {
+        wakeDenied = true;
+        return;
+      }
+      // 空拍到点自整理提醒：仅当本轮出队为 `'immediate'` 含心跳时触发，并与心跳同批认领
+      if (plan.scopeKey === 'immediate') {
+        const hasHeartbeat = plan.items.some((item) => {
+          const ev = this.deps.log.get(item.wakeSeq);
+          return ev !== null && ev.type === 'wake/heartbeat';
+        });
+        if (hasHeartbeat) {
+          const beforeSelfOrgSeq = p.lastSeq;
+          this.remindSelfOrganizeIfDue();
+          if (p.lastSeq > beforeSelfOrgSeq) {
+            const refreshed = this.planBatch(p, this.deps.now().getTime());
+            if (refreshed.action === 'release' && refreshed.scopeKey === 'immediate') {
+              plan = refreshed;
+            }
+          }
+        }
+      }
 
-      const batch = p.pending.slice(0, BATCH_LIMIT);
+      const batch = [...plan.items];
       // 本批开跑前的位置：挂起因时用它把「刚刚落库的 turn/start」读回来（编号不靠猜）
       const beforeSeq = p.lastSeq;
       // 每日记忆整理：机制动作，不走模型 turn（design §4.17）
@@ -2836,13 +3120,119 @@ export class RealLoop {
       // 只挑本批的 wakeEvents——见 sessionBook 字段上的注释（只记账的那些永远不会被认领）。
       // 它同时保证了"本批 she 要看的未读"已经算进去（这批之前的事件早在那几拍就并过了）。
       this.foldChannelEvents();
+      // 对本轮选定通道批次且含 `@`/提及的会话，在开轮前做一次话题概括
+      if (plan.sessionSid !== null && this.mentionSidOf(batch) !== null) {
+        await this.summarizeChattySessions(plan.sessionSid);
+      }
       // 回投目标绑定到本批：仅当这批里确实有通道消息时才拥有回投地址（M9）
       this.wakeChannelData = lastChannelWake(wakeEvents);
+      // Presence 状态机接入本批唤醒：wake/channel 进场/续活，用户桌面直聊 wake/manual 离场（系统 via 保持在场）
+      if (activePresence !== undefined) {
+        const wakeAtMs = this.deps.now().getTime();
+        for (const ev of wakeEvents) {
+          if (ev.type === 'wake/channel') {
+            const tr = activePresence.onWakeChannel({
+              channel: ev.data.channel,
+              chatType: ev.data.chatType,
+              chatId: ev.data.chatId,
+              ...(ev.data.wakeReason === undefined ? {} : { wakeReason: ev.data.wakeReason }),
+              wakeSeq: ev.seq,
+              nowMs: wakeAtMs,
+              enqueue: false,
+            });
+            for (const pe of tr.events) {
+              const written = this.appendSync(pe.type, pe.data, pe.visibility);
+              activePresence.setCursorSeq(written.seq);
+            }
+          } else if (ev.type === 'wake/manual') {
+            const tr = activePresence.onWakeManual({
+              ...(ev.data.via === undefined ? {} : { via: ev.data.via }),
+              wakeSeq: ev.seq,
+              nowMs: wakeAtMs,
+              enqueue: false,
+            });
+            for (const pe of tr.events) {
+              const written = this.appendSync(pe.type, pe.data, pe.visibility);
+              activePresence.setCursorSeq(written.seq);
+            }
+          }
+        }
+      }
       // 注入判定（v32）：**在本轮之前**跑完并落事件——渲染层是纯函数，它只能读事件；
       // 而且"当时提示过她什么"必须可复盘。有风险才写事件，没风险一个字都不写。
       // turn 号此刻还没分配（agent-loop 在自己的 runInner 里才定），所以挂 0——
       // 与 `channel/injection-judge.ts` 的记账同一口径：这条账的用途是观测 light 用量，不是 turn 归属。
       await this.judgeChannelWakes(wakeEvents, 0);
+      // 预处理窗口同域有界补吸（最多 MAX_ABSORB_ROUNDS 轮，总条数上限 BATCH_LIMIT）：
+      // `summarizeChattySessions` / `judgeChannelWakes` 调用 light 模型常耗数秒至十余秒，
+      // 期间同会话新落入 `p.pending` 的消息顺手吸收，严禁跨 `sid` / 跨作用域混批。
+      const claimedSet = new Set(batch.map((item) => item.wakeSeq));
+      for (let round = 0; round < MAX_ABSORB_ROUNDS && batch.length < BATCH_LIMIT; round += 1) {
+        const extraItems: typeof batch = [];
+        const extraEvents: AppEvent[] = [];
+        for (const item of p.pending) {
+          if (batch.length + extraItems.length >= BATCH_LIMIT) break;
+          if (claimedSet.has(item.wakeSeq)) continue;
+          const ev = this.deps.log.get(item.wakeSeq);
+          if (ev === null || !this.matchesPlanScope(item, ev, plan)) continue;
+          claimedSet.add(item.wakeSeq);
+          extraItems.push(item);
+          extraEvents.push(ev);
+        }
+        if (extraEvents.length === 0) break;
+        batch.push(...extraItems);
+        wakeEvents.push(...extraEvents);
+        this.write(
+          `[防抖] 预处理窗口同域补吸 ${extraEvents.length} 条（${plan.sessionSid !== null ? `sid=${plan.sessionSid}` : `scope=${plan.scopeKey}`}）`,
+        );
+        this.foldChannelEvents();
+        this.wakeChannelData = lastChannelWake(wakeEvents);
+        if (activePresence !== undefined) {
+          const extraAtMs = this.deps.now().getTime();
+          for (const ev of extraEvents) {
+            if (ev.type === 'wake/channel') {
+              const tr = activePresence.onWakeChannel({
+                channel: ev.data.channel,
+                chatType: ev.data.chatType,
+                chatId: ev.data.chatId,
+                ...(ev.data.wakeReason === undefined ? {} : { wakeReason: ev.data.wakeReason }),
+                wakeSeq: ev.seq,
+                nowMs: extraAtMs,
+                enqueue: false,
+              });
+              for (const pe of tr.events) {
+                const written = this.appendSync(pe.type, pe.data, pe.visibility);
+                activePresence.setCursorSeq(written.seq);
+              }
+            } else if (ev.type === 'wake/manual') {
+              const tr = activePresence.onWakeManual({
+                ...(ev.data.via === undefined ? {} : { via: ev.data.via }),
+                wakeSeq: ev.seq,
+                nowMs: extraAtMs,
+                enqueue: false,
+              });
+              for (const pe of tr.events) {
+                const written = this.appendSync(pe.type, pe.data, pe.visibility);
+                activePresence.setCursorSeq(written.seq);
+              }
+            }
+          }
+        }
+        if (plan.sessionSid === null) break;
+        await this.judgeChannelWakes(extraEvents, 0);
+      }
+      // 开轮前从插话队列剔除已纳入本批 claimedSet 的 wakeSeq，防止被误当成轮中插话重复销账
+      for (const [scopeKey, list] of this.userSpokeByScope) {
+        const remaining = list.filter((entry) => !claimedSet.has(entry.wakeSeq));
+        if (remaining.length === 0) {
+          this.userSpokeByScope.delete(scopeKey);
+        } else if (remaining.length !== list.length) {
+          this.userSpokeByScope.set(scopeKey, remaining);
+        }
+      }
+      if (this.userSpokeNote !== null && claimedSet.has(this.userSpokeNote.wakeSeq)) {
+        this.userSpokeNote = null;
+      }
       // 示警落库（v25）：把"框架对她说了这句话"记成事件——GUI 卡片原样贴它，此刻层那段
       // 历史数它，而"她到底看没看见"从此是可查的事实（而不是靠推断渲染时拼了什么）。
       this.noteInjectionWarnings(wakeEvents);
@@ -2864,13 +3254,19 @@ export class RealLoop {
       this.lastTurnTiming = null;
       this.lastTurnMs = 0;
       const turnStartedAt = Date.now();
+      this.deps.presenceHook?.onTurnStart();
       try {
-        reason = await runTurn(this.agentDeps(wakeEvents), wakeEvents);
+        const depsForTurn = this.agentDeps(wakeEvents);
+        reason = this.deps.turnEngine !== undefined
+          ? await this.deps.turnEngine.runTurn(depsForTurn, wakeEvents)
+          : await runTurn(depsForTurn, wakeEvents);
       } finally {
+        this.deps.presenceHook?.onTurnEnd();
         // 无论如何都解绑：下一轮的 speak 不能再回到这一轮的会话里去。
         // 插话计数**不清零**（它只增不减，speak 每次开口时重新取基准值）。
         this.wakeChannelData = null;
         this.userSpokeNote = null;
+        this.userSpokeByScope.clear();
         // **急停那一格也是本轮的**：它只在"这一轮被用户掐掉"时有意义。
         // 不清的后果很具体：下一次关机（`signal` 取消）会被误判成用户急停，
         // 于是输入被作废而不是退回队列——那是"关机后活丢了"。
@@ -2880,6 +3276,65 @@ export class RealLoop {
         this.lastTurnMs = Date.now() - turnStartedAt;
       }
       this.write(`[循环] turn 结束：${reason.kind}`);
+      if (
+        activePresence !== undefined
+        && reason.kind !== 'error'
+        && reason.kind !== 'aborted'
+        && reason.kind !== 'budget-exhausted'
+      ) {
+        const wasPurePresenceWake = wakeEvents.length > 0
+          && wakeEvents.every((e) => e.type === 'wake/channel' && e.data.wakeReason === 'presence');
+        const lastWake = wakeEvents[wakeEvents.length - 1];
+        const wakeSid = wasPurePresenceWake && lastWake !== undefined && lastWake.type === 'wake/channel'
+          ? normalizeValidSid(sidOf(lastWake.data.channel, lastWake.data.chatType, lastWake.data.chatId))
+          : null;
+        let spoke = false;
+        const channelToolCalls = new Map<number, 'speak' | 'report' | 'send_media'>();
+        const latestSeq = this.deps.log.latestSeq();
+        for (let seq = beforeSeq + 1; seq <= latestSeq; seq += 1) {
+          const ev = this.deps.log.get(seq);
+          if (ev === null) continue;
+          if (
+            ev.type === 'speak/sent'
+            && (ev.data.channel === 'reply-url' || (typeof ev.data.sid === 'string' && ev.data.sid !== ''))
+          ) {
+            spoke = true;
+            break;
+          }
+          if (
+            ev.type === 'tool/call'
+            && (ev.data.name === 'speak' || ev.data.name === 'report' || ev.data.name === 'send_media')
+          ) {
+            channelToolCalls.set(ev.seq, ev.data.name);
+            continue;
+          }
+          if (ev.type === 'tool/result' && ev.data.status === 'ok') {
+            const toolName = channelToolCalls.get(ev.data.callSeq);
+            if (toolName === 'send_media') {
+              spoke = true;
+              break;
+            }
+            if (
+              (toolName === 'speak' || toolName === 'report')
+              && !isExternalDeliveryAllFailed(ev.data.content)
+            ) {
+              spoke = true;
+              break;
+            }
+          }
+        }
+        const endTr = activePresence.onTurnEnd({
+          nowMs: this.deps.now().getTime(),
+          enqueue: false,
+          spoke,
+          wasPurePresenceWake,
+          ...(wakeSid === null ? {} : { wakeSid }),
+        });
+        for (const pe of endTr.events) {
+          const written = this.appendSync(pe.type, pe.data, pe.visibility);
+          activePresence.setCursorSeq(written.seq);
+        }
+      }
       if (reason.kind === 'error' && /(?:402|insufficient[ _]?balance)/iu.test(reason.message)) {
         void this.notifier.alert({
           category: 'model-balance',
@@ -2917,6 +3372,15 @@ export class RealLoop {
         this.write(`[插件] turn 边界应用失败：${error instanceof Error ? error.message : String(error)}`);
       }
       this.busy = false;
+      if (!wakeDenied && !heldInThisTick && this.running && this.deps.projection.pending.length > 0) {
+        const nowMs = this.deps.now().getTime();
+        const remainingPlan = this.planBatch(this.deps.projection, nowMs);
+        if (remainingPlan.action === 'hold') {
+          this.scheduleDebounceWake(remainingPlan.nextReleaseAtMs, nowMs);
+        } else if (remainingPlan.action === 'release') {
+          this.scheduleDebounceWake(nowMs + 1, nowMs);
+        }
+      }
     }
   }
 
@@ -3478,9 +3942,12 @@ export class RealLoop {
    */
   private async handleCompactionWake(beforeSeq: number): Promise<void> {
     let decision: AppEvent & { type: 'compaction/decision' } | null = null;
+    let summaryText: string | undefined;
     for await (const event of this.deps.log.readRange(beforeSeq + 1)) {
       if (event.type === 'compaction/decision' && event.data.reason === 'wrote') {
         decision = event as AppEvent & { type: 'compaction/decision' };
+      } else if (event.type === 'compaction/summary') {
+        summaryText = event.data.summary;
       }
     }
     if (decision === null) return;
@@ -3488,6 +3955,14 @@ export class RealLoop {
     const key = decision.data.turn;
     if (this.compactWakeTurns.has(key)) return; // 同一 turn 不重复发（防抖；见方法头）
     this.compactWakeTurns.add(key);
+
+    if (this.deps.turnEngine?.onCompactionReset !== undefined) {
+      try {
+        await this.deps.turnEngine.onCompactionReset(`auto:turn-${key}`, summaryText);
+      } catch (err) {
+        this.write(`[引擎] 自动压缩同步重置会话失败（下一轮将继续尝试）：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
 
     const covered = decision.data.coveredUpToSeq ?? 0;
     const previous = decision.data.previousCoveredUpToSeq ?? 0;
@@ -3799,7 +4274,7 @@ export class RealLoop {
   private async handleSlashCommands(): Promise<number> {
     const pending = this.deps.projection.pending;
     let handled = 0;
-    for (const item of pending.slice(0, BATCH_LIMIT)) {
+    for (const item of [...pending]) {
       const wake = this.deps.log.get(item.wakeSeq);
       if (wake === null) continue;
       // 判据只有一份（`isSlashCommandEvent`：只认本机对话流里整条就是指令的那些），
@@ -3887,6 +4362,13 @@ export class RealLoop {
       // 「上下文在此处压缩」而不是人工 reset（见 gui 的 _isManualReset）——这一次确实是压缩。
       this.appendSync('compaction/summary', plan, 'model');
       this.deps.log.flush();
+      if (this.deps.turnEngine?.onCompactionReset !== undefined) {
+        try {
+          await this.deps.turnEngine.onCompactionReset(`slash:${command.kind}`, plan.summary);
+        } catch (err) {
+          this.write(`[引擎] 压缩同步重置会话失败（下一轮将继续尝试）：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
     }
 
     // ③ 送给人。走**现有回执通道**：告警出口（文件档 + webhook + `alarm/sent` 事件）。
@@ -4004,11 +4486,19 @@ export class RealLoop {
   }
 
   /**
-   * 失败刹车放行判定：未达阈值即放行；已达阈值时只在半开冷却期满后放行一次试探——
+   * 失败刹车放行判定：未达阈值即放行；已达阈值时只在半开冷却期满（或手动触发试探）后放行一次——
    * 成功一次投影里的 failStreak 自然归零（fold 的口径），于是暂停自动解除。
    */
   private failAdmits(): boolean {
-    if (this.deps.projection.failStreak < this.failStreakMax) return true;
+    if (this.deps.projection.failStreak < this.failStreakMax) {
+      this.failProbeNow = false;
+      return true;
+    }
+    if (this.failProbeNow) {
+      this.failProbeNow = false;
+      this.lastFailProbeMs = this.deps.now().getTime();
+      return true;
+    }
     if (this.failPausedAtMs === null) return false; // 本拍刚进入暂停（healthCheck 已置位）
     const nowMs = this.deps.now().getTime();
     if (nowMs - this.failPausedAtMs < this.failCooldownMs) return false;
@@ -4046,6 +4536,8 @@ export class RealLoop {
     const fail = p.failStreak >= this.failStreakMax ? p.failStreak : null;
     if (fail === null) {
       this.failPausedAtMs = null;
+      this.lastModelFailedAtMs = null;
+      this.failProbeNow = false;
       await this.notifier.ok(CATEGORY.failStreak, '模型调用已恢复成功：连续失败计数归零。');
     } else {
       await this.enterFailPause(fail);
@@ -4054,7 +4546,8 @@ export class RealLoop {
 
   private async enterFailPause(actual: number): Promise<void> {
     if (this.failPausedAtMs !== null) return; // 已在暂停中：不重复告警（限流是第二道保险）
-    this.failPausedAtMs = this.deps.now().getTime();
+    // 重启后延续日志里最后一次失败时刻来算冷却，避免每次重启又从头死等 30 分钟
+    this.failPausedAtMs = this.lastModelFailedAtMs ?? this.deps.now().getTime();
     await this.notifier.fail({
       category: CATEGORY.failStreak,
       level: 'critical',
@@ -4972,6 +5465,16 @@ export class RealLoop {
     this.skills?.setTrustEvents(events);
     for (const event of events) {
       if (event.type === 'turn/start' && event.data.turn >= this.nextTurn) this.nextTurn = event.data.turn + 1;
+      if (event.type === 'budget/consumed') {
+        if (event.data.finishReason === 'failed') {
+          const tsMs = Date.parse(event.ts);
+          if (Number.isFinite(tsMs)) {
+            this.lastModelFailedAtMs = this.lastModelFailedAtMs === null ? tsMs : Math.max(this.lastModelFailedAtMs, tsMs);
+          }
+        } else {
+          this.lastModelFailedAtMs = null;
+        }
+      }
     }
     // 布防放在最后：它要读定时器表（表由宿主在构造前 load 过），而且只该布一次
     await this.ensureMemoryMaintainTimer();
@@ -5308,7 +5811,7 @@ export class RealLoop {
     // 本轮固定块的素材（B2）：**在这里读一次**，整轮共用同一份（见 turnBlockFacts）。
     // 读一次是这段代码的全部要点：`deriveRequest` 每步都会重新读 deps，而 deps 里的这份
     // 是**轮首快照**——一轮之内它逐字节不变，"不必每步重新编码"才成立。
-    const turnBlock = this.turnBlockFacts();
+    const turnBlock = this.turnBlockFacts(wakeEvents[0] ?? null);
     // 记忆索引（B2）：也在这里建/读一次。账目与注入用的是**同一份**索引——两处各读一次盘，
     // 就可能在"记忆刚好被改动"的那一拍记下与注进去的版本对不上的指纹。
     //
@@ -5388,7 +5891,7 @@ export class RealLoop {
         get style() { return d.persona.style; },
         get state() { return d.persona.state; },
         get personaHash() { return d.persona.personaHash; },
-        relationship: this.relationshipForCurrentWake(),
+        relationship: this.relationshipForCurrentWake(wakeEvents[0] ?? null),
       },
       // 进模型清单的工具口径（§4.10 第三级门）：destructive 工具有没有「全开」或进名单，
       // 由配置说了算——以前这里恒为空对象，界面上把 destructive 打开也不会有任何效果。
@@ -5496,9 +5999,27 @@ export class RealLoop {
       mcpIndex: this.mcpIndexText,
       // 插件提示行（协议 v2 `prompt/render`，2026-11-06）：不传 = 没有插件能力，
       // 渲染与引入它之前逐字节相同。它**不是轮首快照**——每步现取（见 `collectPluginLines`）。
-      ...(this.deps.pluginPromptLines === undefined
+      ...(d.pluginPromptLines === undefined && d.presenceHook === undefined
         ? {}
-        : { pluginPromptLines: this.deps.pluginPromptLines }),
+        : {
+            pluginPromptLines: async (ctx) => {
+              let baseLines: string[] = [];
+              if (d.pluginPromptLines !== undefined) {
+                try {
+                  const raw = await d.pluginPromptLines(ctx);
+                  if (Array.isArray(raw)) {
+                    baseLines = raw.filter((l): l is string => typeof l === 'string');
+                  }
+                } catch {
+                  baseLines = [];
+                }
+              }
+              if (d.presenceHook !== undefined && !baseLines.some((l) => l.startsWith('在场窗口：'))) {
+                baseLines.push(d.presenceHook.formatNowLayerLine(d.now().getTime()));
+              }
+              return baseLines;
+            },
+          }),
       // 记忆索引（B2）：`MEMORIES/INDEX.md` 的渲染形态——只有指针（路径 + 一行摘要 + !pinned），
       // 正文要她按需 safe_read。每 turn 重建一次索引文件（幂等：内容没变就不写盘），
       // 因为上一轮里她可能刚写过新记忆。见 persona/memory-injection.ts。
@@ -5570,9 +6091,9 @@ export class RealLoop {
       // ——`AgentLoopDeps` 的必填格让"忘记传给 deriveRequest"变成编译错误
       //（审计 P0 的病根就是那一格静默丢了）。
       channelRender: this.channelRenderContext(wakeEvents[0] ?? null) ?? null,
-      // 「有人插话」的计数读取器：speak 开口时取基准，等待中比它有没有变。
+      // 「有人插话」的计数读取器：speak 开口时按作用域取基准，等待中比它有没有变。
       // 用**函数**而不是当前值——打断发生在 speak 执行途中，那一刻的值才是要用的值。
-      interruptEpoch: () => this.interruptEpoch,
+      interruptEpoch: (scope) => this.interruptEpochFor(scope),
       // 图片直通（design §4.20 的图片两条途径之一）：把附件引用换成**一份模型认的图片载荷**
       // （型别 + data URL），让模型亲眼看。渲染层拿不到字节，这条能力只能由宿主注入。
       // 关掉（config.vision.imagesToContext=false）就是"一张都不进上下文"——只剩消息里的
@@ -5585,15 +6106,32 @@ export class RealLoop {
       ...(d.config.vision.imagesToContext
         ? {
           loadImage: (ref: RenderImageRef) => {
-            const read = ref.source === 'file'
-              // 工作目录内的文件：与文件工具同源（agent-loop 的 workspaceRoot 默认值就是 cwd）。
-              // 等"工作根该是什么"定下来之后，这里跟工具一起收口成同一个显式配置。
-              ? readFileImage(
-                isAbsolute(ref.key) ? ref.key : resolve(process.cwd(), ref.key),
-                ref.mime,
-                CONTEXT_IMAGE_HARD_BYTES,
-              )
-              : readAttachmentImage(d.dataDir, ref, CONTEXT_IMAGE_HARD_BYTES);
+            const read = ref.source === 'upload'
+              ? (() => {
+                try {
+                  const uploadsRoot = realpathSync(mediaUploadsRoot(d.dataDir));
+                  const candidate = isAbsolute(ref.key) ? ref.key : resolve(d.dataDir, ref.key);
+                  const realFile = realpathSync(candidate);
+                  const rel = relative(uploadsRoot, realFile);
+                  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+                    return { ok: false as const, reason: 'no-local-bytes' as const };
+                  }
+                  const ctxCandidate = `${realFile}.ctx.jpg`;
+                  const targetPath = existsSync(ctxCandidate) ? ctxCandidate : realFile;
+                  return readFileImage(targetPath, ref.mime, CONTEXT_IMAGE_HARD_BYTES);
+                } catch {
+                  return { ok: false as const, reason: 'no-local-bytes' as const };
+                }
+              })()
+              : ref.source === 'file'
+                // 工作目录内的文件：与文件工具同源（agent-loop 的 workspaceRoot 默认值就是 cwd）。
+                // 等"工作根该是什么"定下来之后，这里跟工具一起收口成同一个显式配置。
+                ? readFileImage(
+                  isAbsolute(ref.key) ? ref.key : resolve(process.cwd(), ref.key),
+                  ref.mime,
+                  CONTEXT_IMAGE_HARD_BYTES,
+                )
+                : readAttachmentImage(d.dataDir, ref, CONTEXT_IMAGE_HARD_BYTES);
             // **进不去要有痕**（2026-10-21）：这是"最后一米"，渲染层拿不到字节就**按设计静默跳过**
             // （正确降级：不能为少一张图让请求 400）。可它同时也是"这张图从没进过她的上下文"
             // 唯一说不出口的地方——实测 14 张 >1.5MB 的图永远进不去，日志上一个字都没有。
@@ -5624,6 +6162,9 @@ export class RealLoop {
       settleGrantsStep: () => this.settleGrantsAtStep(),
       // 执行点钩子（§4.19）：三个执行点都在循环与执行器内部，装配一次即可全生效
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
+      ...(d.liveStream !== undefined ? { liveStream: d.liveStream } : {}),
+      ...(d.presence !== undefined ? { presence: d.presence } : {}),
+      ...(d.presenceHook !== undefined ? { presenceHook: d.presenceHook } : {}),
       // **场景鉴权门**（2026-10-04 用户定稿）：清单恒定之后，"客人能不能碰这台机器"在这里判。
       // 与 plan 模式共用同一个挂点：场景先判（这是安全问题），过了再看要不要请人批准。
       planGate: toolGate,
@@ -6142,10 +6683,10 @@ export class RealLoop {
    * 自己去读）：固定块里关于记忆的只有 `memoryIndex` 那份索引（指针表），正文由她 `safe_read`
    * 现取、作为工具结果留在历史里。理由与代价见 docs/memory-injection.md §5。
    */
-  private turnBlockFacts(): TurnBlockFacts {
+  private turnBlockFacts(wakeEvent?: AppEvent | null): TurnBlockFacts {
     return {
       state: this.deps.persona.state,
-      relationship: this.relationshipForCurrentWake(),
+      relationship: this.relationshipForCurrentWake(wakeEvent),
       memory: null,
     };
   }
@@ -6205,6 +6746,7 @@ export class RealLoop {
     exempt.refresh();
     const targets = wakeEvents
       .filter((e): e is AppEvent & { type: 'wake/channel' } => e.type === 'wake/channel')
+      .filter((e) => !(e.data.wakeReason === 'presence' && e.data.chatType !== 'c2c' && e.data.chatType !== 'group-at' && e.data.mentionsMe !== true))
       .filter((e) => !this.judgedMessageIds.has(e.data.messageId))
       .filter((e) => !exempt.isExempt(e.data))
       .slice(0, INJECTION_JUDGE_MAX_PER_BATCH);
@@ -6218,7 +6760,7 @@ export class RealLoop {
       log: this.deps.log,
       projection: this.deps.projection,
       turn,
-      timeoutMs: INJECTION_JUDGE_TIMEOUT_MS,
+      timeoutMs: this.lightBypassTimeoutMs(INJECTION_JUDGE_TIMEOUT_MS),
     });
     for (const event of targets) {
       this.judgedMessageIds.add(event.data.messageId);
@@ -6961,6 +7503,12 @@ export class RealLoop {
    *
    * 平时只跑一个会话（本轮未读最多的那个）：一次 tick 花一份 light 就够了，剩下的下一拍再说。
    */
+  private lightBypassTimeoutMs(fallbackMs: number): number {
+    return this.deps.config.engine?.mode === 'agy'
+      ? Math.max(fallbackMs, AGY_LIGHT_BYPASS_TIMEOUT_MS)
+      : fallbackMs;
+  }
+
   private async summarizeChattySessions(mentionSid: string | null = null): Promise<void> {
     if (typeof this.deps.ds?.generate !== 'function') return;
     const floor = mentionSid === null ? TOPIC_MIN_UNREAD : 1;
@@ -7024,6 +7572,7 @@ export class RealLoop {
         log: this.deps.log,
         projection: this.deps.projection,
         turn: 0,
+        timeoutMs: this.lightBypassTimeoutMs(DEFAULT_TOPIC_TIMEOUT_MS),
       }).summarize(candidate.sid, recent, { nameOf: (person) => this.personNameOf(person) });
     } catch (err) {
       this.write(`[话题概括] 失败（不影响任何判断）：${err instanceof Error ? err.message : String(err)}`);
@@ -7192,20 +7741,82 @@ export class RealLoop {
   }
 
   /**
-   * 群消息攒批门（design §4.24）：pending 里**只有**群聊通道消息、且最早一条还没到窗口时，
-   * 本拍不起 turn——群里的一条 @ 常常只是半句话，逐条起 turn 既贵又容易答错。
-   *
-   * 判据本体在 group-batch.ts 的纯函数里（四种不攒的情形逐条钉在那边）：这里只负责
-   * 给它三个输入——队列、日志句柄、当前时刻与窗口。窗口到点不需要额外定时器：
-   * 主轮询（pollMs）下一拍这个门就返回 false，积攒的消息一起被认领。
+   * 分会话滑窗防抖与分批规划器（design §4.24）：
+   *   · `channels.debounce.enabled === true`（默认）：对每个会话桶独立计算滑窗，绝不跨群/跨私聊混批；
+   *   · `channels.debounce.enabled === false`：回退旧 `channels.qqOfficial.groupBatchMinutes` 固定群窗（同样按会话隔离）。
    */
-  private holdsGroupBatch(p: Projection): boolean {
-    return holdsGroupBatch({
+  private planBatch(p: Projection, nowMs = this.deps.now().getTime()): InboundBatchPlan {
+    return planInboundBatch({
       pending: p.pending,
       getEvent: (seq) => this.deps.log.get(seq),
-      nowMs: this.deps.now().getTime(),
-      windowMs: this.deps.config.channels.qqOfficial.groupBatchMinutes * 60_000,
+      nowMs,
+      debounce: this.deps.config.channels.debounce,
+      legacyGroupWindowMs: this.deps.config.channels.qqOfficial.groupBatchMinutes * 60_000,
+      maxBatchSize: BATCH_LIMIT,
     });
+  }
+
+  private clearDebounceTimer(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.debounceDeadlineMs = null;
+  }
+
+  private scheduleDebounceWake(releaseAtMs: number, nowMs = this.deps.now().getTime()): void {
+    if (!this.running) return;
+    if (this.debounceTimer !== null && this.debounceDeadlineMs !== null && this.debounceDeadlineMs <= releaseAtMs) {
+      return;
+    }
+    this.clearDebounceTimer();
+    const delayMs = Math.max(1, Math.round(releaseAtMs - nowMs));
+    this.debounceDeadlineMs = releaseAtMs;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      this.debounceDeadlineMs = null;
+      if (!this.running) return;
+      void this.tick().catch((err) => {
+        this.write(`[循环] 防抖补醒 tick 异常：${err instanceof Error ? err.message : String(err)}`);
+      });
+    }, delayMs);
+    this.debounceTimer.unref?.();
+  }
+
+  private logDebounceHold(plan: Extract<InboundBatchPlan, { action: 'hold' }>, nowMs: number): void {
+    const waitMs = Math.max(0, Math.round(plan.nextReleaseAtMs - nowMs));
+    const key = `${plan.heldBuckets}:${plan.nextReleaseAtMs}`;
+    if (
+      this.lastDebounceHoldLog !== null
+      && this.lastDebounceHoldLog.key === key
+      && nowMs - this.lastDebounceHoldLog.atMs < DEBOUNCE_HOLD_LOG_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.lastDebounceHoldLog = { key, atMs: nowMs };
+    this.write(`[防抖] 暂缓起轮（${plan.heldBuckets} 个会话聚合中，最近释放约 ${waitMs}ms 后）`);
+  }
+
+  private matchesPlanScope(
+    item: PendingInput,
+    ev: AppEvent,
+    plan: Extract<InboundBatchPlan, { action: 'release' }>,
+  ): boolean {
+    if (plan.sessionSid !== null) {
+      return ev.type === 'wake/channel'
+        && normalizeSid(sidOf(ev.data.channel, ev.data.chatType, ev.data.chatId)) === plan.sessionSid;
+    }
+    if (plan.scopeKey === 'gui') {
+      return ev.type === 'wake/manual' && ev.data.via === undefined;
+    }
+    if (this.isMemoryMaintainWake(ev)) return false;
+    if (ev.type === 'wake/manual' && (ev.data as { via?: unknown }).via === 'memory-maintain') return false;
+    if (plan.scopeKey === 'immediate+gui') {
+      return (item.source !== 'channel' && item.source !== 'manual')
+        || ev.type === 'wake/manual';
+    }
+    return (item.source !== 'channel' && item.source !== 'manual')
+      || (ev.type === 'wake/manual' && ev.data.via !== undefined);
   }
 
   /** 心跳落地：事件已在 HeartbeatSource 里写盘（appendSync），这里只留一行可读的诊断 */
@@ -7251,10 +7862,15 @@ export class RealLoop {
    * 判据与事后重放**共用一份实现**（persona/relationship.ts）：两处各写一份的代价不是冗余，
    * 是重放出来的请求与当时对不上，而重放的全部意义就在"一模一样"。
    */
-  private relationshipForCurrentWake(): RelationshipNote | null {
-    const first = this.deps.projection.pending[0];
-    if (!first) return null;
-    return relationshipForWake(this.deps.log.get(first.wakeSeq), this.deps.dataDir);
+  private relationshipForCurrentWake(wakeEvent?: AppEvent | null): RelationshipNote | null {
+    const resolved = wakeEvent !== undefined
+      ? wakeEvent
+      : (() => {
+          const first = this.deps.projection.pending[0];
+          return first ? this.deps.log.get(first.wakeSeq) : null;
+        })();
+    if (resolved === null) return null;
+    return relationshipForWake(resolved, this.deps.dataDir);
   }
 
   /** 落一条承诺类事件。**返回它**：调用方偶尔要那个 seq（如"有人开口"要记下是哪条唤醒） */

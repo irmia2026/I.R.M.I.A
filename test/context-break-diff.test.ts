@@ -137,10 +137,10 @@ describe('记忆层分节：哪一节变了，一眼看出', () => {
     const sections = rendered.context.memory.sections;
     assert.deepEqual(sections?.map((s) => s.name), ['skills', 'mcp', 'summary']);
     // 每节的哈希/字节就是它自己那段文字（分隔符不计入任何一节）
-    assert.equal(sections?.[0].hash, hashOf(SKILLS));
-    assert.equal(sections?.[1].hash, hashOf(MCP_OLD));
-    assert.ok((sections?.[1].bytes ?? 0) > 0, '字节数是可复算的硬数，必须记');
-    assert.equal(sections?.[2].hash, hashOf(`[早期历史摘要 · 覆盖至 seq 9]\n${SUMMARY}`));
+    assert.equal(sections?.[0]?.hash, hashOf(SKILLS));
+    assert.equal(sections?.[1]?.hash, hashOf(MCP_OLD));
+    assert.ok((sections?.[1]?.bytes ?? 0) > 0, '字节数是可复算的硬数，必须记');
+    assert.equal(sections?.[2]?.hash, hashOf(`[早期历史摘要 · 覆盖至 seq 9]\n${SUMMARY}`));
     // 整段哈希仍在：分节是**加在**它旁边，不是替掉它
     assert.ok(rendered.context.memory.hash.length > 0);
   });
@@ -188,9 +188,9 @@ describe('历史前段逐条：headHash 只说"前段变了"，逐条说"第几�
     assert.equal(diff?.nextHash, next.history.headHash);
     const items = diff?.sections ?? [];
     assert.deepEqual(items.map((s) => s.name), ['#1', '#2', '#3']);
-    assert.equal(items[0].changed, true);
-    assert.equal(items[1].changed, false);
-    assert.equal(items[2].changed, false);
+    assert.equal(items[0]?.changed, true);
+    assert.equal(items[1]?.changed, false);
+    assert.equal(items[2]?.changed, false);
   });
 
   test('两边都没有逐条事实（老日志）⇒ 不编分节（undefined 而不是空数组）', () => {
@@ -198,7 +198,9 @@ describe('历史前段逐条：headHash 只说"前段变了"，逐条说"第几�
     const next = contextOf({ memoryText: 'B' });
     const brk = detectCacheBreak(call(prev, 0, 100, 10, { seq: 1 }), call(next, 1, 100, 10, { seq: 2 }));
     assert.ok(brk !== null);
-    assert.equal(brk.diff?.[0].sections, undefined, '"拿不到分节"与"没有一节变了"必须能分开读');
+    const diff = brk.diff?.[0];
+    assert.ok(diff !== undefined);
+    assert.equal(diff.sections, undefined, '"拿不到分节"与"没有一节变了"必须能分开读');
   });
 });
 

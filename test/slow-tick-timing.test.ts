@@ -113,12 +113,15 @@ async function makeRig(
   if (options.injectCompactDelay) {
     // 把"收尾那一段"换成一个固定延时的等价物：钉住 `compactMs` **确实包住它**。
     // 只在测试进程里换这一份方法，生产路径一个字没动（见 TurnRunner 的类注释）。
-    const real = TurnRunner.prototype.maybeCompact;
-    TurnRunner.prototype.maybeCompact = async function patched(this: TurnRunner) {
+    const turnProto = TurnRunner.prototype as unknown as {
+      maybeCompact: (this: TurnRunner) => Promise<unknown>;
+    };
+    const real = turnProto['maybeCompact'];
+    turnProto['maybeCompact'] = async function patched(this: TurnRunner) {
       await sleep(COMPACT_MS);
       return real.call(this);
     };
-    t.after(() => { TurnRunner.prototype.maybeCompact = real; });
+    t.after(() => { turnProto['maybeCompact'] = real; });
   }
 
   const loop = new RealLoop({

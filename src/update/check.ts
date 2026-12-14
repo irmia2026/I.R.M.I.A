@@ -478,7 +478,8 @@ export async function checkForUpdate(options: CheckForUpdateOptions): Promise<Up
     try {
       response = await fetchImpl(url, {
         method: 'GET',
-        redirect: 'follow',
+        // 严格对齐契约：“只此一次，不带任何标识、不跟任何后续地址”；3xx 按 !response.ok 归入 unknown(http-3xx)
+        redirect: 'manual',
         headers: {
           // 只要 JSON、不要任何协商出来的私有格式
           accept: 'application/json',

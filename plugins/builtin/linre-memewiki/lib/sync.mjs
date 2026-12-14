@@ -1,28 +1,35 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
 import tls from 'node:tls';
 
+import { atomicWriteFileSync, withFileLockSync } from './file-lock-atomic.mjs';
+import { sanitizeErrorMessage } from './net-guard.mjs';
 import { readConfig } from './config.mjs';
 
 const PUBLIC_MEMES_API = 'https://cnmeme.wiki/api/v1/public/memes';
 const INTEGRATIONS_API = 'https://cnmeme.wiki/api/v1/integrations';
-const USER_AGENT = 'Mozilla/5.0 linre-memewiki/0.1.0';
+const USER_AGENT = 'Mozilla/5.0 linre-memewiki/0.2.0';
 const DEFAULT_LOCAL_PROXY = 'http://127.0.0.1:7890';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function resolveProxyUrl() {
   const explicit = (
-    process.env.HTTPS_PROXY
+    process.env.MEMEWIKI_PROXY
+    || process.env.HTTPS_PROXY
     || process.env.https_proxy
     || process.env.HTTP_PROXY
     || process.env.http_proxy
     || ''
   ).trim();
   if (explicit) return { url: explicit, isDefaultProbe: false };
-  return { url: DEFAULT_LOCAL_PROXY, isDefaultProbe: true };
+  // 禁止无代理配置时默认硬探 127.0.0.1:7890 造成 1.2s 卡顿；仅在显式开启时探测
+  if (process.env.MEMEWIKI_PROBE_LOCAL_PROXY === '1') {
+    return { url: DEFAULT_LOCAL_PROXY, isDefaultProbe: true };
+  }
+  return { url: '', isDefaultProbe: false };
 }
 
 function requestViaProxy(targetUrl, proxyUrl, options = {}) {
@@ -75,11 +82,13 @@ function requestViaProxy(targetUrl, proxyUrl, options = {}) {
         finishError(new Error(`proxy CONNECT ${res.statusCode}`));
         return;
       }
-      const tlsSocket = target.protocol === 'https:'
+      const isHttps = target.protocol === 'https:';
+      const tlsSocket = isHttps
         ? tls.connect({ socket, servername: target.hostname })
         : socket;
+      const transport = isHttps ? https : http;
 
-      const req = https.request({
+      const req = transport.request({
         hostname: target.hostname,
         port,
         path: `${target.pathname}${target.search}`,
@@ -486,7 +495,10 @@ function readFeedbackStore(pluginDataDir) {
 
 function writeFeedbackStore(pluginDataDir, store) {
   mkdirSync(pluginDataDir, { recursive: true });
-  writeFileSync(join(pluginDataDir, 'memewiki-feedback.json'), `${JSON.stringify(store, null, 2)}\n`, 'utf8');
+  const filePath = join(pluginDataDir, 'memewiki-feedback.json');
+  withFileLockSync(filePath, () => {
+    atomicWriteFileSync(filePath, `${JSON.stringify(store, null, 2)}\n`, { encoding: 'utf8', durable: true });
+  });
 }
 
 function formatFeedbackError(res) {
@@ -672,7 +684,7 @@ export async function submitFeedback({ db, pluginDataDir, title, content, reques
       ok: localSaved,
       localSaved,
       remoteSubmitted: false,
-      error: `线上提交请求失败：${error instanceof Error ? error.message : String(error)}`,
+      error: `线上提交请求失败：${sanitizeErrorMessage(error, [auth.token])}`,
     };
   }
 }

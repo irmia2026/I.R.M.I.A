@@ -19,10 +19,10 @@ const workerPath = resolve(pluginRoot, 'adapter-worker.mjs');
 const mcpServerPath = resolve(pluginRoot, 'server.mjs');
 const skip = !existsSync(workerPath);
 
-function crc32(buf) {
+function crc32(buf: Buffer): number {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i += 1) {
-    c ^= buf[i];
+    c ^= buf[i]!;
     for (let k = 0; k < 8; k += 1) {
       c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
     }
@@ -30,7 +30,7 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function pngChunk(type, data) {
+function pngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4);
   len.writeUInt32BE(data.length, 0);
   const typeBuf = Buffer.from(type, 'ascii');
@@ -39,7 +39,7 @@ function pngChunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
-function makePatternPng(width, height, variant = 0) {
+function makePatternPng(width: number, height: number, variant = 0): Buffer {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
@@ -75,24 +75,71 @@ function makePatternPng(width, height, variant = 0) {
   return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-function createWorkerHarness(env = {}, hostHandler = null) {
+interface RpcPending {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+interface HostCall {
+  method: string;
+  params: Record<string, unknown>;
+}
+
+type WorkerHostHandler = (method: string, params: Record<string, unknown>) => unknown;
+
+interface StickersGridItem {
+  id: string;
+  title?: string;
+  badge?: string;
+  animated?: boolean;
+}
+
+type StickersUiTabsBlock = { type: 'tabs'; active: string };
+type StickersUiGridBlock = { type: 'grid'; items: StickersGridItem[] };
+type StickersUiBlock =
+  | StickersUiTabsBlock
+  | StickersUiGridBlock
+  | { type: 'empty' }
+  | { type: string; [key: string]: unknown };
+
+interface StickersUiResponse {
+  blocks: StickersUiBlock[];
+}
+
+interface StickersStateResponse {
+  speaksWithoutSticker: number;
+  items: Array<{ id: string }>;
+  blocked: number;
+}
+
+function createWorkerHarness(
+  env: Record<string, string | undefined> = {},
+  hostHandler: WorkerHostHandler | null = null,
+) {
   const proc = spawn(process.execPath, [workerPath], {
     cwd: pluginRoot,
     env: { ...process.env, LINRE_STICKERS_VLM_GAP_MS: '0', ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  const pending = new Map();
-  const hostCalls = [];
+  const pending = new Map<string, RpcPending>();
+  const hostCalls: HostCall[] = [];
   let seq = 1;
 
   const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const raw = line.trim();
     if (!raw) return;
-    const msg = JSON.parse(raw);
+    const msg = JSON.parse(raw) as {
+      id?: string;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: unknown;
+      error?: { message?: string };
+    };
     if (typeof msg.method === 'string' && msg.id !== undefined) {
-      hostCalls.push({ method: msg.method, params: msg.params });
-      Promise.resolve(hostHandler ? hostHandler(msg.method, msg.params) : { ok: true })
+      const params = msg.params ?? {};
+      hostCalls.push({ method: msg.method, params });
+      Promise.resolve(hostHandler ? hostHandler(msg.method, params) : { ok: true })
         .then((result) => {
           proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`);
         })
@@ -101,15 +148,23 @@ function createWorkerHarness(env = {}, hostHandler = null) {
         });
       return;
     }
-    if (msg.id !== undefined && pending.has(msg.id)) {
+    if (msg.id !== undefined) {
       const entry = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) entry.reject(new Error(msg.error.message || 'rpc error'));
-      else entry.resolve(msg.result);
+      if (entry !== undefined) {
+        pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message || 'rpc error'));
+        else entry.resolve(msg.result);
+      }
     }
   });
 
-  function request(method, params = {}) {
+  function request(method: 'initialize', params?: Record<string, unknown>): Promise<{ ok: boolean; migratedCount: number }>;
+  function request(method: 'ui/handle', params: { path: '/state' }): Promise<StickersStateResponse>;
+  function request(method: 'ui/handle', params: { path: '/ui/stickers'; query?: Record<string, string> }): Promise<StickersUiResponse>;
+  function request(method: 'ui/invoke', params?: Record<string, unknown>): Promise<{ ok: boolean }>;
+  function request(method: 'prompt/render', params?: Record<string, unknown>): Promise<{ text: string }>;
+  function request<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
+  function request(method: string, params: Record<string, unknown> = {}): Promise<any> {
     const id = `test:${seq++}`;
     return new Promise((res, rej) => {
       pending.set(id, { resolve: res, reject: rej });
@@ -117,11 +172,11 @@ function createWorkerHarness(env = {}, hostHandler = null) {
     });
   }
 
-  function notify(method, params = {}) {
+  function notify(method: string, params: Record<string, unknown> = {}): void {
     proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
   }
 
-  async function close() {
+  async function close(): Promise<void> {
     rl.close();
     proc.stdin.end();
     await new Promise((r) => proc.once('exit', r));
@@ -130,29 +185,39 @@ function createWorkerHarness(env = {}, hostHandler = null) {
   return { request, notify, close, hostCalls };
 }
 
-function createMcpHarness(env = {}) {
+function createMcpHarness(env: Record<string, string | undefined> = {}) {
   const proc = spawn(process.execPath, [mcpServerPath], {
     cwd: pluginRoot,
     env: { ...process.env, ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  const pending = new Map();
+  const pending = new Map<number, RpcPending>();
   let seq = 1;
 
   const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const raw = line.trim();
     if (!raw) return;
-    const msg = JSON.parse(raw);
-    if (msg.id !== undefined && pending.has(msg.id)) {
+    const msg = JSON.parse(raw) as {
+      id?: number;
+      result?: unknown;
+      error?: { message?: string };
+    };
+    if (msg.id !== undefined) {
       const entry = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) entry.reject(new Error(msg.error.message || 'mcp error'));
-      else entry.resolve(msg.result);
+      if (entry !== undefined) {
+        pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message || 'mcp error'));
+        else entry.resolve(msg.result);
+      }
     }
   });
 
-  function request(method, params = {}) {
+  function request(method: 'initialize', params?: Record<string, unknown>): Promise<{ serverInfo: { name: string } }>;
+  function request(method: 'tools/list', params?: Record<string, unknown>): Promise<{ tools: Array<{ name: string }> }>;
+  function request(method: 'tools/call', params?: Record<string, unknown>): Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  function request<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
+  function request(method: string, params: Record<string, unknown> = {}): Promise<any> {
     const id = seq++;
     return new Promise((res, rej) => {
       pending.set(id, { resolve: res, reject: rej });
@@ -160,7 +225,7 @@ function createMcpHarness(env = {}) {
     });
   }
 
-  async function close() {
+  async function close(): Promise<void> {
     rl.close();
     proc.stdin.end();
     await new Promise((r) => proc.once('exit', r));
@@ -481,16 +546,18 @@ test('end-to-end auto-steal, VLM classification, GUI review, blacklist, edit_ite
 
     const capturedEvents = harness.hostCalls.filter((c) => c.method === 'event/append' && c.params?.type === 'linre-stickers/captured');
     assert.equal(capturedEvents.length, 1);
-    assert.equal(capturedEvents[0].params.data.caption, '猫猫盯');
+    assert.equal((capturedEvents[0]!.params.data as { caption: string }).caption, '猫猫盯');
 
     const pendingUi = await harness.request('ui/handle', { path: '/ui/stickers', query: {} });
-    const tabsBlock = pendingUi.blocks.find((b) => b.type === 'tabs');
+    const tabsBlock = pendingUi.blocks.find((b): b is StickersUiTabsBlock => b.type === 'tabs');
+    assert.ok(tabsBlock);
     assert.equal(tabsBlock.active, 'pending');
-    const pendingGrid = pendingUi.blocks.find((b) => b.type === 'grid');
+    const pendingGrid = pendingUi.blocks.find((b): b is StickersUiGridBlock => b.type === 'grid');
+    assert.ok(pendingGrid);
     assert.equal(pendingGrid.items.length, 1);
-    const pendingId = pendingGrid.items[0].id;
-    assert.equal(pendingGrid.items[0].title, '猫猫盯');
-    assert.equal(pendingGrid.items[0].badge, '无语');
+    const pendingId = pendingGrid.items[0]!.id;
+    assert.equal(pendingGrid.items[0]!.title, '猫猫盯');
+    assert.equal(pendingGrid.items[0]!.badge, '无语');
 
     const editRes = await harness.request('ui/invoke', {
       action: 'edit_item',
@@ -583,7 +650,8 @@ test('end-to-end auto-steal, VLM classification, GUI review, blacklist, edit_ite
     assert.equal(approveAllRes.ok, true);
 
     const approvedUi = await harness.request('ui/handle', { path: '/ui/stickers', query: { tab: 'approved', emotion: '开心' } });
-    const approvedGrid = approvedUi.blocks.find((b) => b.type === 'grid');
+    const approvedGrid = approvedUi.blocks.find((b): b is StickersUiGridBlock => b.type === 'grid');
+    assert.ok(approvedGrid);
     assert.ok(approvedGrid.items.length >= 1);
 
     harness.notify('events/observe', {
@@ -618,7 +686,7 @@ test('end-to-end auto-steal, VLM classification, GUI review, blacklist, edit_ite
       assert.deepEqual(toolsList.tools.map((t) => t.name), ['sticker_find', 'sticker_steal']);
 
       const foundLegacy = await mcp.request('tools/call', { name: 'sticker_find', arguments: { emotion: '开心', limit: 5 } });
-      const foundPayload = JSON.parse(foundLegacy.content[0].text);
+      const foundPayload = JSON.parse(foundLegacy.content[0]!.text) as { results: Array<{ id: string }> };
       assert.ok(foundPayload.results.length >= 1);
       assert.equal(foundPayload.results.some((r) => r.id === 'legacy-1'), true);
 
@@ -632,12 +700,12 @@ test('end-to-end auto-steal, VLM classification, GUI review, blacklist, edit_ite
         name: 'sticker_steal',
         arguments: { filePath: nonStickerPath, caption: '新收图', emotion: '害羞', tags: ['脸红'] },
       });
-      const newStealPayload = JSON.parse(newSteal.content[0].text);
+      const newStealPayload = JSON.parse(newSteal.content[0]!.text) as { ok: boolean; status: string };
       assert.equal(newStealPayload.ok, true);
       assert.equal(newStealPayload.status, 'pending');
 
       const findShy = await mcp.request('tools/call', { name: 'sticker_find', arguments: { emotion: '害羞' } });
-      assert.equal(JSON.parse(findShy.content[0].text).results.length, 0);
+      assert.equal((JSON.parse(findShy.content[0]!.text) as { results: unknown[] }).results.length, 0);
     } finally {
       await mcp.close();
     }
@@ -702,12 +770,14 @@ test('OneBot sticker-tag detection, supervisor forwarding, and 24-per-page GIF U
   try {
     await harness.request('initialize', { config: { dataDir: pluginDataDir } });
     const page1 = await harness.request('ui/handle', { path: '/ui/stickers', query: { tab: 'approved', page: '1' } });
-    const grid1 = page1.blocks.find((b) => b.type === 'grid');
+    const grid1 = page1.blocks.find((b): b is StickersUiGridBlock => b.type === 'grid');
+    assert.ok(grid1);
     assert.equal(grid1.items.length, 24);
-    assert.equal(grid1.items[0].animated, true);
-    assert.equal(grid1.items[1].animated, false);
+    assert.equal(grid1.items[0]!.animated, true);
+    assert.equal(grid1.items[1]!.animated, false);
     const page2 = await harness.request('ui/handle', { path: '/ui/stickers', query: { tab: 'approved', page: '2' } });
-    const grid2 = page2.blocks.find((b) => b.type === 'grid');
+    const grid2 = page2.blocks.find((b): b is StickersUiGridBlock => b.type === 'grid');
+    assert.ok(grid2);
     assert.equal(grid2.items.length, 6);
   } finally {
     await harness.close();

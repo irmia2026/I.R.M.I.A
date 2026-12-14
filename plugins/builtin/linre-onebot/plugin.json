@@ -1,0 +1,15 @@
+{
+  "apiVersion": 1,
+  "id": "linre-onebot",
+  "version": "0.1.0",
+  "engine": {
+    "irmia": ">=0.1.0-beta.14"
+  },
+  "contributions": {
+    "skills": [
+      "skills"
+    ],
+    "mcp": "mcp.json"
+  },
+  "permissions": []
+}

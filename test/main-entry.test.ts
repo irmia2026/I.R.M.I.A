@@ -561,8 +561,8 @@ describe('describeLaneReadout · 两条 lane 的启动读数（端点 + 密钥�
     assert.ok(line.includes(`heavy=${cfg.models.heavy.model} @ ${cfg.models.heavy.baseUrl}`), line);
     assert.ok(line.includes(`light=${cfg.models.light.model} @ ${cfg.models.light.baseUrl}`), line);
     assert.ok(line.includes('data/.keys.json 的 heavy 格'), line);
-    assert.ok(line.includes('沿用 heavy 的'), line, 'lightLaneKey === undefined ⇒ 与 heavy 同端点、沿用同一把');
-    assert.ok(line.includes('要重启进程才接管'), line, '`models.*` 是 restart 级：读数必须把这层说出来');
+    assert.ok(line.includes('沿用 heavy 的'), `lightLaneKey === undefined ⇒ 与 heavy 同端点、沿用同一把\n${line}`);
+    assert.ok(line.includes('要重启进程才接管'), `\`models.*\` 是 restart 级：读数必须把这层说出来\n${line}`);
   });
 
   test('light 没 key 且端点不同 ⇒ 读数直说"没有可用的 key"（不借 heavy 的）', () => {
@@ -573,7 +573,7 @@ describe('describeLaneReadout · 两条 lane 的启动读数（端点 + 密钥�
 
     assert.ok(line.includes('没有可用的 key'), line);
     assert.ok(line.includes('不会借用 heavy 的密钥'), line);
-    assert.ok(line.includes(cfg.models.light.apiKeyEnv), line, '要指出该设哪个环境变量');
+    assert.ok(line.includes(cfg.models.light.apiKeyEnv), `要指出该设哪个环境变量\n${line}`);
   });
 
   test('环境变量优先：key 来自 env 时读数点名那个变量（它会压过设置页刚写进文件的那把）', () => {
@@ -585,7 +585,7 @@ describe('describeLaneReadout · 两条 lane 的启动读数（端点 + 密钥�
       () => describeLaneReadout(cfg, 'sk-from-env'));
 
     assert.ok(line.includes(`环境变量 ${cfg.models.heavy.apiKeyEnv}`), line);
-    assert.ok(line.includes('压过密钥文件'), line, '这正是"填了新 key 却还是 401"的唯一解释');
+    assert.ok(line.includes('压过密钥文件'), `这正是"填了新 key 却还是 401"的唯一解释\n${line}`);
   });
 });
 

@@ -1293,7 +1293,7 @@ describe('safe_edit', () => {
     it('出口本身（resolveInsideRoot）的 reason 也不含 list_dir（堵住"绕过工具层加回来"）', async () => {
       await withHarness(async (h) => {
         await mkdir(join(h.root, 'pkg'), { recursive: true });
-        const guarded = await resolveInsideRoot(h.root, 'pkg', { purpose: 'safe_edit' });
+        const guarded = await resolveInsideRoot(h.root, 'pkg', { purpose: 'safe_edit', access: 'write' });
         assert.equal(guarded.ok, false);
         assert.equal(guarded.ok === false ? guarded.code : '', FS_ERROR_CODES.NOT_A_FILE);
         const reason = guarded.ok === false ? guarded.reason : '';
@@ -2144,7 +2144,7 @@ describe('fsTools 注册', () => {
       const env = createEnv({ dataDir: join(h.root, 'data') }, { now: () => new Date(0) });
       const rewritten = expandAliases('MEMORIES', env.pathAliases(h.ctx), h.root);
       assert.equal(rewritten, memoryDir);
-      const guarded = await resolveInsideRoot(h.root, rewritten, { purpose: 'grep', requireDirectory: true });
+      const guarded = await resolveInsideRoot(h.root, rewritten, { purpose: 'grep', access: 'read', requireDirectory: true });
       assert.equal(guarded.ok, true, `别名改写后的路径应当过守卫：${JSON.stringify(guarded)}`);
     });
   });

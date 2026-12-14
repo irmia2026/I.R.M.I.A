@@ -36,11 +36,40 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, resolve, sep } from 'node:path';
 
-import { createChannelMediaPoster, type ChannelAdapter } from './qq-official.ts';
+import { createChannelMediaPoster, type ChannelAdapter, type QqMediaInput } from './qq-official.ts';
 import { ONEBOT_CHANNEL_NAME, isOneBotFamilyChannel, parseReplyUrl as parseOneBotReplyUrl } from './onebot.ts';
 import { MEDIA_MAX_BYTES, parseReplyUrlAny, type MediaRequest, type ReplyOutcome, type ReplyTarget } from '../tools/admin.ts';
 import { insideAny } from '../tools/fs/path-guard.ts';
 import type { MediaPoster } from '../tools/admin.ts';
+
+/**
+ * 扩展媒体投递请求：供表情包插件与 Wave 2 `speak.sticker` 透传表情包标记。
+ * OneBot 侧图片消息段在 `isSticker: true` 时自动携带 `subType: 1` / `sub_type: 1`。
+ */
+export interface StickerMediaRequest extends MediaRequest {
+  readonly isSticker?: boolean;
+  readonly subType?: number;
+  readonly stickerSummary?: string;
+}
+
+export function withOneBotStickerFlags(
+  media: StickerMediaRequest,
+): QqMediaInput & { isSticker?: boolean; subType?: number; sub_type?: number; stickerSummary?: string } {
+  const isSticker = media.isSticker === true;
+  const resolvedSubType = typeof media.subType === 'number' && Number.isInteger(media.subType)
+    ? media.subType
+    : (isSticker && media.fileType === 1 ? 1 : undefined);
+  return {
+    fileType: media.fileType,
+    ...(media.url === undefined ? {} : { url: media.url }),
+    ...(media.data === undefined ? {} : { data: media.data }),
+    ...(media.path === undefined ? {} : { path: media.path }),
+    ...(media.name === undefined ? {} : { name: media.name }),
+    ...(isSticker ? { isSticker: true } : {}),
+    ...(resolvedSubType === undefined ? {} : { subType: resolvedSubType, sub_type: resolvedSubType }),
+    ...(media.stickerSummary === undefined ? {} : { stickerSummary: media.stickerSummary }),
+  };
+}
 
 /**
  * **按回投地址分派**的媒体投递口（`send_media` 的唯一出口）。
@@ -78,13 +107,7 @@ export function createMediaDispatcher(
           },
           ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
         });
-        return await poster.post(target, {
-          fileType: media.fileType,
-          ...(media.url === undefined ? {} : { url: media.url }),
-          ...(media.data === undefined ? {} : { data: media.data }),
-          ...(media.path === undefined ? {} : { path: media.path }),
-          ...(media.name === undefined ? {} : { name: media.name }),
-        });
+        return await poster.post(target, withOneBotStickerFlags(media as StickerMediaRequest));
       }
       const poster = createChannelMediaPoster(channels, {
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),

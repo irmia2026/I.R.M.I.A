@@ -1,0 +1,11 @@
+[
+  {
+    "name": "onebot",
+    "command": "node",
+    "args": ["server.mjs"],
+    "desc": "通过 OneBot 11 正向 WebSocket 直连 SnowLuma 调用查询与互动动作：查 QQ 资料卡/年龄、群成员、群信息、群历史消息、戳一戳、贴表情、群管理等。",
+    "requestTimeoutMs": 15000,
+    "maxInFlight": 4,
+    "toolsCache": false
+  }
+]

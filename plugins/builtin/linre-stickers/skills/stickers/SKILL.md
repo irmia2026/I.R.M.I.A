@@ -21,8 +21,8 @@ authors:
 - `sticker_find({ query?, emotion?, limit? })`：从已入库（`approved`）表情包中按关键词或 9 类情绪（开心/难过/担心/生气/亲近/好奇/无语/得意/害羞）检索并返回可直接交给 `send_media` 的路径。
 - `sticker_steal({ filePath, caption?, emotion?, tags? })`：把本地图片收录进待审核池（默认 `pending`），等待人工审核或批量通过。
 
-## 触发与兜底
+## 触发、熔断与核心路由
 
-- 正常命中：当最近消息关键词或 `linre-affect/appraisal` 情绪与已入库表情包强匹配时，注入一行建议。
-- 连聊兜底：连续 `fallbackAfterSpeaks`（默认 5）轮 `speak` 未发图时，自动从已入库表情中挑选一张提示顺手带图。
-- 单轮上限：每轮最多推荐 1 张，遵循 `cooldownSec` 冷却与最近 5 张反重复。
+- 情绪联动：实时监听 `plugin/linre-affect/appraised` 与 `speak/sent`，同步当前九维主导情绪与严肃语境信号（`owner_setback` / `task_failure`）。
+- 6 道统一门禁（`sticker/select` & `sticker/commit`）：① 全局/群聊开关；② 全局冷却熔断 `cooldownSeconds`（仅真正发出后在 `sticker/commit` 刷新，不预扣）；③ 单轮 1 张硬上限；④ 主动标签合法性（支持 `before:<标签>` 前缀）与概率；⑤ 被动 `minTurnsBetween` + 严肃语境避让 + 连续 `fallbackAfterSpeaks`（默认 5）轮兜底；⑥ 久未用 + 低频优先并避开最近 5 张。
+- 声明式核心路由：提供 `GET/POST /api/stickers`、`GET /api/stickers/tags`、`GET /api/stickers/events`、`PATCH /api/stickers/settings`、`GET /api/stickers/:id/image`（受控 `filePath` 流）、`GET/PATCH/DELETE /api/stickers/:id`，以及命令 `DELETE /api/commands/stickers-purge` 与 `POST /api/commands/sticker-harvest`。

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -5,6 +7,7 @@ import 'package:irmia_gui/api.dart';
 import 'package:irmia_gui/app.dart';
 import 'package:irmia_gui/pages/overview_page.dart';
 import 'package:irmia_gui/theme.dart';
+import 'package:irmia_gui/win_trace.dart';
 
 /// 「外部会话」卡的**未读徽章会自己变**（2026-10-24 用户报的 bug）
 ///
@@ -131,4 +134,103 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('托盘隐藏和最小化时暂停会话轮询，恢复可见后立即静默补读并重启定时', (tester) async {
+    final trace = WinTrace.instance;
+    addTearDown(trace.noteShown);
+    final api = _PollingApi(sessionPayloads: [_payload(3), _payload(1), _payload(0)]);
+    await _pump(tester, api);
+    expect(api.sessionReads, 1);
+    expect(find.text('未读 3'), findsOneWidget);
+
+    trace.noteHidden();
+    await tester.pump(const Duration(minutes: 1));
+    trace.onWindowMinimize();
+    await tester.pump(const Duration(minutes: 1));
+    expect(api.sessionReads, 1, reason: '不可见时不触发 15s 轮询');
+
+    trace.onWindowRestore();
+    expect(api.sessionReads, 2, reason: '恢复可见立即静默补读一次');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('未读 1'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.sessionReads, greaterThanOrEqualTo(3), reason: '恢复可见后 15s 定时重新生效');
+    expect(find.text('未读 1'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('会话轮询递增守卫：较早发出的慢响应晚到时不覆盖较新的结果', (tester) async {
+    final trace = WinTrace.instance;
+    addTearDown(trace.noteShown);
+    final completers = <Completer<Map<String, dynamic>>>[];
+    final api = _ControlledSessionsApi(onSessionGet: () {
+      final c = Completer<Map<String, dynamic>>();
+      completers.add(c);
+      return c.future;
+    });
+    await _pump(tester, api);
+    expect(completers.length, 1);
+
+    // 首读完成（未读 3），解除 sessionsLoading
+    completers[0].complete(_payload(3));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('未读 3'), findsOneWidget);
+
+    // 触发第 2 次读取（挂起）
+    await tester.pump(const Duration(seconds: 15));
+    expect(completers.length, 2);
+
+    // 隐藏再恢复可见，触发第 3 次读取（挂起）
+    trace.noteHidden();
+    trace.onWindowRestore();
+    expect(completers.length, 3);
+
+    // 第 3 次先返回（未读 0），随后第 2 次迟到返回（未读 5）
+    completers[2].complete(_payload(0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('未读 3'), findsNothing);
+    expect(find.text('1 个群聊 · 0 个单聊 · 合计 0 条未读'), findsOneWidget);
+
+    completers[1].complete(_payload(5));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('未读 5'), findsNothing, reason: '旧响应不得回写覆盖较新状态');
+    expect(find.text('1 个群聊 · 0 个单聊 · 合计 0 条未读'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+class _ControlledSessionsApi extends IrmiaApi {
+  _ControlledSessionsApi({required this.onSessionGet}) : super(baseUrl: 'http://127.0.0.1:1');
+
+  final Future<Map<String, dynamic>> Function() onSessionGet;
+
+  @override
+  Future<dynamic> get(String path, {Duration? timeout}) async {
+    if (path == '/api/sessions') return onSessionGet();
+    return switch (path) {
+      '/api/stats/dashboard' => {
+          'state': 'idle',
+          'tiles': {'pending': 0, 'failStreak': 0, 'needsReview': 0, 'cacheHitRate': 0.9},
+          'budget': {'tokensToday': 1200},
+          'hourly': <dynamic>[],
+          'recent': <dynamic>[],
+          'suggestions': <dynamic>[],
+          'personaIsSeed': false,
+          'guardedDays': 3,
+          'nextWakeAt': null,
+        },
+      '/api/projection' => {'needsReview': <dynamic>[]},
+      '/api/framework-notes' => {'notes': <dynamic>[], 'count': 0, 'limit': 20},
+      _ => null,
+    };
+  }
 }

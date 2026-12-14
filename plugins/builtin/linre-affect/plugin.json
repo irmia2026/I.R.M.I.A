@@ -21,8 +21,29 @@
           "event.publish",
           "model.invoke",
           "prompt.inject",
-          "ui.api"
+          "ui.api",
+          "core.route"
         ]
+      }
+    ],
+    "routes": [
+      {
+        "path": "/api/affect",
+        "match": "exact",
+        "methods": [
+          "GET"
+        ],
+        "responseMode": "json",
+        "description": "获取九维心绪快照、主导情绪、最近触发原因与心境轨迹"
+      },
+      {
+        "path": "/api/affect/settings",
+        "match": "exact",
+        "methods": [
+          "PATCH"
+        ],
+        "responseMode": "json",
+        "description": "更新九维情绪开关与语义评价开关并持久化"
       }
     ],
     "views": [

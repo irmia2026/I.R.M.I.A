@@ -32,7 +32,7 @@ import { isTopLevelEvent, planFingerprint } from '../src/log/types.ts';
 import { defaultConfig } from '../src/config/config.ts';
 import { runCli, type CliIO } from '../src/cli.ts';
 import { blobPathOf } from '../src/state/blob-store.ts';
-import { NOW_LAYER_BANNER, render } from '../src/model/render.ts';
+import { NOW_LAYER_BANNER, inputContentText, render } from '../src/model/render.ts';
 import {
   JobManager, jobIndexPathOf, jobLogPathOf, readJobHistory, readJobOutput,
 } from '../src/runtime/job-manager.ts';
@@ -91,9 +91,9 @@ function renderNowText(taskCard: { title: string; turn: number; step: number; to
   });
   const found = request.input.find(
     (item) => item.type === 'message' && item.role === 'developer'
-      && item.content.startsWith(NOW_LAYER_BANNER),
+      && inputContentText(item.content).startsWith(NOW_LAYER_BANNER),
   );
-  return found !== undefined && found.type === 'message' ? found.content : '';
+  return found !== undefined && found.type === 'message' ? inputContentText(found.content) : '';
 }
 
 /** admin 工具包（todo / speak / report）：事件写入口接真日志，写下的每条都自动折进投影 */

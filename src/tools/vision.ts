@@ -25,17 +25,35 @@
  */
 
 import { createHash } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import type { Dirent } from 'node:fs';
 
+import {
+  CONTEXT_IMAGE_COMPRESS_ABOVE_BYTES,
+  attachmentDir,
+  attachmentPath,
+  compressedPath,
+  ensureAttachment,
+  readAttachmentImage,
+  readFileImage,
+} from '../channel/attachment-store.ts';
 import { PATH_HINT } from './boundary.ts';
 import { expandAliases, resolveInsideRoot } from './fs/path-guard.ts';
 import { pathAliasesFor } from './fs/env.ts';
 import { FS_ERROR_CODES } from './fs/types.ts';
+import {
+  MAX_REDIRECTS,
+  defaultNetDeps,
+  fetchFollowingRedirects,
+  readBodyLimited,
+  type NetDeps,
+  type SsrfPolicy,
+} from './net.ts';
 // 进上下文的图片型别白名单：**只有一处**（`log/types.ts`）。inline 这条路的准入判据与渲染层
 // 挑图用的是同一个函数——两处各抄一份名单，必然漂成"回执说进了、请求体里没有"（2026-10-11 修）
-import { CONTEXT_IMAGE_MEDIA_TYPES, contextImageMimeAllowed } from '../log/types.ts';
+import { CONTEXT_IMAGE_MEDIA_TYPES, buildContextImage, contextImageMimeAllowed } from '../log/types.ts';
 import type { DsReasoningEffort, DsResponse } from '../model/ds-client.ts';
 import {
   TOOL_ERROR_CODES,
@@ -49,6 +67,7 @@ import {
   type ToolContext,
   type ToolDefinition,
   type ToolHandlerResult,
+  type ToolResultImage,
 } from './types.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
@@ -61,6 +80,10 @@ export const DEFAULT_VISION_MODEL = 'deepseek-flash';
 export const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const VISION_READ_TIMEOUT_MS = 120_000;
 export const VISION_QUERY_TIMEOUT_MS = 30_000;
+/** 远程图片 URL（如 QQ 群图直链）下载超时（毫秒） */
+export const DEFAULT_VISION_REMOTE_TIMEOUT_MS = 15_000;
+const MAX_INLINE_BRIDGE_IMAGE_BYTES = 6 * 1024 * 1024;
+const REMOTE_IMAGE_USER_AGENT = 'IrmiaAgent/1.0';
 /**
  * **单次视觉模型请求**的超时（2026-10-11 补）。
  *
@@ -261,6 +284,12 @@ export interface VisionToolsOptions {
    * 等不起，而"只断言 signal 存在"证明不了它会触发。生产不传，走默认值。
    */
   requestTimeoutMs?: number;
+  /** 可选网络依赖注入（供远程图片 URL 下载复用 SSRF 校验与测试 mock；默认走 defaultNetDeps） */
+  netDeps?: NetDeps;
+  /** 可选放行的远程主机白名单（默认空：拦截所有私网/环回/元数据 IP） */
+  allowedHosts?: string[];
+  /** 远程图片下载超时（毫秒），默认 15s */
+  remoteTimeoutMs?: number;
 }
 
 // ──────────────────────────────── 辅助函数 ────────────────────────────────
@@ -510,8 +539,65 @@ async function collectImages(dir: string, out: string[], skipped: string[], dept
 }
 
 function posixRelative(root: string, path: string): string {
-  return relative(root, path).split('\\').join('/');
+  let normalizedRoot = root;
+  let normalizedPath = path;
+  try {
+    normalizedRoot = realpathSync.native(root);
+  } catch {
+    // 根路径不存在或不可解析时沿用原值
+  }
+  try {
+    normalizedPath = realpathSync.native(path);
+  } catch {
+    // 目标路径不存在或不可解析时沿用原值
+  }
+  return relative(normalizedRoot, normalizedPath).split('\\').join('/');
 }
+
+function isHttpImageUrl(raw: string): boolean {
+  return /^https?:\/\//iu.test(raw.trim());
+}
+
+function remoteDisplayName(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const tail = basename(parsed.pathname);
+    if (tail !== '' && tail !== '/' && tail.length <= 80 && !tail.includes('..')) {
+      return tail;
+    }
+    return parsed.hostname || 'remote-image';
+  } catch {
+    return 'remote-image';
+  }
+}
+
+function parseInlineImageFromDataUrl(dataUrl: string): ToolResultImage | null {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/iu.exec(dataUrl.trim());
+  if (m === null) return null;
+  const mimeType = m[1]!.toLowerCase();
+  const data = m[2]!.replace(/\s+/gu, '');
+  if (data.length === 0) return null;
+  return { data, mimeType };
+}
+
+type ResolvedVisionSource =
+  | {
+      kind: 'local';
+      path: string;
+      filename: string;
+      mime: string;
+    }
+  | {
+      kind: 'remote';
+      url: string;
+      /** 本地落盘缓存路径（`<dataDir>/blobs/images/<sha256>` 或 `.ctx.jpg`） */
+      cachePath: string;
+      /** 优先用于上下文直通的本地路径（大图压缩后指向 `.ctx.jpg`） */
+      contextPath: string;
+      filename: string;
+      mime: string;
+      bytes: Buffer;
+    };
 
 // ──────────────────────────────── 工具实现 ────────────────────────────────
 
@@ -534,7 +620,167 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
   const maxPaths = options.maxPaths ?? DEFAULT_MAX_PATHS;
   const clock = options.clock ?? (() => new Date());
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_VISION_REQUEST_TIMEOUT_MS;
+  const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_VISION_REMOTE_TIMEOUT_MS;
+  const netDeps = options.netDeps ?? defaultNetDeps;
+  const ssrfPolicy: SsrfPolicy = {
+    allowedHosts: new Set((options.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter((h) => h !== '')),
+    maxRedirects: MAX_REDIRECTS,
+  };
   const cacheDir = join(options.dataDir, VISION_CACHE_DIR_NAME);
+
+  /**
+   * 远程 HTTP(S) 图片解析：先复用 `<dataDir>/blobs/images/` 附件缓存；未命中时经
+   * `fetchFollowingRedirects` 逐跳 SSRF 校验并限字节下载，经文件头魔数确认是白名单图片后落盘。
+   */
+  async function resolveRemoteImage(
+    ctx: ToolContext,
+    rawUrl: string,
+  ): Promise<{ ok: true; source: ResolvedVisionSource } | { ok: false; result: ToolHandlerResult }> {
+    const url = rawUrl.trim();
+    const targetPath = attachmentPath(options.dataDir, url);
+    let bytes: Buffer | null = null;
+    let declaredMime = '';
+
+    // 1. 优先复用本地已缓存的附件（与 attachment-store 同址，避免对同一张 QQ 图重复下载）
+    if (existsSync(targetPath)) {
+      try {
+        const info = await stat(targetPath);
+        if (info.isFile() && info.size > 0 && info.size <= maxImageBytes) {
+          const cached = await readFile(targetPath);
+          if (buildContextImage(cached, null) !== null) {
+            bytes = cached;
+          }
+        }
+      } catch {
+        bytes = null;
+      }
+    }
+
+    // 2. 未命中缓存则走逐跳 SSRF 安全下载
+    if (bytes === null) {
+      const timeoutSignal = AbortSignal.timeout(remoteTimeoutMs);
+      const signal = AbortSignal.any([ctx.signal, timeoutSignal]);
+      const fetched = await fetchFollowingRedirects(
+        url,
+        { method: 'GET', headers: { 'User-Agent': REMOTE_IMAGE_USER_AGENT } },
+        ssrfPolicy,
+        netDeps,
+        signal,
+        ctx,
+        timeoutSignal,
+      );
+      if (!fetched.ok) {
+        return { ok: false, result: errorResult(`拉取远程图片失败（${url}）：${fetched.message}`, fetched.code) };
+      }
+      const response = fetched.response;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          result: errorResult(`拉取远程图片失败（${url}）：HTTP ${response.status}`, VISION_ERROR_CODES.READ_FAILED),
+        };
+      }
+      const declaredLen = Number(response.headers.get('content-length') ?? '');
+      if (Number.isFinite(declaredLen) && declaredLen > maxImageBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          result: errorResult(
+            `远程图片 ${declaredLen} 字节超过上限 ${maxImageBytes} 字节：${url}`,
+            VISION_ERROR_CODES.TOO_LARGE,
+          ),
+        };
+      }
+      declaredMime = (response.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+      let readRes: { buf: Buffer; truncated: boolean };
+      try {
+        readRes = await readBodyLimited(response, maxImageBytes);
+      } catch (err) {
+        return {
+          ok: false,
+          result: errorResult(
+            `读取远程图片响应体失败（${url}）：${err instanceof Error ? err.message : String(err)}`,
+            VISION_ERROR_CODES.READ_FAILED,
+          ),
+        };
+      }
+      if (readRes.truncated) {
+        return {
+          ok: false,
+          result: errorResult(
+            `远程图片超过上限 ${maxImageBytes} 字节：${url}`,
+            VISION_ERROR_CODES.TOO_LARGE,
+          ),
+        };
+      }
+      if (readRes.buf.byteLength === 0) {
+        return {
+          ok: false,
+          result: errorResult(`远程图片返回空内容（0 字节）：${url}`, VISION_ERROR_CODES.READ_FAILED),
+        };
+      }
+      bytes = readRes.buf;
+
+      // 严格魔数校验：传 null 不信响应头或 URL 扩展名，拒 SVG / HTML / 非图片载荷
+      const verified = buildContextImage(bytes, null);
+      if (verified === null) {
+        return {
+          ok: false,
+          result: errorResult(
+            `远程地址内容不是受支持的安全图片格式（支持 png/jpeg/webp/gif）：${url}`,
+            VISION_ERROR_CODES.UNSUPPORTED_TYPE,
+          ),
+        };
+      }
+
+      // 原子落盘至附件缓存目录，供原生 render / 后续缓存复用
+      try {
+        await mkdir(attachmentDir(options.dataDir), { recursive: true });
+        tmpSeq += 1;
+        const tmp = `${targetPath}.tmp.${process.pid}.${tmpSeq}`;
+        await writeFile(tmp, bytes);
+        await rename(tmp, targetPath);
+      } catch {
+        // 落盘失败不阻塞本次读图（仍可由内存字节继续）
+      }
+    }
+
+    const chosen = buildContextImage(bytes, null);
+    if (chosen === null) {
+      return {
+        ok: false,
+        result: errorResult(
+          `远程地址内容不是受支持的安全图片格式（支持 png/jpeg/webp/gif）：${url}`,
+          VISION_ERROR_CODES.UNSUPPORTED_TYPE,
+        ),
+      };
+    }
+
+    // 大图尝试走附件压缩（原件已落盘，ensureAttachment 会直接跳过下载仅做压缩）
+    let contextPath = targetPath;
+    if (bytes.byteLength > CONTEXT_IMAGE_COMPRESS_ABOVE_BYTES && existsSync(targetPath)) {
+      try {
+        await ensureAttachment(options.dataDir, url, { maxBytes: maxImageBytes });
+        const small = compressedPath(options.dataDir, url);
+        if (existsSync(small)) contextPath = small;
+      } catch {
+        // 压缩失败回退原件
+      }
+    }
+
+    return {
+      ok: true,
+      source: {
+        kind: 'remote',
+        url,
+        cachePath: targetPath,
+        contextPath,
+        filename: remoteDisplayName(url),
+        mime: chosen.mediaType,
+        bytes,
+      },
+    };
+  }
 
   /**
    * 路径解析：先探类型（文件/目录），再过白名单；越界优先于不存在报告，
@@ -616,13 +862,19 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
       return (async (): Promise<ToolHandlerResult> => {
         const question = optionalString(a, 'question', { maxLength: 4_096 }) ?? DEFAULT_QUESTION;
 
-        const files: string[] = [];
+        const localFiles: string[] = [];
+        const remoteUrls: string[] = [];
         const skipped: string[] = [];
         for (const raw of paths) {
+          if (isHttpImageUrl(raw)) {
+            const trimmed = raw.trim();
+            if (!remoteUrls.includes(trimmed)) remoteUrls.push(trimmed);
+            continue;
+          }
           const target = await resolveTarget(ctx, raw);
           if (!target.ok) return target.result;
           if (target.isDirectory) {
-            await collectImages(target.path, files, skipped);
+            await collectImages(target.path, localFiles, skipped);
             continue;
           }
           if (imageMimeOf(target.path) === null) {
@@ -631,59 +883,106 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
               VISION_ERROR_CODES.UNSUPPORTED_TYPE,
             );
           }
-          files.push(target.path);
+          localFiles.push(target.path);
         }
 
-        const unique = [...new Set(files)].sort();
-        if (unique.length > maxPaths) {
+        const uniqueLocal = [...new Set(localFiles)].sort();
+        const totalTargets = uniqueLocal.length + remoteUrls.length;
+        if (totalTargets > maxPaths) {
           return errorResult(
-            `本次请求 ${unique.length} 张图，超过单次上限 ${maxPaths} 张。请分批调用。`,
+            `本次请求 ${totalTargets} 张图，超过单次上限 ${maxPaths} 张。请分批调用。`,
             VISION_ERROR_CODES.TOO_MANY_PATHS,
           );
         }
 
-        // ── inline：不做转述，把原图直接放进上下文 ──
-        //
-        // 工具结果是文本，塞不下图片，所以走一条 `image/attached` 事件：渲染层看到它就把
-        // 本地字节作为 input_image 注入（见 render.ts 的 imagesOf）。这也是"图片两条途径"
-        // 里的第二条——默认那条是转述，这一条是她明确说"我要自己看"时才走。
+        // 先行检查 inline 开关，避免未开直通时浪费网络拉取
+        if (a['inline'] === true && (options.emit === undefined || options.imagesToContext !== true)) {
+          return errorResult(
+            'inline 现在不通：图片直通没开（config.vision.imagesToContext）。'
+            + '省略 inline 走转述，它会给你一段文字描述。',
+            VISION_ERROR_CODES.INLINE_DISABLED,
+          );
+        }
+
+        const sources: ResolvedVisionSource[] = [];
+        for (const file of uniqueLocal) {
+          const mime = imageMimeOf(file) ?? 'application/octet-stream';
+          sources.push({
+            kind: 'local',
+            path: file,
+            filename: posixRelative(ctx.workspaceRoot, file),
+            mime,
+          });
+        }
+        for (const url of remoteUrls) {
+          const remote = await resolveRemoteImage(ctx, url);
+          if (!remote.ok) return remote.result;
+          sources.push(remote.source);
+        }
+
+        // ── inline：不做转述，把原图直接放进上下文（兼顾原生事件直通 + MCP ImageContent 当拍直传） ──
         if (a['inline'] === true) {
-          if (options.emit === undefined || options.imagesToContext !== true) {
-            return errorResult(
-              'inline 现在不通：图片直通没开（config.vision.imagesToContext）。'
-              + '省略 inline 走转述，它会给你一段文字描述。',
-              VISION_ERROR_CODES.INLINE_DISABLED,
-            );
-          }
           const attached: string[] = [];
-          /**
-           * 扩展名认得出、**载荷却进不去上下文**的那些（`.bmp` / `.tiff` 之类）。
-           *
-           * 为什么要单独攒一份（2026-10-11 修的一处"说了做了、其实没做"）：进上下文的型别
-           * 白名单只有 png/jpeg/gif/webp（`CONTEXT_IMAGE_MEDIA_TYPES`），而 `imageMimeOf`
-           * 认得 `image/bmp`——原先 inline 只看扩展名就把事件写下去，渲染层（`imagesOf` 的
-           * `contextImageMimeAllowed`）当场丢掉它，**而回执照旧说"图片已放进你的上下文"**。
-           * 实测：事件 1 条、请求体 input_image = 0。现在这一类不写事件，理由与出路进回执。
-           */
+          const inlineImages: ToolResultImage[] = [];
           const notAdmitted: Array<{ file: string; mime: string }> = [];
-          for (const file of unique) {
-            const mime = imageMimeOf(file);
-            if (mime === null) continue;
-            const rel = posixRelative(ctx.workspaceRoot, file);
-            // 判据**只此一处**：与渲染层挑图用的同一个函数（不在本文件另抄一份白名单）
-            if (!contextImageMimeAllowed(mime)) {
-              notAdmitted.push({ file: rel, mime });
+          for (const src of sources) {
+            if (src.kind === 'local') {
+              const file = src.path;
+              const mime = imageMimeOf(file);
+              if (mime === null) continue;
+              const rel = src.filename;
+              if (!contextImageMimeAllowed(mime)) {
+                notAdmitted.push({ file: rel, mime });
+                continue;
+              }
+              options.emit!('image/attached', {
+                key: rel,
+                mime,
+                ...(basename(file) === '' ? {} : { name: basename(file) }),
+              });
+              attached.push(rel);
+              // 尽力读出真实合法字节附进 ToolHandlerResult.images，供 AGY 回流桥当拍直吐给模型
+              const read = readFileImage(file, mime, MAX_INLINE_BRIDGE_IMAGE_BYTES);
+              if (read.ok) {
+                const parsed = parseInlineImageFromDataUrl(read.image.dataUrl);
+                if (parsed !== null) inlineImages.push(parsed);
+              }
               continue;
             }
-            options.emit('image/attached', {
-              key: rel,
-              mime,
-              ...(basename(file) === '' ? {} : { name: basename(file) }),
-            });
-            attached.push(rel);
+
+            // 远程 URL 图片：已过 SSRF + 魔数校验 + 缓存/压缩
+            if (!contextImageMimeAllowed(src.mime)) {
+              notAdmitted.push({ file: src.url, mime: src.mime });
+              continue;
+            }
+            const viaAttachment = readAttachmentImage(
+              options.dataDir,
+              { source: 'remote', key: src.url, mime: src.mime, name: src.filename },
+              MAX_INLINE_BRIDGE_IMAGE_BYTES,
+            );
+            let finalMime = src.mime;
+            let finalImage: ToolResultImage | null = null;
+            if (viaAttachment.ok) {
+              finalMime = viaAttachment.image.mediaType;
+              finalImage = parseInlineImageFromDataUrl(viaAttachment.image.dataUrl);
+            } else if (src.bytes.byteLength <= MAX_INLINE_BRIDGE_IMAGE_BYTES) {
+              finalImage = { data: src.bytes.toString('base64'), mimeType: src.mime };
+            }
+            if (finalImage === null) {
+              notAdmitted.push({ file: src.url, mime: `${src.mime}（超过直通大小上限）` });
+              continue;
+            }
+            if (existsSync(src.contextPath)) {
+              options.emit!('image/attached', {
+                key: src.contextPath,
+                mime: finalMime,
+                name: src.filename,
+              });
+            }
+            inlineImages.push(finalImage);
+            attached.push(src.url);
           }
           if (attached.length === 0) {
-            // 一张都没进去时**不许**说"已放进上下文"：说清是哪一张、为什么、以及她还能走哪条路
             if (notAdmitted.length > 0) {
               return errorResult(
                 notAdmitted.map(({ file, mime }) => `${file} 是 ${mime}，进不去上下文`).join('；')
@@ -695,10 +994,9 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
             }
             return errorResult('没有可放进上下文的图片。', VISION_ERROR_CODES.UNSUPPORTED_TYPE);
           }
-          return okResult(JSON.stringify({
+          const res = okResult(JSON.stringify({
             inline: true,
             attached,
-            // 部分进不去时如实列出来（进得去的那几张照旧，别让"少了一张"只能靠对路径才发现）
             ...(notAdmitted.length === 0 ? {} : { skipped: notAdmitted }),
             hint: '图片已放进你的上下文——直接看，不用再读一遍文件。'
               + '转述（省略 inline）会把描述写进缓存，将来能按关键词检索；直通不进缓存。'
@@ -707,37 +1005,47 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
                 : `（另有 ${notAdmitted.length} 张没进去：型别不在模型认的名单里，见 skipped——`
                   + '要看它们就改用转述。）'),
           }));
+          if (inlineImages.length > 0) res.images = inlineImages;
+          return res;
         }
 
         const items: VisionReadItem[] = [];
         let cachedCount = 0;
         let freshCount = 0;
 
-        for (const file of unique) {
-          const filename = posixRelative(ctx.workspaceRoot, file);
+        for (const src of sources) {
+          const filename = src.kind === 'local' ? src.filename : src.url;
           let bytes: Buffer;
-          try {
-            const info = await stat(file);
-            if (info.size > maxImageBytes) {
+          let mime: string;
+          if (src.kind === 'remote') {
+            bytes = src.bytes;
+            mime = src.mime;
+          } else {
+            const file = src.path;
+            try {
+              const info = await stat(file);
+              if (info.size > maxImageBytes) {
+                items.push({
+                  filename,
+                  error: {
+                    code: VISION_ERROR_CODES.TOO_LARGE,
+                    message: `图片 ${info.size} 字节超过上限 ${maxImageBytes} 字节，已跳过`,
+                  },
+                });
+                continue;
+              }
+              bytes = await readFile(file);
+            } catch (err) {
               items.push({
                 filename,
                 error: {
-                  code: VISION_ERROR_CODES.TOO_LARGE,
-                  message: `图片 ${info.size} 字节超过上限 ${maxImageBytes} 字节，已跳过`,
+                  code: VISION_ERROR_CODES.READ_FAILED,
+                  message: err instanceof Error ? err.message : String(err),
                 },
               });
               continue;
             }
-            bytes = await readFile(file);
-          } catch (err) {
-            items.push({
-              filename,
-              error: {
-                code: VISION_ERROR_CODES.READ_FAILED,
-                message: err instanceof Error ? err.message : String(err),
-              },
-            });
-            continue;
+            mime = imageMimeOf(file) ?? 'application/octet-stream';
           }
           if (bytes.byteLength > maxImageBytes) {
             items.push({
@@ -751,7 +1059,6 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
           }
 
           const sha256 = sha256Hex(bytes);
-          const mime = imageMimeOf(file) ?? 'application/octet-stream';
           const resultId = visionResultId(sha256, model, question);
           const entries = await readCacheEntries(join(cacheDir, `${sha256}.json`));
           const hit = entries.find((entry) => entry.result_id === resultId);

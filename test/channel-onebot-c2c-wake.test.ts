@@ -196,6 +196,8 @@ interface Harness {
 async function makeHarness(t: TestContext): Promise<Harness> {
   const dir = tempDirSync('irmia-onebot-c2c-');
   const config = defaultConfig(dir);
+  config.channels.debounce.enabled = false;
+  config.channels.qqOfficial.groupBatchMinutes = 0;
   mkdirSync(config.dataDir, { recursive: true });
   const log = await EventLog.open(join(config.dataDir, 'events'));
   const projection: Projection = fold([]);

@@ -1325,6 +1325,7 @@ test('/api/mcp：工具清单的兼容面——旧后端（没有 toolList）与
   append('mcp/server-started', { name: 'old', pid: 1, tools: ['echo'] });
 
   interface Row {
+    name: string;
     toolList: Array<{ name: string; description: string; fullName: string }>;
     toolsFrom: string; toolsQuery: string | null; toolsListAt: string | null; toolsSeenAt: string | null;
   }

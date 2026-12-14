@@ -18,7 +18,7 @@ import test from 'node:test';
 import { defaultConfig } from '../src/config/config.ts';
 import {
   GRANT_WAKE_CARD_SENTENCE, applyGrant, grantPathOf, grantReceiptLine, grantWakeNoteOf, grantsDirOf,
-  parseGrantRequest, wakeForGrant,
+  isSkillRequest, parseGrantRequest, wakeForGrant,
 } from '../src/grant/mcp-grant.ts';
 import { skillGrantWakeNoteOf } from '../src/grant/skill-grant.ts';
 import { CATALOG_HEADER, DEFAULT_SKILL_ROOTS, SKILL_FILE_NAME, SkillManager } from '../src/skill/skills.ts';
@@ -86,6 +86,8 @@ test('①b scripts/ 单列一行：脚本名进摘要（卡面与事件都看得
   }));
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
+  assert.equal(isSkillRequest(parsed.request), true);
+  if (!isSkillRequest(parsed.request)) return;
   assert.equal(parsed.request.files.length, 3);
 });
 

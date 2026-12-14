@@ -10,9 +10,15 @@
  */
 
 import assert from 'node:assert/strict';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { applyEvent, applyOne, finalizePressure, fold } from '../src/state/fold.ts';
+import { applyEvent, applyOne, finalizePressure, fold, wakeSourceOf } from '../src/state/fold.ts';
+import { isCacheValid, loadProjectionCache } from '../src/state/projection-cache.ts';
+import { writeSnapshot } from '../src/state/snapshot.ts';
+import { recover } from '../src/runtime/recover.ts';
+import { tempDirSync } from './helpers/temp-dirs.ts';
 import { defaultVisibility, emptyProjection } from '../src/log/types.ts';
 import type {
   AlarmSent, AppEvent, AssistantMessage, BudgetConsumed, BudgetExhausted,
@@ -476,7 +482,7 @@ test('claimCount 达 3 的输入经 input/dead-letter 进死信并离开队列',
 
   const p = incrementalOf([w, claim, requeue]);
   assert.deepEqual(p.pending, [{ wakeSeq: w.seq, source: 'manual', claimCount: 3 }]);
-  assert.deepEqual(p.deadLetters, [], '阈值判定不在 fold 层：光有 claimCount=3 还不进死信');
+  assert.equal(p.deadLetters.length, 0, '阈值判定不在 fold 层：光有 claimCount=3 还不进死信');
 
   const deadLetter = evt<InputDeadLetter>('input/dead-letter', {
     inputSeq: w.seq, claimCount: 3, lastError: '连续三次被中断',
@@ -1096,4 +1102,114 @@ test('不进投影的事件类型：只有 lastSeq 与 firstEventAt 前进，其
   assert.equal(p.lastSeq, events[events.length - 1]?.seq);
   assert.equal(p.firstEventAt, events[0]?.ts);
   assert.equal(p.pressure, BASE_PRESSURE, '没有待审/待处理/到期意图时压力只有底噪');
+});
+
+test('wake/channel 来源真源与 recover 退回、快照续算、投影缓存一致性', async (t) => {
+  resetFactory();
+  assert.equal(wakeSourceOf('wake/channel'), 'channel');
+
+  const dir = tempDirSync('irmia-fold-channel-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const eventDir = join(dir, 'events');
+  mkdirSync(eventDir, { recursive: true });
+
+  const chBeforeSnap = {
+    seq: 1,
+    ts: tsAfter(1),
+    type: 'wake/channel' as const,
+    data: {
+      channel: 'onebot',
+      chatType: 'group-at' as const,
+      person: '1001',
+      chatId: '9001',
+      text: '快照前频道消息',
+      messageId: 'm-1',
+      msgSeq: 1,
+    },
+    visibility: defaultVisibility('wake/channel'),
+  } as AppEvent;
+  const chAfterSnap = {
+    seq: 2,
+    ts: tsAfter(2),
+    type: 'wake/channel' as const,
+    data: {
+      channel: 'qq-official',
+      chatType: 'c2c' as const,
+      person: 'U1',
+      chatId: 'U1',
+      text: '崩溃时认领未闭合的通道输入',
+      messageId: 'm-2',
+      msgSeq: 0,
+    },
+    visibility: defaultVisibility('wake/channel'),
+  } as AppEvent;
+  const turnStart = {
+    seq: 3,
+    ts: tsAfter(3),
+    type: 'turn/start' as const,
+    data: { turn: 1 },
+    visibility: defaultVisibility('turn/start'),
+  } as AppEvent;
+  const claimed = {
+    seq: 4,
+    ts: tsAfter(4),
+    type: 'input/claimed' as const,
+    data: { turn: 1, wakeSeqs: [2], claimCounts: [0] },
+    visibility: defaultVisibility('input/claimed'),
+  } as AppEvent;
+
+  // 1. fold 与 applyOne 对 wake/channel 保持一致
+  const foldedTwo = fold([chBeforeSnap, chAfterSnap]);
+  const incTwo = incrementalOf([chBeforeSnap, chAfterSnap]);
+  assert.deepEqual(incTwo.pending.map((x) => [x.wakeSeq, x.source]), [[1, 'channel'], [2, 'channel']]);
+  assert.deepEqual(foldedTwo.pending, incTwo.pending);
+
+  // 2. 写入快照（upToSeq = 1）与分片日志（1..4，turn 1 未闭合）
+  await writeSnapshot(dir, 1, fold([chBeforeSnap]));
+  writeFileSync(
+    join(eventDir, '000000000001.jsonl'),
+    `${[chBeforeSnap, chAfterSnap, turnStart, claimed].map((e) => JSON.stringify(e)).join('\n')}\n`,
+    'utf8',
+  );
+
+  // 3. 首次 recover：从快照续算并退回 wake/channel 输入，来源必须仍是 'channel'
+  const r1 = await recover({ dataDir: dir, log: () => {} });
+  try {
+    const allEvents = [];
+    for await (const ev of r1.log.readAll()) allEvents.push(ev);
+    const requeued = allEvents.find((e) => e.type === 'input/requeued');
+    assert.ok(requeued && requeued.type === 'input/requeued');
+    assert.deepEqual(requeued.data.wakeSeqs, [2]);
+    assert.deepEqual(requeued.data.sources, ['channel']);
+    assert.deepEqual(
+      r1.projection.pending.map((x) => [x.wakeSeq, x.source, x.claimCount]),
+      [[1, 'channel', 0], [2, 'channel', 1]],
+    );
+
+    const fullFold = fold(allEvents);
+    assert.deepEqual(r1.projection.pending, fullFold.pending);
+    assert.equal(r1.projection.lastSeq, fullFold.lastSeq);
+    assert.deepEqual(r1.projection.claimedByTurn, fullFold.claimedByTurn);
+
+    const cached = await loadProjectionCache(dir);
+    assert.ok(cached !== null, 'recover 应写入有效投影缓存');
+    assert.equal(isCacheValid(cached, fullFold.lastSeq), true);
+    assert.deepEqual(cached.state.pending, fullFold.pending);
+  } finally {
+    r1.lock.release();
+    r1.log.close();
+  }
+
+  // 4. 二次 recover（命中投影缓存路径）：投影仍与全量折叠逐字段一致
+  const r2 = await recover({ dataDir: dir, log: () => {} });
+  try {
+    const allEvents = [];
+    for await (const ev of r2.log.readAll()) allEvents.push(ev);
+    const fullFold = fold(allEvents);
+    assert.deepEqual(r2.projection.pending, fullFold.pending);
+    assert.equal(r2.projection.lastSeq, fullFold.lastSeq);
+  } finally {
+    r2.lock.release();
+    r2.log.close();
+  }
 });

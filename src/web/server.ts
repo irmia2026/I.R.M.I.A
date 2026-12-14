@@ -49,19 +49,23 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  closeSync, existsSync, appendFileSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  renameSync, statSync, unlinkSync, writeFileSync, writeSync,
+  closeSync, existsSync, appendFileSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setTimeout as sleepAsync } from 'node:timers/promises';
 
 import { ALERT_DIR_NAME, type AlertNotifier } from '../alert/notifier.ts';
 import { buildBudgetReport, buildReviewEntries, summarizeEvent } from '../cli.ts';
 import { answerHuman } from '../runtime/plan-mode.ts';
-import type { AppConfig, JsonObject, JsonValue } from '../config/config.js';
-import { CONFIG_FILE_NAME, MENTION_KEYWORD_LEN_MAX, MENTION_KEYWORD_MAX, configHash, loadConfig, modelKeyRoutes } from '../config/config.ts';
+import type { AppConfig, ChannelDebounceConfig, JsonObject, JsonValue } from '../config/config.js';
 import {
-  classifyConfigField, diffConfigFields, readPath as readConfigPath, sameValue as sameConfigValue,
+  CHANNEL_DEBOUNCE_BOUNDS, CONFIG_FILE_NAME, MENTION_KEYWORD_LEN_MAX, MENTION_KEYWORD_MAX,
+  configHash, loadConfig, modelKeyRoutes,
+} from '../config/config.ts';
+import {
+  classifyConfigField, diffConfigFields, isControlledHotField, readPath as readConfigPath, sameValue as sameConfigValue,
 } from '../config/watcher.ts';
 import { resolveRestartShell } from '../runtime/restart-shell.ts';
 import { StartupState, type ServerBootstrap } from './preflight.ts';
@@ -163,7 +167,33 @@ import type { TimerStore } from '../wake/timer-store.js';
 import type { PluginManager } from '../plugin/manager.js';
 import type { PluginRuntimeComposition } from '../plugin/runtime.js';
 import { AGENT_VERSION } from '../version.ts';
-import { listPlugins, runPluginCommand } from '../plugin/http.ts';
+import { listPlugins, listPluginRoutes, runPluginCommand } from '../plugin/http.ts';
+import {
+  PluginFileSandboxError,
+  PluginRouteTable,
+  checkBodySizeLimit,
+  checkConfirmHeader,
+  requiredConfirmPhrase,
+  resolvePluginResponseFilePath,
+  sanitizePluginResponseHeaders,
+  stripSensitiveHeaders,
+} from '../plugin/route-registry.ts';
+import type { PluginHttpMethod } from '../plugin/manifest.js';
+import type { AdapterSupervisor } from '../adapter/supervisor.js';
+import type { SubagentRegistry } from '../runtime/subagent-registry.js';
+import {
+  IngressSourceStore,
+  ingressFieldsOf,
+  shouldWakeByPolicy,
+  type IngressWakePolicy,
+} from './ingress-sources.ts';
+import { handleMediaUploadRequest, validateManualAttachments } from './media-upload.ts';
+import { formatLiveStreamSse, type LiveStreamHub } from '../runtime/live-stream.ts';
+import {
+  EngineSwitchError,
+  type EngineController,
+  type EngineStatusSnapshot,
+} from '../runtime/engine-controller.ts';
 import type { DepsManager } from '../deps/manager.js';
 import { DEP_NAMES, type DepName } from '../deps/probe.ts';
 import type { ManagedServiceStatus } from '../services/snowluma.js';
@@ -229,13 +259,213 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.bmp': 'image/bmp',
-  '.svg': 'image/svg+xml',
+  // 注意：刻意不放行 `.svg` 内联 `image/svg+xml`（SVG 可内嵌脚本构成同源 XSS，统一降级附件下载 + CSP sandbox）
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.mp3': 'audio/mpeg',
   '.ogg': 'audio/ogg',
   '.wav': 'audio/wav',
 };
+
+/** 原型污染黑名单键：配置点路径与递归合并均严禁写入这些保留原型属性 */
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** 浏览器 CORS 简单请求可绕过预检直接发送的 Content-Type 集合 */
+const SIMPLE_CSRF_CONTENT_TYPES = new Set([
+  'text/plain',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+]);
+
+const MEDIA_SANDBOX_CSP = "default-src 'none'; sandbox";
+
+function parseMediaType(header: string | string[] | undefined): string {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (typeof raw !== 'string') return '';
+  return raw.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+}
+
+function normalizeHostLiteral(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function allowedHostSet(boundHost: string): Set<string> {
+  const set = new Set<string>(['127.0.0.1', 'localhost', 'localhost.', '::1', '0:0:0:0:0:0:0:1']);
+  const norm = normalizeHostLiteral(boundHost);
+  if (norm !== '' && norm !== '0.0.0.0' && norm !== '::') {
+    set.add(norm);
+  }
+  return set;
+}
+
+/** 解析 HTTP Host 头并校验是否属于本机回环或显式绑定主机（阻断 DNS Rebinding） */
+function isAllowedApiHostHeader(hostHeader: string | string[] | undefined, boundHost: string): boolean {
+  const raw = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed === '' || /[\s/@\\]/u.test(trimmed)) return false;
+
+  let hostname: string;
+  let portPart = '';
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx <= 1) return false;
+    hostname = trimmed.slice(1, closeIdx).toLowerCase();
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest !== '') {
+      if (!rest.startsWith(':')) return false;
+      portPart = rest.slice(1);
+    }
+  } else {
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx !== -1) {
+      if (trimmed.indexOf(':', colonIdx + 1) !== -1) return false;
+      hostname = trimmed.slice(0, colonIdx).toLowerCase();
+      portPart = trimmed.slice(colonIdx + 1);
+    } else {
+      hostname = trimmed.toLowerCase();
+    }
+  }
+  if (portPart !== '') {
+    if (!/^\d{1,5}$/u.test(portPart)) return false;
+    const portNum = Number(portPart);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  return allowedHostSet(boundHost).has(hostname);
+}
+
+/** 校验浏览器 Origin 头：无 Origin 头（原生 GUI/CLI）放行；存在 Origin 时拒绝 null 与非同源跨站 */
+function isAllowedApiOriginHeader(
+  originHeader: string | string[] | undefined,
+  boundHost: string,
+  boundPort: number,
+): boolean {
+  if (originHeader === undefined) return true;
+  const raw = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.toLowerCase() === 'null') return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const hostname = normalizeHostLiteral(parsed.hostname);
+  if (!allowedHostSet(boundHost).has(hostname)) return false;
+  if (boundPort > 0) {
+    const originPort = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port);
+    if (originPort !== boundPort) return false;
+  }
+  return true;
+}
+
+function safeRealpathSync(path: string): string {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(path) : realpathSync(path);
+}
+
+/**
+ * 基于 `realpathSync` 验证目标路径是否严格位于 `rootDir` 真实目录内，拦截符号链接、
+ * Windows junction、跨盘符路径及大小写绕过。
+ *
+ * `allowMissingLeaf = true` 时允许叶子文件尚不存在（如新建人格档案），会沿父目录找到最深
+ * 已存在祖先执行 `realpathSync` 后再拼回剩余段比对。
+ */
+function resolveRealPathAllowMissing(candidatePath: string): string | null {
+  const resolved = resolve(candidatePath);
+  let hasEntry = false;
+  try {
+    lstatSync(resolved);
+    hasEntry = true;
+  } catch {
+    hasEntry = false;
+  }
+  if (hasEntry) {
+    // 若为悬空 symlink，lstatSync 成功而 safeRealpathSync 抛错 -> 必须 fail-closed 返回 null
+    try {
+      return safeRealpathSync(resolved);
+    } catch {
+      return null;
+    }
+  }
+  const tail: string[] = [];
+  let cursor = resolved;
+  for (;;) {
+    let cursorExists = false;
+    try {
+      lstatSync(cursor);
+      cursorExists = true;
+    } catch {
+      cursorExists = false;
+    }
+    if (cursorExists) {
+      try {
+        const realAncestor = safeRealpathSync(cursor);
+        return resolve(realAncestor, ...tail);
+      } catch {
+        return null;
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    const seg = cursor.slice(parent.length).replace(/^[\\/]+/u, '');
+    if (seg === '' || seg === '.' || seg === '..') return null;
+    tail.unshift(seg);
+    cursor = parent;
+  }
+}
+
+function resolvePathInsideRealRoot(
+  rootDir: string,
+  candidatePath: string,
+  allowMissingLeaf: boolean,
+  allowMissingRoot: boolean = false,
+): string | null {
+  let realRoot: string;
+  if (allowMissingRoot) {
+    const resolvedRoot = resolveRealPathAllowMissing(rootDir);
+    if (resolvedRoot === null) return null;
+    realRoot = resolvedRoot;
+  } else {
+    try {
+      realRoot = safeRealpathSync(resolve(rootDir));
+    } catch {
+      return null;
+    }
+  }
+  const resolvedCand = resolve(candidatePath);
+  let realCand: string;
+  if (allowMissingLeaf) {
+    const resolvedCandReal = resolveRealPathAllowMissing(resolvedCand);
+    if (resolvedCandReal === null) return null;
+    realCand = resolvedCandReal;
+  } else if (existsSync(resolvedCand)) {
+    try {
+      realCand = safeRealpathSync(resolvedCand);
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  const rel = relative(realRoot, realCand);
+  if (rel === '' || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return null;
+  const normRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const normCand = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  if (!normCand.startsWith(prefix)) return null;
+  return realCand;
+}
+
+function safeAttachmentFilename(name: string): string {
+  const cleaned = name.replace(/["\\\r\n]/gu, '_').trim();
+  return cleaned === '' ? 'download' : cleaned;
+}
 
 
 /** `mcp-test` 的握手超时上限：测试要拉真进程，但不能让它挂住这条 HTTP 请求 */
@@ -425,6 +655,8 @@ export const CONFIRM_PHRASES: Record<string, string | null> = {
   // 多大就折成一篇交接笔记"，不改变能力边界（她能碰什么与它无关），所以与 set-group-scene 同级。
   // ⚠️ 它与 config-update 的差别是**立刻生效**：动作里在同一个临界区改了内存那份（理由见实现）。
   'set-compaction-threshold': null,
+  // 入站滑窗防抖配置（设置页 · 消息适配器页）：写 `channels.debounce` 并当场重置防抖调度，不改能力边界。
+  'set-channel-debounce': null,
   // 重启（运行情况页那颗按钮）：会打断她正在做的事，按危险操作处理——短语 = 命令名，防误触不防人
   restart: 'restart',
   // **结束这个实例**（界面「登出」的第二步，2026-10）：让后端自己优雅退出，**不重启**。
@@ -502,6 +734,23 @@ export const CONFIRM_PHRASES: Record<string, string | null> = {
   'plugin-confirm': 'plugin-confirm',
   'plugin-enable': 'plugin-enable',
   'plugin-disable': 'plugin-disable',
+  'plugin-reload': 'plugin-reload',
+  // Phase 1B 核心控制面命令
+  'subagent-cancel': null,
+  'subagent-message': null,
+  'subagent-resume': null,
+  'subagent-profile-install': null,
+  'subagent-profile-verify': null,
+  // 兼容旧版 GUI 命令名，避免滚动升级期间 404
+  'subagent-install': null,
+  'subagent-verify': null,
+  'ingress-source-create': null,
+  'ingress-source-rotate': null,
+  'ingress-source-toggle': null,
+  'ingress-source-delete': 'ingress-source-delete',
+  stop: null,
+  'fail-probe': null,
+  'engine-switch': null,
 };
 
 /**
@@ -736,6 +985,11 @@ export interface WebServerDeps {
    * 那几个词是要当场试的（填宽了误唤醒、填窄了漏），不能让人改完还得重启一次才知道对不对。
    */
   onMentionKeywords?: ((keywords: readonly string[]) => void) | undefined;
+  /**
+   * 入站滑窗防抖配置更新后的热更回调（宿主据此重置防抖定时器并按新配置重排）。
+   * 未注入时写盘成功仍按需重启回报（`effective: false, restartRequired: true`）。
+   */
+  onChannelDebounce?: ((debounce: ChannelDebounceConfig) => void) | undefined;
   /** SSE 尾部轮询间隔覆盖点 */
   ssePollMs?: number | undefined;
   /** webhook 令牌桶参数覆盖点 */
@@ -766,6 +1020,8 @@ export interface WebServerDeps {
    * 不给（CLI、测试）维持旧语义——回执如实说「重启后生效」。confirm/install 不触发。
    */
   pluginApply?: (() => Promise<void>) | undefined;
+  /** 内置插件源目录（供 `plugin-reload` 仅传内置插件 id 时定位） */
+  builtinPluginsDir?: string | undefined;
   pluginApi?: ((request: {
     pluginId: string;
     suffix: string;
@@ -922,6 +1178,33 @@ export interface WebServerDeps {
    * 注入点只为让用例能断言"退的是哪条路"。
    */
   onStopInstanceExit?: (() => void) | undefined;
+  /** 动态读取当前已生效的插件声明式核心路由表（applyPluginRuntime 刷新后立即生效） */
+  pluginRoutes?: () => PluginRouteTable;
+  /** 插件 Adapter 进程管理器（供插件核心路由 http/handle 与插件命令 command/run 转发） */
+  adapterSupervisor?: AdapterSupervisor;
+  /** 子代理控制面注册表（/api/subagents* 与 5 条子代理命令） */
+  subagents?: SubagentRegistry;
+  /** 多源外部 Webhook 来源注册表（/api/ingress-sources*、4 条命令与 /webhook/* 优先鉴权） */
+  ingressSources?: IngressSourceStore;
+  /** 进程内流式增量广播中心（经 /api/events/stream 推送无 id: 的 text/delta 临时帧） */
+  liveStream?: LiveStreamHub;
+  /** 双引擎热切控制器（GET /api/engine、POST /api/commands/engine-switch、DashboardView.engine） */
+  engineController?: EngineController;
+  /** 直接触发用户急停（供 POST /api/commands/stop 调用） */
+  ownerStopDirect?: (where?: string, text?: string) => {
+    outcome: 'stopped' | 'idle';
+    receipt: string;
+    seq: number;
+    turnStopped: boolean;
+    cleared: number;
+  };
+  /** 手动放行一次连续失败刹车试探（供 POST /api/commands/fail-probe 调用） */
+  probeFailPause?: () => {
+    probed: boolean;
+    failStreak: number;
+    failStreakMax: number;
+    message: string;
+  };
 }
 
 export interface WebServer {
@@ -1101,6 +1384,8 @@ export interface DashboardView {
   /** 空态：只有 session/start（总览页换成引导卡） */
   empty: boolean;
   recent: Array<{ seq: number; ts: string; type: string; visibility: string; summary: string }>;
+  /** 双引擎运行态快照（Native / AGY 实时模式、切换阶段与模型信息） */
+  engine?: EngineStatusSnapshot;
 }
 
 export interface EventsPage {
@@ -1276,8 +1561,8 @@ function overlayConfig(
   patch: Record<string, unknown>,
 ): Record<string, unknown> {
   for (const [key, value] of Object.entries(patch)) {
-    if (key.startsWith('$')) continue;
-    const current = base[key];
+    if (key.startsWith('$') || FORBIDDEN_JSON_KEYS.has(key)) continue;
+    const current = Object.hasOwn(base, key) ? base[key] : undefined;
     base[key] = isRecord(value) && isRecord(current) ? overlayConfig(current, value) : value;
   }
   return base;
@@ -1398,6 +1683,40 @@ async function readBody(req: IncomingMessage, limitBytes: number): Promise<BodyR
   // JSON 请求体按规范就是 UTF-8；这里仍走共享解码链，只为**不再有静默替换字符**：
   // 一个 GBK 的客户端（或手工 curl）发来的中文会因为这条链被正确解出来，而不是变成一片 U+FFFD。
   return { ok: true, text: decodeText(Buffer.concat(chunks)).text, code: '', message: '' };
+}
+
+async function drainRequestStream(req: IncomingMessage): Promise<void> {
+  try {
+    for await (const _chunk of req) {
+      // 排空超限流防止 keep-alive 连接污染
+    }
+  } catch {
+    // 忽略连接已断异常
+  }
+}
+
+async function readRawBodyBytes(
+  req: IncomingMessage,
+  limitBytes: number,
+): Promise<{ ok: true; bytes: Buffer } | { ok: false }> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let tooLarge = false;
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      total += buf.length;
+      if (total > limitBytes) {
+        tooLarge = true;
+        continue;
+      }
+      chunks.push(buf);
+    }
+  } catch {
+    return { ok: false };
+  }
+  if (tooLarge) return { ok: false };
+  return { ok: true, bytes: Buffer.concat(chunks) };
 }
 
 function parseJsonObject(text: string): Record<string, unknown> {
@@ -1968,6 +2287,78 @@ function buildSuggestions(p: Projection, events: AppEvent[], nowMs: number): Sug
  *     （`Processing -File '"…"' failed: Illegal characters in path`），
  *     而重启这条路上任何一点不确定都不该引入。
  */
+/**
+ * 校验重启请求里的 `guiExe` 路径：
+ *   · 空串 = 只重启后端，直接放行；
+ *   · 非空时必须是绝对路径、无 `..` 路径段、无 cmd/PowerShell/WMI 危险元字符、
+ *     扩展名为 `.exe`、文件名为允许的 GUI 可执行名（`irmia_gui.exe` / `linre_gui.exe`），
+ *     且盘上真实存在为普通文件。
+ *
+ * 为什么必须卡死这两道闸（元字符 + 文件名白名单）：
+ *   `POST /api/commands/restart` 最终会把参数拼进 `cmd.exe /s /c` + `Win32_Process.Create`。
+ *   仅验 `existsSync` 会允许认证后的请求启动任意本机程序，或借 `"`/`&`/`|`/`%` 等字符
+ *   注入额外 shell 命令。
+ */
+const RESTART_UNSAFE_CMD_CHARS_RE = /[\u0000-\u001f\u007f"&|<>^%!$`\r\n;]/u;
+const ALLOWED_GUI_EXE_NAMES = new Set(['irmia_gui.exe', 'linre_gui.exe']);
+
+export function validateRestartGuiExe(
+  raw: string,
+  options: { stat?: (path: string) => { isFile(): boolean } } = {},
+): { ok: true; value: string } | { ok: false; exists: boolean; reason: string } {
+  const value = raw.trim();
+  if (value === '') return { ok: true, value: '' };
+  if (RESTART_UNSAFE_CMD_CHARS_RE.test(value)) {
+    return {
+      ok: false,
+      exists: false,
+      reason: `重启请求带了非法界面路径（含控制字符或命令行元字符）：${value}`,
+    };
+  }
+  const absolute = isAbsolute(value) || /^[A-Za-z]:[\\/]/u.test(value);
+  if (!absolute) {
+    return {
+      ok: false,
+      exists: false,
+      reason: `重启请求带的界面路径必须是绝对路径：${value}`,
+    };
+  }
+  const segments = value.split(/[\\/]+/u);
+  if (segments.some((seg) => seg === '..')) {
+    return {
+      ok: false,
+      exists: false,
+      reason: `重启请求带的界面路径不允许包含 ".." 路径段：${value}`,
+    };
+  }
+  const leaf = basename(value).toLowerCase();
+  if (!ALLOWED_GUI_EXE_NAMES.has(leaf)) {
+    return {
+      ok: false,
+      exists: existsSync(value),
+      reason: `重启请求带的界面路径不是受允许的 GUI 可执行文件（仅允许 irmia_gui.exe / linre_gui.exe）：${value}`,
+    };
+  }
+  const statFn = options.stat ?? statSync;
+  try {
+    const info = statFn(value);
+    if (!info.isFile()) {
+      return {
+        ok: false,
+        exists: true,
+        reason: `重启请求带的界面路径不是普通文件：${value}`,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      exists: false,
+      reason: `重启请求带了界面路径，但那个文件不存在：${value}`,
+    };
+  }
+  return { ok: true, value };
+}
+
 export function restartCommandLine(input: {
   shellExe: string;
   argv: readonly string[];
@@ -2191,12 +2582,12 @@ export const RESTART_PORT_WAIT_MS = 180_000;
  */
 const RESTART_IN_FLIGHT_MS = 180_000;
 
-function waitForScriptReceipt(
+async function waitForScriptReceipt(
   traceLog: string,
   sizeBefore: number,
   /** 等到其中**任意一行**出现就算这一档到了（`[实例]` 几秒内必到；`[结束]` 是收尾那行） */
   markers: readonly string[],
-): { started: boolean; text: string } {
+): Promise<{ started: boolean; text: string }> {
   const deadline = Date.now() + RESTART_RECEIPT_WAIT_MS;
   for (;;) {
     let text = '';
@@ -2218,10 +2609,10 @@ function waitForScriptReceipt(
       // 读不到就当"还没有"：这一路只问"有没有新内容"，不把读失败当证据
     }
     if (markers.some((marker) => text.includes(marker))) return { started: true, text };
-    if (Date.now() >= deadline) return { started: text.includes('[回执]'), text };
-    // 忙等 50ms：这条路上不能 await（回执要在这一个请求里给出去）
-    const until = Date.now() + RESTART_RECEIPT_STEP_MS;
-    while (Date.now() < until) { /* spin */ }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { started: text.includes('[回执]'), text };
+    // 异步让出事件循环（消除 8s CPU 100% 忙等自旋；并发重启由前置 restartInFlightUntil 排他保护）
+    await sleepAsync(Math.min(RESTART_RECEIPT_STEP_MS, remaining));
   }
 }
 
@@ -2321,7 +2712,7 @@ export interface RestartConfirmation {
  *   · `scriptStarted && 新 pid && 端口在服务` ⇒ 成了（哪怕脚本还没写结尾那行——
  *     "她换了 pid 且端口应答"本身就是成品，不是推断）。
  */
-function confirmRestart(input: {
+async function confirmRestart(input: {
   traceLog: string;
   sizeBefore: number;
   guiOnly: boolean;
@@ -2339,8 +2730,8 @@ function confirmRestart(input: {
    * （用户 2026-10-07：「不许用'猜'的确认」）。这一档的端口结论只能由拉起器写进 `[结束]`。
    */
   probePort: boolean;
-}): { receipt: { started: boolean; text: string }; parsed: ReturnType<typeof parseRestartTrace>; confirm: RestartConfirmation } {
-  const receipt = waitForScriptReceipt(input.traceLog, input.sizeBefore, input.markers);
+}): Promise<{ receipt: { started: boolean; text: string }; parsed: ReturnType<typeof parseRestartTrace>; confirm: RestartConfirmation }> {
+  const receipt = await waitForScriptReceipt(input.traceLog, input.sizeBefore, input.markers);
   const parsed = parseRestartTrace(receipt.text);
   // 真实新 pid：脚本那两行优先，退到 lock.json（只重启界面时不比基线：那个 pid 本来就该一样）
   let backendPid = parsed.backendPid;
@@ -2433,6 +2824,8 @@ export function buildDashboard(input: {
    * 不给也能算（那一小段窗口就不显示）——所以它是可选参数。
    */
   dataDir?: string;
+  /** 可选：双引擎运行态快照 */
+  engine?: EngineStatusSnapshot;
 }): DashboardView {
   const p = input.projection;
   const nowMs = input.now.getTime();
@@ -2499,6 +2892,7 @@ export function buildDashboard(input: {
         && input.events[0]!.type === 'session/start'
         && input.events[0]!.seq === p.lastSeq),
     recent,
+    ...(input.engine === undefined ? {} : { engine: input.engine }),
   };
 }
 
@@ -2698,12 +3092,17 @@ function safePersonaRel(rel: string): string {
 }
 
 function personaTargetPath(personaRoot: string, rel: string): string {
-  const target = resolve(personaRoot, rel);
-  const relToRoot = relative(resolve(personaRoot), target);
-  if (relToRoot === '' || relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
+  const resolvedRoot = resolve(personaRoot);
+  const target = resolve(resolvedRoot, rel);
+  const relToRoot = relative(resolvedRoot, target);
+  if (relToRoot === '' || relToRoot === '..' || relToRoot.startsWith(`..${sep}`) || isAbsolute(relToRoot)) {
     throw new HttpError(403, 'forbidden', '路径越界：人格文件必须落在 persona 根目录内');
   }
-  return target;
+  const realTarget = resolvePathInsideRealRoot(resolvedRoot, target, true, true);
+  if (realTarget === null) {
+    throw new HttpError(403, 'forbidden', '路径越界：人格文件真实路径（realpath）超出 persona 根目录');
+  }
+  return realTarget;
 }
 
 /** 人格直编的分区与白名单（GUI 编辑器的后端契约） */
@@ -3433,6 +3832,8 @@ class WebServerImpl implements WebServer {
 
   /** 交给 socket 的处理器（`bootstrap` 那条路上由 `handoff` 装进 preflight） */
   private readonly handler: (req: IncomingMessage, res: ServerResponse) => void;
+  /** LiveStreamHub 退订句柄 */
+  private unsubscribeLiveStream: (() => void) | null = null;
 
   constructor(deps: WebServerDeps) {
     this.deps = deps;
@@ -3445,6 +3846,19 @@ class WebServerImpl implements WebServer {
     this.webhookRate = { capacity: rate.capacity, refillPerSec: rate.refillPerSec };
     this.buckets = new TokenBucketTable(this.webhookRate.capacity, this.webhookRate.refillPerSec);
     this.startup = deps.startup ?? StartupState.readyNow(() => this.port());
+    if (deps.liveStream !== undefined) {
+      this.unsubscribeLiveStream = deps.liveStream.subscribe((frame) => {
+        if (this.sseClients.size === 0) return;
+        const chunk = formatLiveStreamSse(frame);
+        for (const client of [...this.sseClients]) {
+          try {
+            client.write(chunk);
+          } catch {
+            this.sseClients.delete(client);
+          }
+        }
+      });
+    }
 
     // 认证库：注入了就用注入的（测试），否则读盘自建。
     // `uiToken` 只在自建那条路上起作用——判据只有一份，在 AuthStore 里。
@@ -3708,7 +4122,18 @@ class WebServerImpl implements WebServer {
     }, pollMs);
     this.pumpTimer.unref?.();
     this.heartbeatTimer = setInterval(() => {
-      for (const client of this.sseClients) client.write(': hb\n\n');
+      for (const client of [...this.sseClients]) {
+        try {
+          client.write(': hb\n\n');
+        } catch {
+          this.sseClients.delete(client);
+          try {
+            client.destroy();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
     }, SSE_HEARTBEAT_MS);
     this.heartbeatTimer.unref?.();
   }
@@ -3729,6 +4154,10 @@ class WebServerImpl implements WebServer {
     if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
     this.pumpTimer = null;
     this.heartbeatTimer = null;
+    if (this.unsubscribeLiveStream !== null) {
+      this.unsubscribeLiveStream();
+      this.unsubscribeLiveStream = null;
+    }
     // 扫码会话的定时器随进程一起放掉：它最长挂 3 分钟，服务都关了就没有"再查一次"的意义
     this.qqBind?.cancel();
     this.qqBind = null;
@@ -3842,7 +4271,27 @@ class WebServerImpl implements WebServer {
    * （密码在另一个进程里设上、或凭据文件被重命名做重置）之后，界面没有第二个地方可以复核。
    */
   private async handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    // Host / Origin 守卫：阻断 DNS Rebinding 与恶意跨站网页经浏览器探测/接管本地控制面
+    if (!isAllowedApiHostHeader(req.headers['host'], this.host)) {
+      throw new HttpError(403, 'forbidden-host', '拒绝非本机 Host 请求头（已阻断 DNS Rebinding）');
+    }
+    if (!isAllowedApiOriginHeader(req.headers['origin'], this.host, this.port())) {
+      throw new HttpError(403, 'forbidden-origin', '拒绝跨站 Origin 请求');
+    }
+
     const path = url.pathname;
+    const method = (req.method ?? 'GET').toUpperCase();
+    const isWriteMethod = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+    if (isWriteMethod && path !== '/api/media/upload') {
+      const mediaType = parseMediaType(req.headers['content-type']);
+      if (SIMPLE_CSRF_CONTENT_TYPES.has(mediaType)) {
+        throw new HttpError(
+          415,
+          'unsupported-media-type',
+          `拒绝容易被 CORS 简单请求滥用的 Content-Type（${mediaType}），请使用 application/json`,
+        );
+      }
+    }
 
     /**
      * `GET /api/health`：**不需要任何凭据**的就绪状态读数（2026-10-26 加）。
@@ -3990,11 +4439,20 @@ class WebServerImpl implements WebServer {
       return;
     }
 
-    // 写命令先分流：路径对了但方法不对应该是 405（而不是"未知接口"）——
-    // "这个地址存在，但不是 GET"与"没这个地址"是两件事
+    // 写命令先分流：核心命令严格仅接受 POST；未在核心命令表中登记的命令允许查插件声明式命令表（支持 POST / DELETE）
     if (path.startsWith('/api/commands/')) {
+      const cmdName = path.slice('/api/commands/'.length);
+      const isCoreCommand = CONFIRM_PHRASES[cmdName] !== undefined || UNIMPLEMENTED_COMMANDS[cmdName] !== undefined;
+      if (isCoreCommand) {
+        if (req.method !== 'POST') throw new HttpError(405, 'method-not-allowed', '写命令只接受 POST');
+        await this.runCommand(cmdName, req, res);
+        return;
+      }
+      if (await this.tryPluginCommand(cmdName, req, res)) {
+        return;
+      }
       if (req.method !== 'POST') throw new HttpError(405, 'method-not-allowed', '写命令只接受 POST');
-      await this.runCommand(path.slice('/api/commands/'.length), req, res);
+      await this.runCommand(cmdName, req, res);
       return;
     }
 
@@ -4030,6 +4488,22 @@ class WebServerImpl implements WebServer {
         );
       }
       await this.runCommand('skill-remove', req, res);
+      return;
+    }
+
+    if (path === '/api/media/upload') {
+      if (req.method !== 'POST') {
+        throw new HttpError(405, 'method-not-allowed', '媒体上传只接受 POST /api/media/upload');
+      }
+      const uploadResult = await handleMediaUploadRequest(req, { dataDir: this.deps.dataDir });
+      if (uploadResult.ok) {
+        sendJson(res, uploadResult.status, uploadResult.attachment);
+      } else {
+        if (uploadResult.status === 413 || uploadResult.status === 408) {
+          res.setHeader('connection', 'close');
+        }
+        sendError(res, uploadResult.status, uploadResult.code, uploadResult.message);
+      }
       return;
     }
 
@@ -4105,11 +4579,63 @@ class WebServerImpl implements WebServer {
           sendJson(res, result.status, result.body);
           return;
         }
+        case '/api/plugins/routes': {
+          const table = this.deps.pluginRoutes?.() ?? PluginRouteTable.empty();
+          const result = listPluginRoutes(table);
+          sendJson(res, result.status, result.body);
+          return;
+        }
+        case '/api/subagents/profiles': {
+          const registry = this.deps.subagents;
+          if (registry === undefined) {
+            sendJson(res, 200, { enabled: false, items: [] });
+            return;
+          }
+          sendJson(res, 200, registry.listProfiles());
+          return;
+        }
+        case '/api/subagents': {
+          const registry = this.deps.subagents;
+          if (registry === undefined) {
+            sendJson(res, 200, { enabled: false, items: [] });
+            return;
+          }
+          const includeArchivedRaw = url.searchParams.get('includeArchived');
+          const includeArchived = includeArchivedRaw === 'true' || includeArchivedRaw === '1';
+          sendJson(res, 200, registry.list({ includeArchived }));
+          return;
+        }
+        case '/api/ingress-sources': {
+          const store = this.deps.ingressSources;
+          sendJson(res, 200, { items: store === undefined ? [] : store.list() });
+          return;
+        }
+        case '/api/engine': {
+          if (this.deps.engineController !== undefined) {
+            sendJson(res, 200, this.deps.engineController.status());
+            return;
+          }
+          const mode = this.deps.config.engine?.mode ?? 'native';
+          sendJson(res, 200, {
+            mode,
+            desiredMode: mode,
+            phase: 'idle',
+            pendingSwitch: false,
+            activeTurn: false,
+            nativeReady: true,
+            heavyModel: mode === 'agy' ? (this.deps.config.engine?.agy?.heavyModel ?? '') : this.deps.config.models.heavy.model,
+            lightModel: mode === 'agy' ? (this.deps.config.engine?.agy?.lightModel ?? '') : this.deps.config.models.light.model,
+            ...(mode === 'agy' ? { driver: this.deps.config.engine?.agy?.driver ?? 'cli' } : {}),
+            lastError: null,
+          });
+          return;
+        }
         case '/api/projection':
           sendJson(res, 200, this.deps.projection);
           return;
         case '/api/stats/dashboard': {
           const events = await this.recent.sync();
+          const engineStatus = this.deps.engineController?.status();
           sendJson(res, 200, buildDashboard({
             projection: this.deps.projection,
             events,
@@ -4118,6 +4644,7 @@ class WebServerImpl implements WebServer {
             // 数据目录（**不是** `<dataDir>/grants`）：拼路径那一层在 `listGrants` 里
             // （双重拼接的坑见 `buildDashboard` 的 `dataDir` 注释）
             dataDir: this.deps.dataDir,
+            ...(engineStatus === undefined ? {} : { engine: engineStatus }),
           }));
           return;
         }
@@ -4193,7 +4720,10 @@ class WebServerImpl implements WebServer {
            * "刚保存完回读"那一刻退回无边界状态。**只加这一个顶层键**，不动任何已有字段的
            * 形状——`$` 前缀留给元信息，所以它用一个普通名。
            */
-          const bounds = { compactionThreshold: compactionThresholdBounds() };
+          const bounds = {
+            compactionThreshold: compactionThresholdBounds(),
+            channelDebounce: CHANNEL_DEBOUNCE_BOUNDS,
+          };
           if (url.searchParams.get('source') !== 'saved') {
             sendJson(res, 200, { ...this.deps.config, bounds });
             return;
@@ -4201,7 +4731,7 @@ class WebServerImpl implements WebServer {
           const saved = this.readSavedConfig();
           res.setHeader('x-config-source', saved.source);
           const pending = saved.source === 'saved'
-            ? diffConfigFields(this.deps.config, saved.config)
+            ? diffConfigFields(this.deps.config, saved.config).filter((field) => !isControlledHotField(field))
             : [];
           sendJson(res, 200, {
             ...saved.config,
@@ -4377,9 +4907,32 @@ class WebServerImpl implements WebServer {
           });
           return;
         }
-        default:
+        default: {
+          if (path.startsWith('/api/subagents/')) {
+            const agentId = decodeURIComponent(path.slice('/api/subagents/'.length)).trim();
+            if (agentId !== '' && !agentId.includes('/')) {
+              const registry = this.deps.subagents;
+              if (registry === undefined) {
+                throw notFound(`子代理不存在：${agentId}`, 'subagent-not-found');
+              }
+              const detail = registry.getDetail(agentId);
+              if (!detail.ok) {
+                throw new HttpError(detail.status, detail.code, detail.message);
+              }
+              sendJson(res, 200, detail.detail);
+              return;
+            }
+          }
+          if (await this.tryPluginCoreRoute(req, res, url)) {
+            return;
+          }
           throw notFound(`未知接口：GET ${path}`, 'unknown-endpoint');
+        }
       }
+    }
+
+    if (await this.tryPluginCoreRoute(req, res, url)) {
+      return;
     }
 
     throw notFound(`未知接口：${req.method ?? '?'} ${path}`, 'unknown-endpoint');
@@ -4596,13 +5149,29 @@ class WebServerImpl implements WebServer {
     }
     const root = resolve(this.deps.dataDir, 'media');
     const file = resolve(root, rel);
-    if (file !== root && !file.startsWith(root + sep)) {
+    const lexRel = relative(root, file);
+    if (lexRel === '' || isAbsolute(lexRel) || lexRel === '..' || lexRel.startsWith(`..${sep}`)) {
       throw new HttpError(403, 'media-outside-root', '媒体路径越界');
+    }
+    // 区分“不存在 404”与“符号链接/联接点越界 403”
+    let hasEntry = false;
+    try {
+      lstatSync(file);
+      hasEntry = true;
+    } catch {
+      hasEntry = false;
+    }
+    if (!hasEntry) {
+      throw new HttpError(404, 'media-not-found', '没有这个媒体文件');
+    }
+    const realFile = resolvePathInsideRealRoot(root, file, false);
+    if (realFile === null) {
+      throw new HttpError(403, 'media-outside-root', '媒体真实路径越界（拒绝符号链接逃逸）');
     }
     let size = 0;
     let mtime = new Date(0);
     try {
-      const info = statSync(file);
+      const info = statSync(realFile);
       if (!info.isFile()) throw new Error('not a file');
       size = info.size;
       mtime = info.mtime;
@@ -4612,7 +5181,9 @@ class WebServerImpl implements WebServer {
     if (size > MEDIA_MAX_BYTES) {
       throw new HttpError(413, 'media-too-large', `媒体文件超过 ${Math.floor(MEDIA_MAX_BYTES / 1024 / 1024)}MB`);
     }
-    const type = MEDIA_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream';
+    const ext = extname(realFile).toLowerCase();
+    const isSvg = ext === '.svg' || ext === '.svgz';
+    const type = isSvg ? 'application/octet-stream' : (MEDIA_TYPES[ext] ?? 'application/octet-stream');
     const etag = `"${size.toString(16)}-${Math.trunc(mtime.getTime()).toString(16)}"`;
     const isContentAddressed = rel.startsWith('stickers/') || rel.startsWith('plugins/') || rel.startsWith('plugin/');
     const cacheControl = isContentAddressed ? 'private, max-age=86400, immutable' : 'private, max-age=300';
@@ -4626,24 +5197,29 @@ class WebServerImpl implements WebServer {
       res.end();
       return;
     }
-    res.writeHead(200, {
+    const headers: Record<string, string> = {
       'content-type': type,
       'content-length': String(size),
       'cache-control': cacheControl,
       etag,
       'last-modified': mtime.toUTCString(),
       'x-content-type-options': 'nosniff',
-    });
+      'content-security-policy': MEDIA_SANDBOX_CSP,
+    };
+    if (isSvg || type === 'application/octet-stream') {
+      headers['content-disposition'] = `attachment; filename="${safeAttachmentFilename(basename(realFile))}"`;
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') {
       res.end();
       return;
     }
-    res.end(readFileSync(file));
+    res.end(readFileSync(realFile));
   }
 
   private async handlePluginApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
-    if (req.method !== 'GET' && req.method !== 'POST') {
-      throw new HttpError(405, 'method-not-allowed', '插件视图只接受 GET，操作只接受 POST');
+    if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'PATCH' && req.method !== 'DELETE') {
+      throw new HttpError(405, 'method-not-allowed', '插件视图只接受 GET/POST/PATCH/DELETE');
     }
     const handler = this.deps.pluginApi;
     if (handler === undefined) {
@@ -4657,7 +5233,7 @@ class WebServerImpl implements WebServer {
     }
     const suffix = slash < 0 ? '' : rest.slice(slash + 1);
     let body: JsonValue | undefined;
-    if (req.method === 'POST') {
+    if (req.method === 'POST' || req.method === 'PATCH' || req.method === 'DELETE') {
       const read = await readBody(req, DEFAULT_BODY_LIMIT_BYTES);
       if (!read.ok) {
         throw new HttpError(read.code === 'payload-too-large' ? 413 : 400, read.code, read.message);
@@ -4679,6 +5255,243 @@ class WebServerImpl implements WebServer {
       console.log(`[视图] ${pluginId}/${suffix || 'root'} ${req.method} → 失败：${reason}`);
       throw error;
     }
+  }
+
+  private async tryPluginCoreRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    const table = this.deps.pluginRoutes?.();
+    if (table === undefined) return false;
+    const rawMethod = (req.method ?? 'GET').toUpperCase();
+    const matched = table.matchRoute(url.pathname, rawMethod);
+    if (matched.kind === 'none') return false;
+    if (matched.kind === 'method-not-allowed') {
+      res.setHeader('allow', matched.allowed.join(', '));
+      throw new HttpError(405, 'method-not-allowed', `路径 ${url.pathname} 不允许方法 ${rawMethod}`);
+    }
+
+    const entry = matched.entry;
+    const method = rawMethod as PluginHttpMethod;
+    const supervisor = this.deps.adapterSupervisor;
+    if (supervisor === undefined) {
+      throw new HttpError(503, 'plugin-adapter-unavailable', `插件 ${entry.pluginId} 适配进程未就绪`);
+    }
+
+    const requiredPhrase = requiredConfirmPhrase(entry, method);
+    const confirmCheck = checkConfirmHeader(requiredPhrase, req.headers['x-confirm']);
+    if (!confirmCheck.ok) {
+      throw badRequest(confirmCheck.message, confirmCheck.code);
+    }
+
+    const contentLengthHeader = req.headers['content-length'];
+    const declaredLength = typeof contentLengthHeader === 'string' && contentLengthHeader.trim() !== ''
+      ? Number.parseInt(contentLengthHeader, 10)
+      : 0;
+    if (Number.isFinite(declaredLength) && declaredLength > 0) {
+      const sizeCheck = checkBodySizeLimit(declaredLength, entry.maxBodyBytes);
+      if (!sizeCheck.ok) {
+        await drainRequestStream(req);
+        throw new HttpError(413, sizeCheck.code, sizeCheck.message);
+      }
+    }
+
+    let rawBody: Buffer | undefined;
+    if (method === 'POST' || method === 'PATCH' || method === 'DELETE') {
+      const readRes = await readRawBodyBytes(req, entry.maxBodyBytes);
+      if (!readRes.ok) {
+        throw new HttpError(413, 'payload-too-large', `请求体超过 ${entry.maxBodyBytes} 字节上限`);
+      }
+      if (readRes.bytes.byteLength > 0) {
+        rawBody = readRes.bytes;
+      }
+    }
+
+    const query: Record<string, string | string[]> = {};
+    for (const [k, v] of url.searchParams.entries()) {
+      const existing = query[k];
+      if (existing === undefined) query[k] = v;
+      else if (Array.isArray(existing)) existing.push(v);
+      else query[k] = [existing, v];
+    }
+
+    const headers = stripSensitiveHeaders(req.headers);
+    const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+    const isJsonContent = contentType === '' || contentType.toLowerCase().includes('application/json');
+    let parsedJsonBody: unknown = undefined;
+    let passRawBody: Buffer | undefined = undefined;
+    if (rawBody !== undefined) {
+      if (entry.bodyKind === 'json' || (entry.bodyKind === 'any' && isJsonContent)) {
+        try {
+          parsedJsonBody = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          if (entry.bodyKind === 'json') {
+            throw badRequest('请求体不是合法 JSON', 'bad-json');
+          }
+          passRawBody = rawBody;
+        }
+      } else {
+        passRawBody = rawBody;
+      }
+    }
+
+    let response;
+    try {
+      response = await supervisor.handleHttp(
+        entry.pluginId,
+        {
+          method,
+          path: url.pathname,
+          route: entry.path,
+          relativePath: matched.relativePath,
+          query,
+          headers,
+          ...(contentType !== '' ? { contentType } : {}),
+          ...(parsedJsonBody !== undefined ? { body: parsedJsonBody } : {}),
+        },
+        ...(passRawBody !== undefined ? [{ rawBody: passRawBody }] : []),
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new HttpError(502, 'plugin-route-error', `插件路由调用失败（${entry.pluginId}）：${message}`);
+    }
+
+    this.sendAdapterHttpResponse(res, entry.pluginId, response);
+    return true;
+  }
+
+  private async tryPluginCommand(
+    command: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<boolean> {
+    const table = this.deps.pluginRoutes?.();
+    if (table === undefined) return false;
+    const rawMethod = (req.method ?? 'POST').toUpperCase();
+    const matched = table.matchCommand(command, rawMethod);
+    if (matched.kind === 'none') return false;
+    if (matched.kind === 'method-not-allowed') {
+      res.setHeader('allow', matched.allowed.join(', '));
+      throw new HttpError(405, 'method-not-allowed', `插件命令 ${command} 只接受 ${matched.allowed.join(', ')}`);
+    }
+
+    const entry = matched.entry;
+    const supervisor = this.deps.adapterSupervisor;
+    if (supervisor === undefined) {
+      throw new HttpError(503, 'plugin-adapter-unavailable', `插件 ${entry.pluginId} 适配进程未就绪`);
+    }
+    const confirmCheck = checkConfirmHeader(entry.confirm, req.headers['x-confirm']);
+    if (!confirmCheck.ok) {
+      throw badRequest(confirmCheck.message, confirmCheck.code);
+    }
+
+    const body = await readBody(req, DEFAULT_BODY_LIMIT_BYTES);
+    if (!body.ok) {
+      sendError(res, body.code === 'payload-too-large' ? 413 : 400, body.code, body.message);
+      return true;
+    }
+    const payload = parseJsonObject(body.text);
+
+    let response;
+    try {
+      response = await supervisor.runCommand(entry.pluginId, {
+        command: entry.name,
+        method: entry.method,
+        payload,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new HttpError(502, 'plugin-command-error', `插件命令调用失败（${entry.pluginId}/${entry.name}）：${message}`);
+    }
+
+    this.sendAdapterHttpResponse(res, entry.pluginId, response);
+    return true;
+  }
+
+  private sendAdapterHttpResponse(
+    res: ServerResponse,
+    pluginId: string,
+    response: import('../adapter/supervisor.js').AdapterHttpResponse,
+  ): void {
+    const safeHeaders = sanitizePluginResponseHeaders(response.headers);
+    if (response.kind === 'file') {
+      let resolvedFile: string;
+      try {
+        resolvedFile = resolvePluginResponseFilePath(
+          response.filePath,
+          { dataDir: this.deps.dataDir, pluginId },
+        );
+      } catch (error) {
+        if (error instanceof PluginFileSandboxError) {
+          throw new HttpError(403, 'plugin-file-outside-sandbox', error.message);
+        }
+        throw new HttpError(500, 'plugin-file-error', error instanceof Error ? error.message : String(error));
+      }
+      let fileSize: number;
+      try {
+        const info = statSync(resolvedFile);
+        if (!info.isFile()) {
+          throw notFound('插件返回的路径不是普通文件', 'plugin-file-not-found');
+        }
+        fileSize = info.size;
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw notFound('插件返回的文件不存在或不可读', 'plugin-file-not-found');
+      }
+      if (fileSize > MEDIA_MAX_BYTES) {
+        throw new HttpError(
+          413,
+          'plugin-file-too-large',
+          `插件返回的文件超过 ${Math.floor(MEDIA_MAX_BYTES / 1024 / 1024)}MB`,
+        );
+      }
+      let bytes: Buffer;
+      try {
+        bytes = readFileSync(resolvedFile);
+      } catch {
+        throw notFound('插件返回的文件不存在或不可读', 'plugin-file-not-found');
+      }
+      const fileExt = extname(resolvedFile).toLowerCase();
+      const rawContentType = response.contentType
+        ?? safeHeaders['content-type']
+        ?? MEDIA_TYPES[fileExt]
+        ?? 'application/octet-stream';
+      const isSvgResponse = fileExt === '.svg' || fileExt === '.svgz' || rawContentType.toLowerCase().includes('svg');
+      const contentType = isSvgResponse ? 'application/octet-stream' : rawContentType;
+      res.writeHead(response.status, {
+        ...safeHeaders,
+        'content-type': contentType,
+        'content-length': String(bytes.byteLength),
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': MEDIA_SANDBOX_CSP,
+        ...(isSvgResponse
+          ? { 'content-disposition': `attachment; filename="${safeAttachmentFilename(basename(resolvedFile))}"` }
+          : {}),
+      });
+      res.end(bytes);
+      return;
+    }
+    if (response.kind === 'binary') {
+      const bytes = Buffer.from(response.bodyBase64, 'base64');
+      res.writeHead(response.status, {
+        ...safeHeaders,
+        'content-type': response.contentType || safeHeaders['content-type'] || 'application/octet-stream',
+        'content-length': String(bytes.byteLength),
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(bytes);
+      return;
+    }
+    const payload = Buffer.from(JSON.stringify(response.body), 'utf8');
+    res.writeHead(response.status, {
+      ...safeHeaders,
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(payload.byteLength),
+      'cache-control': safeHeaders['cache-control'] ?? 'no-store',
+      'x-content-type-options': 'nosniff',
+    });
+    res.end(payload);
   }
 
   private async handleProtocolSide(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
@@ -5574,6 +6387,22 @@ class WebServerImpl implements WebServer {
     if (req.method !== 'POST') {
       throw new HttpError(405, 'method-not-allowed', `认证端点只接受 POST：${path}`);
     }
+    const contentType = parseMediaType(req.headers['content-type']);
+    if (path === '/api/auth/setup' || path === '/api/auth/login') {
+      if (contentType !== 'application/json') {
+        throw new HttpError(
+          415,
+          'unsupported-media-type',
+          `认证接口 ${path} 必须声明 Content-Type: application/json`,
+        );
+      }
+    } else if (contentType !== '' && contentType !== 'application/json') {
+      throw new HttpError(
+        415,
+        'unsupported-media-type',
+        `认证接口 ${path} 仅接受 Content-Type: application/json`,
+      );
+    }
     const body = await readBody(req, DEFAULT_BODY_LIMIT_BYTES);
     if (!body.ok) {
       sendError(res, body.code === 'payload-too-large' ? 413 : 400, body.code, body.message);
@@ -5742,12 +6571,15 @@ class WebServerImpl implements WebServer {
     }
 
     const provided = bearerOf(req) ?? '';
-    const verdict = this.webhookSecret.authenticate(provided);
-    if (!verdict.ok) {
-      this.noteWebhookRejected(req, verdict.reason, provided);
-      const failure = this.webhookAuthError(verdict.reason, provided);
-      this.sendAuthError(res, 401, failure.code, failure.message);
-      return;
+    const matchedIngress = this.deps.ingressSources?.authenticate(provided) ?? null;
+    if (matchedIngress === null) {
+      const verdict = this.webhookSecret.authenticate(provided);
+      if (!verdict.ok) {
+        this.noteWebhookRejected(req, verdict.reason, provided);
+        const failure = this.webhookAuthError(verdict.reason, provided);
+        this.sendAuthError(res, 401, failure.code, failure.message);
+        return;
+      }
     }
 
     const source = req.socket.remoteAddress ?? 'unknown';
@@ -5782,15 +6614,32 @@ class WebServerImpl implements WebServer {
       ? parsed['dedupeKey']
       : null;
 
+    const ingressFields = matchedIngress === null ? null : ingressFieldsOf(parsed);
+    const shouldWake = matchedIngress === null
+      ? undefined
+      : shouldWakeByPolicy(matchedIngress.wake, ingressFields?.severity);
+
     const event = this.appendSync('wake/webhook', {
       path: url.pathname,
       body: body.text,
       headers,
       // 缺省幂等键 = 内容哈希（design §4.15）：客户端重试与重复通知由此无害
       dedupeKey: explicitKey ?? contentKey('wh', `${url.pathname}\n${body.text}`),
+      ...(matchedIngress === null
+        ? {}
+        : {
+          ingressSourceId: matchedIngress.id,
+          ...ingressFields,
+          wake: shouldWake,
+        }),
     }, 'model');
 
-    sendJson(res, 200, { ok: true, seq: event.seq, type: event.type });
+    sendJson(res, 200, {
+      ok: true,
+      seq: event.seq,
+      type: event.type,
+      ...(matchedIngress === null ? {} : { ingressSourceId: matchedIngress.id, wake: shouldWake }),
+    });
   }
 
   /**
@@ -5906,9 +6755,12 @@ class WebServerImpl implements WebServer {
       case 'plugin-install':
       case 'plugin-confirm':
       case 'plugin-enable':
-      case 'plugin-disable': {
-        const result = await runPluginCommand(command, payload, this.deps.plugins,
-          this.deps.pluginApply === undefined ? {} : { apply: this.deps.pluginApply });
+      case 'plugin-disable':
+      case 'plugin-reload': {
+        const result = await runPluginCommand(command, payload, this.deps.plugins, {
+          ...(this.deps.pluginApply === undefined ? {} : { apply: this.deps.pluginApply }),
+          ...(this.deps.builtinPluginsDir === undefined ? {} : { builtinPluginsDir: this.deps.builtinPluginsDir }),
+        });
         sendJson(res, result.status, result.body);
         return;
       }
@@ -5974,6 +6826,16 @@ class WebServerImpl implements WebServer {
       }
       case 'wake': {
         const note = typeof payload['note'] === 'string' ? payload['note'] : '';
+        let validatedAttachments: import('../log/types.js').ManualAttachment[] | undefined;
+        if (payload['attachments'] !== undefined) {
+          const check = validateManualAttachments(this.deps.dataDir, payload['attachments']);
+          if (!check.ok) {
+            throw badRequest(check.message, check.code);
+          }
+          if (check.attachments.length > 0) {
+            validatedAttachments = check.attachments;
+          }
+        }
         /**
          * ───────── 用户急停（`/stop`）第一步：**当场掐流 + 清队列**（2026-10-16 加）─────────
          *
@@ -5981,23 +6843,22 @@ class WebServerImpl implements WebServer {
          * 与 QQ 单聊入口同一份实现）。是急停就当场动手——"现在停"不能等下一拍
          * （下一拍会被那个长 turn 占着）。返回 null = 不是急停 ⇒ 一个字都不动，照老路走。
          */
-        const stopped = this.deps.ownerStopCommand?.('wake/manual', { note }) ?? null;
+        const stopped = validatedAttachments === undefined
+          ? (this.deps.ownerStopCommand?.('wake/manual', { note }) ?? null)
+          : null;
         const explicitKey = typeof payload['dedupeKey'] === 'string' && payload['dedupeKey'] !== ''
           ? payload['dedupeKey']
           : null;
+        const attachDigest = validatedAttachments === undefined
+          ? ''
+          : validatedAttachments.map((a) => a.sha256).join(',');
         const event = this.appendSync('wake/manual', {
           note,
           // 带人唤醒：GUI 聊天框说话的是本机用户，带上他的档案标识，
           // 于是 persona/RELATIONSHIPS/<owner>.md 每轮自动注入（persona.md §3）
           person: ownerPersonOf(this.deps.config),
-          // 缺省幂等键 = 内容哈希 **+ 时间片**：要挡的是"同一条消息被重复提交"
-          // （连点两下、客户端重试），不是"人隔一会儿又把同一句话说了一遍"。
-          //
-          // 只用内容哈希的后果实测过一次：13:56 与 16:55 都说"呐，弥亚小姐"，
-          // 两个 key 完全一样，后一条被 fold 当重复静默丢弃——表现就是**说话她没反应**，
-          // 而且没有任何日志、没有任何错误，人只能干等。时间片取 5 秒：
-          // 连点落在同一片里，重新开口不会。
-          dedupeKey: explicitKey ?? contentKey('ui-wake', `${Math.floor(this.deps.now().getTime() / 5000)}:${note}`),
+          dedupeKey: explicitKey ?? contentKey('ui-wake', `${Math.floor(this.deps.now().getTime() / 5000)}:${note}:${attachDigest}`),
+          ...(validatedAttachments === undefined ? {} : { attachments: validatedAttachments }),
         }, 'model',
         // 人开口了：她若正在发言，立刻停下没发的那几段（见 WebServerDeps.noteUserSpoke）。
         // 放在这里而不是 handler 末尾：那条"尚未发完"的 speak 正在另一个栈里等着看计数。
@@ -6435,19 +7296,10 @@ class WebServerImpl implements WebServer {
       }
       case 'config-update': {
         const result = await this.applyConfigUpdate(payload, phrases);
-        // 生效那一份**这一刻还没变**：config-update 只写盘，热更由 `ConfigWatcher` 在 600ms
-        // 去抖后接管——今天名单里只有 `mcp.servers`，写它才会就地生效；名单外的字段要重启
-        // （口径的唯一出处：`config/watcher.ts` 的 `HOT_RELOAD_FIELDS` / `HOT_RELOAD_POLICY`）。
-        // 所以事件里记的是**生效配置**的指纹，另加 `requiresRestart: true` 把这层意思说出口。
-        // 过去这里记的是盘上那份的新指纹，于是日志里写着"配置变了"，而进程还在按旧的跑
-        // ——replay 拿它比对时也跟着对不上。
-        // ⚠️ 已知张力（未在本笔处理）：`requiresRestart` 是**硬编码 true**，写 `mcp.servers`
-        // 时 600ms 后其实会热更生效；这一条与 P1-21（config-update 绕过 mcp-save 的短语门）
-        // 是同一处的账，一起判。
         const effectiveHash = configHash(this.deps.config);
         const event = this.appendSync(
           'config/changed',
-          { fields: result.fields, configHash: effectiveHash, requiresRestart: true },
+          { fields: result.fields, configHash: effectiveHash, requiresRestart: result.requiresRestart },
           'internal',
         );
         sendJson(res, 200, {
@@ -6455,7 +7307,7 @@ class WebServerImpl implements WebServer {
           fields: result.fields,
           configHash: effectiveHash,
           savedConfigHash: result.configHash,
-          requiresRestart: true,
+          requiresRestart: result.requiresRestart,
           path: this.configPath,
         });
         return;
@@ -6561,25 +7413,27 @@ class WebServerImpl implements WebServer {
         //     界面按契约带上路径，就是要求连界面一起重启；做不到要说出来
         //     （用户 2026-10-05：「所谓的'重启前后端'也没有重启前端」）。
         const guiRaw = payload['guiExe'];
-        const guiExe = typeof guiRaw === 'string' ? guiRaw.trim() : '';
-        const guiExeExists = guiExe !== '' && existsSync(guiExe);
-        if (guiExe !== '' && !guiExeExists) {
+        const guiCandidate = typeof guiRaw === 'string' ? guiRaw.trim() : '';
+        const guiCheck = validateRestartGuiExe(guiCandidate);
+        if (!guiCheck.ok) {
           this.appendSync(
             'config/changed',
             {
               fields: ['restart'], configHash: 'restart-rejected-bad-gui-exe',
-              guiExe, guiExeExists: false,
+              guiExe: guiCandidate, guiExeExists: guiCheck.exists,
             },
             'internal',
           );
-          this.write(`[重启] 拒绝：请求带了 guiExe=${guiExe}，但盘上没有这个文件——`
+          this.write(`[重启] 拒绝：${guiCheck.reason}——`
             + '界面按契约带路径就是要求连界面一起重启，做不到就不装作做到了。一个进程都没动');
           throw badRequest(
-            `重启请求带了界面路径，但那个文件不存在：${guiExe}。`
+            `${guiCheck.reason}。`
             + '没有重启任何东西（宁可什么都不做，也不把"只重启了后端"说成"重启了前后端"）。',
             'restart-bad-gui-exe',
           );
         }
+        const guiExe = guiCheck.value;
+        const guiExeExists = guiExe !== '';
         const repo = dirname(this.configPath);
         // ── 走哪一条：`restart-chain.ts` 的优先级链（**唯一一处判据**）────────────────
         //
@@ -6792,7 +7646,7 @@ class WebServerImpl implements WebServer {
         //     所以这一档的响应说的是"已发出、结局未确认"，而 `[实例]`/`[结束]` 由拉起器在
         //     服务端退出之后写进同一份留痕（那时没有 HTTP 连接可用了，但**证据还在盘上**）。
         // 等不到就如实说"结局还没确认"（或"没能执行"），而不是编一个"成功"。
-        const { parsed, confirm } = confirmRestart({
+        const { parsed, confirm } = await confirmRestart({
           traceLog, sizeBefore: traceLogAt, guiOnly,
           previousBackendPid,
           // 探回环地址：服务端可能只听 `0.0.0.0` / `::`（那时这两个不是能直接连的地址）。
@@ -6953,6 +7807,86 @@ class WebServerImpl implements WebServer {
           effective: true,
           restartRequired: false,
           bounds: { compactionThreshold: compactionThresholdBounds() },
+        });
+        return;
+      }
+      case 'set-channel-debounce': {
+        validateChannelDebouncePatch(payload);
+        let appliedDebounce: ChannelDebounceConfig | undefined;
+        await this.withConfigDoc(
+          (doc) => {
+            const channels = isRecord(doc['channels']) ? { ...(doc['channels'] as JsonObject) } : {};
+            const debounceDoc = isRecord(channels['debounce']) ? { ...(channels['debounce'] as JsonObject) } : {};
+            for (const key of Object.keys(payload)) {
+              const val = payload[key];
+              if (
+                key === 'groupBaseMs'
+                || key === 'groupExtendMs'
+                || key === 'groupMaxQuietMs'
+                || key === 'groupMaxWaitMs'
+              ) {
+                if (val === null) {
+                  delete debounceDoc[key];
+                } else {
+                  debounceDoc[key] = val as JsonValue;
+                }
+              } else {
+                debounceDoc[key] = val as JsonValue;
+              }
+            }
+            channels['debounce'] = debounceDoc;
+            doc['channels'] = channels;
+            return debounceDoc as JsonValue;
+          },
+          'channels.debounce',
+          (reloaded) => {
+            appliedDebounce = reloaded.channels.debounce;
+            if (typeof payload['enabled'] === 'boolean' && appliedDebounce.enabled !== payload['enabled']) {
+              return 'channels.debounce.enabled 没能原样读回：已回滚';
+            }
+            for (const key of ['baseMs', 'extendMs', 'maxQuietMs', 'maxWaitMs', 'guiBaseMs'] as const) {
+              if (typeof payload[key] === 'number' && appliedDebounce[key] !== payload[key]) {
+                return `channels.debounce.${key} 没能原样读回：已回滚`;
+              }
+            }
+            for (const key of ['groupBaseMs', 'groupExtendMs', 'groupMaxQuietMs', 'groupMaxWaitMs'] as const) {
+              if (payload[key] === null && appliedDebounce[key] !== undefined) {
+                return `channels.debounce.${key} 清除后仍存在：已回滚`;
+              }
+              if (typeof payload[key] === 'number' && appliedDebounce[key] !== payload[key]) {
+                return `channels.debounce.${key} 没能原样读回：已回滚`;
+              }
+            }
+            let readBack: JsonObject | null = null;
+            try {
+              const reparsed: unknown = JSON.parse(readFileSync(this.configPath, 'utf8'));
+              if (isRecord(reparsed)) readBack = reparsed as JsonObject;
+            } catch {
+              readBack = null;
+            }
+            if (readBack === null) return 'config.json 写后回读失败（不是合法 JSON）：已回滚';
+            const channelsBack = isRecord(readBack['channels']) ? readBack['channels'] : null;
+            const debounceBack = channelsBack !== null && isRecord(channelsBack['debounce'])
+              ? channelsBack['debounce']
+              : null;
+            if (debounceBack === null) return 'channels.debounce 写后回读缺失：已回滚';
+            for (const key of ['groupBaseMs', 'groupExtendMs', 'groupMaxQuietMs', 'groupMaxWaitMs'] as const) {
+              if (payload[key] === null && Object.hasOwn(debounceBack, key)) {
+                return `channels.debounce.${key} 清除失败（盘上仍残留）：已回滚`;
+              }
+            }
+            return null;
+          },
+        );
+        const applied = appliedDebounce ?? this.deps.config.channels.debounce;
+        syncChannelDebounceInPlace(this.deps.config.channels.debounce, applied);
+        this.deps.onChannelDebounce?.(applied);
+        sendJson(res, 200, {
+          ok: true,
+          debounce: applied,
+          effective: this.deps.onChannelDebounce !== undefined,
+          restartRequired: this.deps.onChannelDebounce === undefined,
+          bounds: { channelDebounce: CHANNEL_DEBOUNCE_BOUNDS },
         });
         return;
       }
@@ -7995,6 +8929,164 @@ class WebServerImpl implements WebServer {
         sendJson(res, 200, { ok: true, seq, type: 'timer/cancelled', timerId });
         return;
       }
+      case 'stop': {
+        const result = this.deps.ownerStopDirect?.('Web 控制面', '/stop')
+          ?? this.deps.ownerStopCommand?.('wake/manual', { note: '/stop' })
+          ?? {
+            outcome: 'idle' as const,
+            receipt: '当前没有正在执行的轮次，也无需清理排队输入。',
+            seq: 0,
+            turnStopped: false,
+            cleared: 0,
+          };
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+      case 'fail-probe': {
+        if (this.deps.probeFailPause === undefined) {
+          throw new HttpError(501, 'fail-probe-unavailable', '当前实例未装配失败刹车试探控制器');
+        }
+        const result = this.deps.probeFailPause();
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+      case 'engine-switch': {
+        const controller = this.deps.engineController;
+        if (controller === undefined) {
+          throw new HttpError(501, 'engine-switch-unavailable', '当前实例未装配双引擎热切控制器');
+        }
+        const rawMode = payload['mode'];
+        if (rawMode !== 'native' && rawMode !== 'agy') {
+          throw badRequest('mode 只能是 native 或 agy', 'engine-invalid-mode');
+        }
+        const persist = typeof payload['persist'] === 'boolean' ? payload['persist'] : true;
+        const reason = typeof payload['reason'] === 'string' && payload['reason'].trim() !== ''
+          ? payload['reason'].trim()
+          : 'web-command';
+        try {
+          const switched = await controller.switchMode({ mode: rawMode, persist, reason });
+          sendJson(res, 200, switched);
+          return;
+        } catch (error) {
+          if (error instanceof EngineSwitchError) {
+            throw new HttpError(error.httpStatus, error.code, error.message);
+          }
+          throw error;
+        }
+      }
+      case 'subagent-cancel': {
+        const registry = this.deps.subagents;
+        if (registry === undefined) throw badRequest('子代理功能当前未启用', 'subagents-disabled');
+        const agentId = typeof payload['agentId'] === 'string' ? payload['agentId'].trim() : '';
+        if (agentId === '') throw badRequest('缺少 agentId');
+        const reason = typeof payload['reason'] === 'string' ? payload['reason'] : undefined;
+        const result = registry.cancel(agentId, {
+          by: 'web',
+          ...(reason === undefined ? {} : { reason }),
+        });
+        if (!result.ok) throw new HttpError(result.status, result.code, result.message);
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'subagent-message': {
+        const registry = this.deps.subagents;
+        if (registry === undefined) throw badRequest('子代理功能当前未启用', 'subagents-disabled');
+        const agentId = typeof payload['agentId'] === 'string' ? payload['agentId'].trim() : '';
+        if (agentId === '') throw badRequest('缺少 agentId');
+        const messageText = payload['message'] !== undefined ? payload['message'] : payload['text'];
+        const result = registry.message(agentId, messageText, { by: 'web' });
+        if (!result.ok) throw new HttpError(result.status, result.code, result.message);
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'subagent-resume': {
+        const registry = this.deps.subagents;
+        if (registry === undefined) throw badRequest('子代理功能当前未启用', 'subagents-disabled');
+        const agentId = typeof payload['agentId'] === 'string' ? payload['agentId'].trim() : '';
+        if (agentId === '') throw badRequest('缺少 agentId');
+        const prompt = typeof payload['prompt'] === 'string' ? payload['prompt'] : undefined;
+        const result = await registry.resume(agentId, {
+          by: 'web',
+          ...(prompt === undefined ? {} : { prompt }),
+        });
+        if (!result.ok) throw new HttpError(result.status, result.code, result.message);
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'subagent-install':
+      case 'subagent-profile-install': {
+        const registry = this.deps.subagents;
+        if (registry === undefined) throw badRequest('子代理功能当前未启用', 'subagents-disabled');
+        const profileId = typeof payload['profileId'] === 'string' ? payload['profileId'].trim() : '';
+        if (profileId === '') throw badRequest('缺少 profileId');
+        const result = registry.installProfile(profileId);
+        if (!result.ok) throw new HttpError(result.status, result.code, result.message);
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'subagent-verify':
+      case 'subagent-profile-verify': {
+        const registry = this.deps.subagents;
+        if (registry === undefined) throw badRequest('子代理功能当前未启用', 'subagents-disabled');
+        const profileId = typeof payload['profileId'] === 'string' ? payload['profileId'].trim() : '';
+        if (profileId === '') throw badRequest('缺少 profileId');
+        const result = registry.verifyProfile(profileId);
+        if (!result.ok) throw new HttpError(result.status, result.code, result.message);
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'ingress-source-create': {
+        const store = this.deps.ingressSources;
+        if (store === undefined) throw new HttpError(501, 'ingress-unavailable', '未装配外部来源注册表');
+        const name = typeof payload['name'] === 'string' ? payload['name'] : '';
+        const wake = payload['wake'] as IngressWakePolicy | undefined;
+        const result = store.create({ name, ...(wake === undefined ? {} : { wake }) });
+        if (!result.ok) {
+          throw new HttpError(result.code === 'write-failed' ? 500 : 400, result.code, result.message);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'ingress-source-rotate': {
+        const store = this.deps.ingressSources;
+        if (store === undefined) throw new HttpError(501, 'ingress-unavailable', '未装配外部来源注册表');
+        const id = typeof payload['id'] === 'string' ? payload['id'].trim() : '';
+        if (id === '') throw badRequest('缺少 id');
+        const result = store.rotate(id);
+        if (!result.ok) {
+          const status = result.code === 'not-found' ? 404 : (result.code === 'write-failed' ? 500 : 400);
+          throw new HttpError(status, result.code, result.message);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'ingress-source-toggle': {
+        const store = this.deps.ingressSources;
+        if (store === undefined) throw new HttpError(501, 'ingress-unavailable', '未装配外部来源注册表');
+        const id = typeof payload['id'] === 'string' ? payload['id'].trim() : '';
+        if (id === '') throw badRequest('缺少 id');
+        const enabled = typeof payload['enabled'] === 'boolean' ? payload['enabled'] : undefined;
+        const result = store.toggle(id, enabled);
+        if (!result.ok) {
+          const status = result.code === 'not-found' ? 404 : (result.code === 'write-failed' ? 500 : 400);
+          throw new HttpError(status, result.code, result.message);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+      case 'ingress-source-delete': {
+        const store = this.deps.ingressSources;
+        if (store === undefined) throw new HttpError(501, 'ingress-unavailable', '未装配外部来源注册表');
+        const id = typeof payload['id'] === 'string' ? payload['id'].trim() : '';
+        if (id === '') throw badRequest('缺少 id');
+        const result = store.delete(id);
+        if (!result.ok) {
+          const status = result.code === 'not-found' ? 404 : (result.code === 'write-failed' ? 500 : 400);
+          throw new HttpError(status, result.code, result.message);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
       default:
         // CONFIRM_PHRASES 里登记过但这里没实现：显式报错，不做"尽力而为"
         throw new HttpError(501, 'not-implemented', `命令 ${command} 已登记但尚未实现`);
@@ -8010,10 +9102,156 @@ class WebServerImpl implements WebServer {
    *      下一次启动就是"起不来"，而此刻人还在看着界面；
    *   ③ `schemaVersion` 由迁移链管理，任何来自界面的修改一律拒绝。
    */
+  /**
+   * 将已插件化的配置字段（`stickers.*` / `affect.*`）转发到对应插件的实时设置路由，
+   * 避免写入 `config.json` 后因 `config.ts` 不含这两段而触发回读对拍报错。
+   */
+  private async applyPluginSettingsUpdate(
+    stickerEntries: ReadonlyArray<readonly [string, unknown]>,
+    affectEntries: ReadonlyArray<readonly [string, unknown]>,
+  ): Promise<string[]> {
+    const appliedFields: string[] = [];
+    const supervisor = this.deps.adapterSupervisor;
+
+    if (stickerEntries.length > 0) {
+      if (supervisor === undefined) {
+        throw new HttpError(503, 'plugin-adapter-unavailable', '表情包插件适配进程未就绪，无法保存设置');
+      }
+      const patch: Record<string, unknown> = {};
+      const groups: Record<string, boolean> = {};
+      let hasGroups = false;
+      for (const [path, raw] of stickerEntries) {
+        const sub = path.slice('stickers.'.length);
+        switch (sub) {
+          case 'enabled':
+            if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+            patch['enabled'] = raw;
+            break;
+          case 'harvest.enabled':
+          case 'harvestEnabled':
+          case 'autoSteal':
+            if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+            patch['harvestEnabled'] = raw;
+            patch['autoSteal'] = raw;
+            break;
+          case 'tagging.enabled':
+          case 'taggingEnabled':
+            if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+            patch['taggingEnabled'] = raw;
+            break;
+          case 'harvest.probability':
+          case 'harvestProbability': {
+            const num = Number(raw);
+            if (!Number.isFinite(num) || num < 0 || num > 1) throw badRequest(`${path} 必须是 0~1 之间的数字`);
+            patch['harvestProbability'] = num;
+            break;
+          }
+          case 'activeProbability': {
+            const num = Number(raw);
+            if (!Number.isFinite(num) || num < 0 || num > 1) throw badRequest(`${path} 必须是 0~1 之间的数字`);
+            patch['activeProbability'] = num;
+            break;
+          }
+          case 'passiveProbability': {
+            const num = Number(raw);
+            if (!Number.isFinite(num) || num < 0 || num > 1) throw badRequest(`${path} 必须是 0~1 之间的数字`);
+            patch['passiveProbability'] = num;
+            break;
+          }
+          case 'cooldownSeconds':
+          case 'cooldownSec': {
+            const num = Number(raw);
+            if (!Number.isFinite(num) || num < 0 || num > 3600) throw badRequest(`${path} 必须是 0~3600 之间的秒数`);
+            patch['cooldownSeconds'] = Math.round(num);
+            patch['cooldownSec'] = Math.round(num);
+            break;
+          }
+          case 'onlyStickerTagged':
+            if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+            patch['onlyStickerTagged'] = raw;
+            break;
+          case 'autoApproveOwner':
+            if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+            patch['autoApproveOwner'] = raw;
+            break;
+          default:
+            if (sub.startsWith('groups.') && sub.length > 'groups.'.length) {
+              if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+              groups[sub.slice('groups.'.length)] = raw;
+              hasGroups = true;
+            } else {
+              throw badRequest(`不支持的表情包插件设置字段：${path}`, 'unknown-plugin-setting');
+            }
+        }
+        appliedFields.push(path);
+      }
+      if (hasGroups) patch['groups'] = groups;
+      let res;
+      try {
+        res = await supervisor.handleHttp('linre-stickers', {
+          method: 'PATCH',
+          path: '/api/stickers/settings',
+          route: '/api/stickers/settings',
+          relativePath: '',
+          query: {},
+          headers: {},
+          body: patch,
+        });
+      } catch (err) {
+        throw new HttpError(502, 'plugin-route-error', `保存表情包插件设置失败：${describeError(err)}`);
+      }
+      if (res.status >= 400) {
+        const msg = res.kind === 'json' && isRecord(res.body) && typeof res.body['error'] === 'string'
+          ? res.body['error']
+          : `状态码 ${res.status}`;
+        throw new HttpError(res.status, 'plugin-setting-rejected', `保存表情包插件设置失败：${msg}`);
+      }
+    }
+
+    if (affectEntries.length > 0) {
+      if (supervisor === undefined) {
+        throw new HttpError(503, 'plugin-adapter-unavailable', '情绪插件适配进程未就绪，无法保存设置');
+      }
+      const patch: Record<string, unknown> = {};
+      for (const [path, raw] of affectEntries) {
+        const sub = path.slice('affect.'.length);
+        if (sub === 'enabled' || sub === 'evaluatorEnabled') {
+          if (typeof raw !== 'boolean') throw badRequest(`${path} 必须是布尔值`);
+          patch[sub] = raw;
+        } else {
+          throw badRequest(`不支持的情绪插件设置字段：${path}`, 'unknown-plugin-setting');
+        }
+        appliedFields.push(path);
+      }
+      let res;
+      try {
+        res = await supervisor.handleHttp('linre-affect', {
+          method: 'PATCH',
+          path: '/api/affect/settings',
+          route: '/api/affect/settings',
+          relativePath: '',
+          query: {},
+          headers: {},
+          body: patch,
+        });
+      } catch (err) {
+        throw new HttpError(502, 'plugin-route-error', `保存情绪插件设置失败：${describeError(err)}`);
+      }
+      if (res.status >= 400) {
+        const msg = res.kind === 'json' && isRecord(res.body) && typeof res.body['error'] === 'string'
+          ? res.body['error']
+          : `状态码 ${res.status}`;
+        throw new HttpError(res.status, 'plugin-setting-rejected', `保存情绪插件设置失败：${msg}`);
+      }
+    }
+
+    return appliedFields;
+  }
+
   private async applyConfigUpdate(
     payload: Record<string, unknown>,
     phrases: readonly string[],
-  ): Promise<{ fields: string[]; configHash: string }> {
+  ): Promise<{ fields: string[]; configHash: string; requiresRestart: boolean }> {
     const rawFields = payload['fields'];
     if (!isRecord(rawFields) || Object.keys(rawFields).length === 0) {
       throw badRequest('缺少 fields（形如 {"budget.softRatio": 0.8} 或 {"budget":{"softRatio":0.8}}）');
@@ -8024,6 +9262,9 @@ class WebServerImpl implements WebServer {
     const flat: Array<[string, unknown]> = [];
     const collectFields = (input: Record<string, unknown>, prefix: string): void => {
       for (const [key, value] of Object.entries(input)) {
+        if (FORBIDDEN_JSON_KEYS.has(key)) {
+          throw badRequest(`配置路径禁止包含保留原型键：${prefix === '' ? key : `${prefix}.${key}`}`, 'forbidden-key');
+        }
         const path = prefix === '' ? key : `${prefix}.${key}`;
         if (isRecord(value)) collectFields(value, path);
         else flat.push([path, value]);
@@ -8031,16 +9272,29 @@ class WebServerImpl implements WebServer {
     };
     collectFields(rawFields, '');
 
-    for (const [path] of flat) {
-      if (path.split('.').some((part) => part.startsWith('$'))) {
+    const stickerEntries: Array<[string, unknown]> = [];
+    const affectEntries: Array<[string, unknown]> = [];
+    const coreFlat: Array<[string, unknown]> = [];
+    for (const entry of flat) {
+      const [path] = entry;
+      const segments = path.split('.');
+      if (segments.some((part) => FORBIDDEN_JSON_KEYS.has(part))) {
+        throw badRequest(`配置路径禁止包含保留原型键：${path}`, 'forbidden-key');
+      }
+      if (segments.some((part) => part.startsWith('$'))) {
         throw badRequest(`字段名不允许以 $ 开头（那是配置注释键）：${path}`);
       }
       if (path === 'schemaVersion') {
         throw badRequest('schemaVersion 由配置迁移链管理，不接受来自界面的修改');
       }
-      // MCP 声明面整段改写要从 mcp-save / mcp-remove 走（P1-21：这两条路的门不一样）。
-      // 点路径与嵌套写法会折成同一格，所以按前缀判就够——`mcp.servers.0.command` 这种写法
-      // 实际上会被当成"把数组换成对象"，同样必须挡。
+      if (path.startsWith('stickers.')) {
+        stickerEntries.push(entry);
+        continue;
+      }
+      if (path.startsWith('affect.')) {
+        affectEntries.push(entry);
+        continue;
+      }
       if (path === MCP_SERVERS_FIELD || path.startsWith(`${MCP_SERVERS_FIELD}.`)) {
         throw badRequest(
           `${MCP_SERVERS_FIELD} 不接受 config-update 的整段改写：这条路的写入口是 mcp-save / mcp-remove`
@@ -8051,20 +9305,25 @@ class WebServerImpl implements WebServer {
       }
       const dangerous = DANGEROUS_FIELDS[path];
       if (dangerous !== undefined && !phrases.includes(dangerous)) {
-        // 理由里**点名是哪个字段**（2026-10-05）：危险字段不止一条之后，"需要追加字段短语 X"
-        // 这句本身答不出"是我这次改的这个字段危险，还是顺带碰到的别的东西"——而客户端要弹的
-        // 那张确认卡上写的就是"你要改的那一项会放开什么"。字段路径是唯一能对上号的坐标。
         throw badRequest(
           `字段级危险操作：改 ${path} 需要 X-Confirm 追加字段短语 ${dangerous}`
           + `（形如 "update-config; ${dangerous}"）`,
           'confirm-required',
         );
       }
+      coreFlat.push(entry);
+    }
+
+    const pluginFields = await this.applyPluginSettingsUpdate(stickerEntries, affectEntries);
+    if (coreFlat.length === 0) {
+      return {
+        fields: pluginFields,
+        configHash: configHash(this.deps.config),
+        requiresRestart: false,
+      };
     }
 
     // 过了字段校验就整段进闸：**读 → 改 → 写 → 复核**必须是一个不可分割的临界区。
-    // 闸内每次都是"重新读盘再改"，所以并发的另一条命令写下的东西一定被下一条看见
-    // ——这正是"排队而不是覆盖"与"后写静默盖掉前写"的分界线（后者比 500 更坏）。
     return await configFileLock(async () => {
       let original: string;
       try {
@@ -8082,8 +9341,8 @@ class WebServerImpl implements WebServer {
         throw badRequest(`配置文件不是合法 JSON，拒绝在其上做热更：${describeError(err)}`);
       }
 
-      const fields: string[] = [];
-      for (const [path, value] of flat) {
+      const fields: string[] = [...pluginFields];
+      for (const [path, value] of coreFlat) {
         setJsonPath(doc, path, value as JsonValue);
         fields.push(path);
       }
@@ -8091,35 +9350,17 @@ class WebServerImpl implements WebServer {
       writeFileAtomicSync(this.configPath, `${JSON.stringify(doc, null, 2)}\n`);
       let reloaded: Awaited<ReturnType<typeof loadConfig>>;
       try {
-        // 复核读也留在闸内：它在目标上留一个异步读句柄，正是卡住下一个写者的东西
         reloaded = await loadConfig(dirname(this.configPath));
       } catch (err) {
-        // 校验失败：把原文件写回去（原文本一个字节不动），错误如实抛给界面
         writeFileAtomicSync(this.configPath, original);
         throw badRequest(`配置校验失败，已回滚到改动前的版本：${describeError(err)}`);
       }
-      /**
-       * ② **回读对拍**（2026-10-21）：`loadConfig` 成功了不等于"我写下去的那个值就是它读出来的
-       * 那个值"。解析器可以（而且确实会）把值换个形态：静默丢掉不认识的一格、用默认值顶替
-       * 一个它认不出的形状、或者归一化掉空白——过去这些全都**不留痕迹**，于是"我保存成功了、
-       * 界面也回显了、运行时却按另一个值在跑"。
-       *
-       * 判据只有一句：把**每一个写入点的路径**从刚解析出来的生效配置里读回来，与写下去的值
-       * 逐字比较（同一把尺子：`watcher.sameValue`，与 `$pending.restartRequired` 的差异判据同源）。
-       * 不等的第一格 ⇒ **400 + 回滚 + 点名**：说清"你写的是 X、解析后是 Y"。
-       *
-       * 三条分寸：
-       *   · **不回退默认**：不接受"解析器把它当默认值了"这种成功——那正是要消灭的静默；
-       *   · **不静默**：错误码 `config-roundtrip-mismatch`，界面原样显示理由；
-       *   · **不半截落盘**：判据在同一个 `configFileLock` 临界区里、回滚写的就是改动前的原文，
-       *     所以盘上要么是"全部按你写的解析了"，要么是"一个字节都没动"。
-       */
-      const mismatch = describeRoundTripMismatch(reloaded.config, flat);
+      const mismatch = describeRoundTripMismatch(reloaded.config, coreFlat);
       if (mismatch !== null) {
         writeFileAtomicSync(this.configPath, original);
         throw badRequest(mismatch, 'config-roundtrip-mismatch');
       }
-      return { fields, configHash: reloaded.configHash };
+      return { fields, configHash: reloaded.configHash, requiresRestart: true };
     });
   }
 
@@ -9468,15 +10709,36 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
 
     // 单文件：限制在 workspace/ 之内（记忆文件全在那下面）
     const normalized = asked.replace(/\\/gu, '/').trim();
-    if (normalized === '' || normalized.includes('..') || normalized.startsWith('/') || isAbsolute(normalized)) {
+    const normParts = normalized.split('/');
+    if (
+      normalized === ''
+      || normalized.includes('\0')
+      || normalized.startsWith('/')
+      || /^[A-Za-z]:/u.test(normalized)
+      || isAbsolute(normalized)
+      || normParts.some((part) => part === '..' || part === '.')
+    ) {
       throw badRequest(`记忆文件路径非法：${asked}`);
     }
     const base = resolve(this.deps.dataDir, 'workspace');
     const target = resolve(base, normalized);
-    if (target !== base && !target.startsWith(`${base}${sep}`)) {
+    const lexRel = relative(base, target);
+    if (lexRel === '' || isAbsolute(lexRel) || lexRel === '..' || lexRel.startsWith(`..${sep}`)) {
       throw badRequest(`记忆文件必须落在 workspace/ 之内：${asked}`);
     }
-    const stat = statOrNull(target);
+    let hasEntry = false;
+    try {
+      lstatSync(target);
+      hasEntry = true;
+    } catch {
+      hasEntry = false;
+    }
+    if (!hasEntry) throw notFound(`记忆文件 ${normalized} 不存在`, 'memory-not-found');
+    const realTarget = resolvePathInsideRealRoot(base, target, false);
+    if (realTarget === null) {
+      throw new HttpError(403, 'forbidden', `记忆文件真实路径越界：${asked}`);
+    }
+    const stat = statOrNull(realTarget);
     if (stat.content === null) throw notFound(`记忆文件 ${normalized} 不存在`, 'memory-not-found');
     const truncated = stat.content.length > MEMORY_READ_MAX_CHARS;
     return {
@@ -9577,14 +10839,19 @@ function requireObjectKey(doc: JsonObject, key: string): JsonObject {
   return current as JsonObject;
 }
 
-/** 点路径写入（`budget.softRatio`）；中间层不是对象就新建一层 */
+/** 点路径写入（`budget.softRatio`）；中间层不是对象就新建一层；严禁原型污染保留键 */
 function setJsonPath(doc: JsonObject, path: string, value: JsonValue): void {
   const parts = path.split('.').filter((part) => part !== '');
   if (parts.length === 0) throw badRequest('字段路径为空');
+  for (const part of parts) {
+    if (FORBIDDEN_JSON_KEYS.has(part)) {
+      throw badRequest(`配置路径禁止包含保留原型键：${path}`, 'forbidden-key');
+    }
+  }
   let cursor: JsonObject = doc;
   for (let i = 0; i < parts.length - 1; i++) {
     const key = parts[i]!;
-    const next = cursor[key];
+    const next = Object.hasOwn(cursor, key) ? cursor[key] : undefined;
     if (!isRecord(next)) cursor[key] = {};
     cursor = cursor[key] as JsonObject;
   }
@@ -9623,6 +10890,88 @@ function describeRoundTripMismatch(
       + '（例如 model / baseUrl 里多一个尾随空格也会被拒），而不是让运行时按另一个值跑。';
   }
   return null;
+}
+
+const CHANNEL_DEBOUNCE_OPTIONAL_INT_BOUNDS = {
+  groupBaseMs: CHANNEL_DEBOUNCE_BOUNDS.baseMs,
+  groupExtendMs: CHANNEL_DEBOUNCE_BOUNDS.extendMs,
+  groupMaxQuietMs: CHANNEL_DEBOUNCE_BOUNDS.maxQuietMs,
+  groupMaxWaitMs: CHANNEL_DEBOUNCE_BOUNDS.maxWaitMs,
+} as const;
+
+const CHANNEL_DEBOUNCE_ALLOWED_KEYS = new Set<string>([
+  'enabled',
+  'baseMs',
+  'extendMs',
+  'maxQuietMs',
+  'maxWaitMs',
+  'guiBaseMs',
+  'excludeSids',
+  'groupBaseMs',
+  'groupExtendMs',
+  'groupMaxQuietMs',
+  'groupMaxWaitMs',
+]);
+
+function validateChannelDebouncePatch(payload: Record<string, unknown>): void {
+  const keys = Object.getOwnPropertyNames(payload);
+  if (keys.length === 0) {
+    throw badRequest('请至少提供一个防抖配置字段');
+  }
+  for (const key of keys) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) {
+      throw badRequest(`配置字段禁止包含保留原型键：${key}`, 'forbidden-key');
+    }
+    if (key.startsWith('$')) {
+      throw badRequest(`字段名不允许以 $ 开头（那是配置注释键）：${key}`);
+    }
+    if (!CHANNEL_DEBOUNCE_ALLOWED_KEYS.has(key)) {
+      throw badRequest(`未知的防抖配置字段：${key}`, 'unexpected-field');
+    }
+    const val = payload[key];
+    if (key === 'enabled') {
+      if (typeof val !== 'boolean') {
+        throw badRequest('channels.debounce.enabled 必须是布尔值');
+      }
+      continue;
+    }
+    if (key === 'excludeSids') {
+      if (!Array.isArray(val) || !val.every((item) => typeof item === 'string')) {
+        throw badRequest('channels.debounce.excludeSids 必须是字符串数组');
+      }
+      continue;
+    }
+    if (key === 'baseMs' || key === 'extendMs' || key === 'maxQuietMs' || key === 'maxWaitMs' || key === 'guiBaseMs') {
+      const [min, max] = CHANNEL_DEBOUNCE_BOUNDS[key];
+      if (typeof val !== 'number' || !Number.isFinite(val) || !Number.isInteger(val) || val < min || val > max) {
+        throw badRequest(`channels.debounce.${key} 必须是 ${min}~${max} 之间的整数`);
+      }
+      continue;
+    }
+    const optKey = key as keyof typeof CHANNEL_DEBOUNCE_OPTIONAL_INT_BOUNDS;
+    if (val === null) continue;
+    const [min, max] = CHANNEL_DEBOUNCE_OPTIONAL_INT_BOUNDS[optKey];
+    if (typeof val !== 'number' || !Number.isFinite(val) || !Number.isInteger(val) || val < min || val > max) {
+      throw badRequest(`channels.debounce.${key} 必须是 ${min}~${max} 之间的整数，或传 null 清除覆写`);
+    }
+  }
+}
+
+function syncChannelDebounceInPlace(target: ChannelDebounceConfig, next: ChannelDebounceConfig): void {
+  target.enabled = next.enabled;
+  target.baseMs = next.baseMs;
+  target.extendMs = next.extendMs;
+  target.maxQuietMs = next.maxQuietMs;
+  target.maxWaitMs = next.maxWaitMs;
+  target.guiBaseMs = next.guiBaseMs;
+  target.excludeSids.splice(0, target.excludeSids.length, ...next.excludeSids);
+  for (const key of ['groupBaseMs', 'groupExtendMs', 'groupMaxQuietMs', 'groupMaxWaitMs'] as const) {
+    if (next[key] === undefined) {
+      delete target[key];
+    } else {
+      target[key] = next[key];
+    }
+  }
 }
 
 // ──────────────────────────── 技能「已忽略」备忘 ────────────────────────────
@@ -10169,3 +11518,7 @@ export async function startWebServer(deps: WebServerDeps): Promise<WebServer> {
   await server.listen();
   return server;
 }
+
+/** 仅供单测直接验证非阻塞回执等待与配置点路径原型污染拦截 */
+export const _waitForScriptReceiptForTest = waitForScriptReceipt;
+export const _setJsonPathForTest = setJsonPath;

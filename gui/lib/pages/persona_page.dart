@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import '../app.dart';
 import '../theme.dart';
 import '../ui_kit.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 /// 人格配置页 —— 与 Web 端同构（web/pages/persona.js）。
@@ -346,14 +347,14 @@ class _PersonaPageState extends State<PersonaPage> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final head = PageHeader(
       title: '人格配置',
       subtitle: '人格资产、常驻层与演化记录',
       action: IconButton(
         onPressed: () => unawaited(reload()),
         icon: const Icon(Icons.refresh_rounded, size: 19),
-        color: scheme.onSurfaceVariant,
+        color: mood.muted,
         tooltip: '重新加载',
       ),
     );
@@ -366,11 +367,14 @@ class _PersonaPageState extends State<PersonaPage> {
         Expanded(flex: 2, child: _timeline()),
       ])),
     ]);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      head,
-      const SizedBox(height: 12),
-      Expanded(child: Padding(padding: const EdgeInsets.fromLTRB(26, 0, 26, 22), child: pane)),
-    ]);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        head,
+        const SizedBox(height: 12),
+        Expanded(child: Padding(padding: const EdgeInsets.fromLTRB(26, 0, 26, 22), child: pane)),
+      ]),
+    );
   }
 
   Widget _tree() {
@@ -403,7 +407,12 @@ class _PersonaPageState extends State<PersonaPage> {
         ],
       ]),
     };
-    return _Card(title: '文档', note: files.isEmpty ? null : '${files.length} 份', child: body);
+    return _Card(
+      icon: Icons.folder_outlined,
+      title: '文档',
+      note: files.isEmpty ? null : '${files.length} 份',
+      child: body,
+    );
   }
   Widget _treeRow(Map<String, dynamic> file, {bool indent = false}) {
     final path = file['path']?.toString() ?? '';
@@ -467,6 +476,7 @@ class _PersonaPageState extends State<PersonaPage> {
     ];
 
     return _Card(
+      icon: Icons.edit_note_rounded,
       title: path.isEmpty ? '内容' : path,
       mono: true,
       note: phase == 5 ? '可编辑' : (phase == 4 ? '只读' : null),
@@ -601,12 +611,21 @@ class _PersonaPageState extends State<PersonaPage> {
       ]),
     };
 
-    return _Card(title: '演化时间线', note: 'persona/updated 倒序$tail', child: body);
+    return _Card(icon: Icons.timeline_rounded, title: '演化时间线', note: 'persona/updated 倒序$tail', child: body);
   }
 }
-/// 卡片壳：surface 底 + outlineVariant 边 + radiusCard + 发丝影 + 统一页眉
+/// 卡片壳：全壳 MoodPalette 19px 面板 + 发丝边 + 柔影 + 统一栏头
 class _Card extends StatelessWidget {
-  const _Card({required this.title, required this.child, this.note, this.subtitle, this.trailing, this.mono = false});
+  const _Card({
+    required this.title,
+    required this.child,
+    this.icon = Icons.description_outlined,
+    this.note,
+    this.subtitle,
+    this.trailing,
+    this.mono = false,
+  });
+  final IconData icon;
   final String title;
   final Widget child;
   final String? note;
@@ -616,25 +635,30 @@ class _Card extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final variant = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
+    final mood = MoodPalette.of(context);
+    final skin = MoodPanelSkin.fromPalette(mood);
+    final variant = TextStyle(fontSize: 11.5, color: mood.muted);
     final titleStyle = mono
-        ? _mono.copyWith(fontSize: 12.5, fontWeight: FontWeight.w600, color: scheme.onSurface)
-        : TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: scheme.onSurface);
+        ? _mono.copyWith(fontSize: 13, fontWeight: FontWeight.w700, color: mood.title)
+        : TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: mood.title);
     return Container(
       clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(color: scheme.surface, borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard), border: Border.all(color: scheme.outlineVariant), boxShadow: IrmiaTheme.hairline),
+      decoration: BoxDecoration(
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: mood.edge),
+        boxShadow: mood.cardShadow,
+      ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Container(
-          padding: const EdgeInsets.fromLTRB(14, 9, 14, 9),
-          decoration: BoxDecoration(border: Border(bottom: BorderSide(color: scheme.outlineVariant))),
+          padding: const EdgeInsets.fromLTRB(16, 11, 16, 11),
+          decoration: BoxDecoration(border: Border(bottom: BorderSide(color: mood.edge))),
           // 标题 + 副标题作为**一整块**占满左侧，工具栏在右侧与这一整块**垂直居中**
-          // （用户 2026-10-02："对这两个边居中才对"、"这边怎么空白？"）。
-          // 原来工具栏塞在标题那一行里：它跟标题对齐，于是标题下方那块空间成了空白，
-          // 而右边的高度本该由这两行整体去分。
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
+              MoodSectionBadge(icon: icon, skin: skin),
+              const SizedBox(width: 9),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Row(children: [

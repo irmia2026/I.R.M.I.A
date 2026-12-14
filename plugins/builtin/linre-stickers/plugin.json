@@ -25,8 +25,78 @@
           "prompt.inject",
           "asset.store",
           "asset.resolve",
-          "ui.api"
+          "ui.api",
+          "core.route"
         ]
+      }
+    ],
+    "routes": [
+      {
+        "path": "/api/stickers",
+        "match": "exact",
+        "methods": [
+          "GET",
+          "POST"
+        ],
+        "maxBodyBytes": 16777216,
+        "bodyKind": "any",
+        "responseMode": "json",
+        "description": "分页查询表情包图库或上传新表情包"
+      },
+      {
+        "path": "/api/stickers/tags",
+        "match": "exact",
+        "methods": [
+          "GET"
+        ],
+        "responseMode": "json",
+        "description": "获取整库九类情绪标签与状态计数"
+      },
+      {
+        "path": "/api/stickers/events",
+        "match": "exact",
+        "methods": [
+          "GET"
+        ],
+        "responseMode": "json",
+        "description": "倒序获取最近表情包采集、审核与投递事件"
+      },
+      {
+        "path": "/api/stickers/settings",
+        "match": "exact",
+        "methods": [
+          "PATCH"
+        ],
+        "responseMode": "json",
+        "description": "更新表情包采集、冷却、概率与群聊开关设置"
+      },
+      {
+        "path": "/api/stickers/",
+        "match": "prefix",
+        "methods": [
+          "GET",
+          "PATCH",
+          "DELETE"
+        ],
+        "confirm": {
+          "DELETE": "sticker-delete"
+        },
+        "responseMode": "auto",
+        "description": "读取单张表情包或原图流、审核修改及移入回收区"
+      }
+    ],
+    "commands": [
+      {
+        "name": "stickers-purge",
+        "method": "DELETE",
+        "confirm": "stickers-purge",
+        "description": "彻底清理回收区或指定表情包"
+      },
+      {
+        "name": "sticker-harvest",
+        "method": "POST",
+        "confirm": null,
+        "description": "开关表情包自动偷图采集"
       }
     ],
     "views": [

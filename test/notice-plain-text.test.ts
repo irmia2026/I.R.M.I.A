@@ -79,7 +79,11 @@ const PREVIOUS: RuntimeRestartPrevious = {
 /** 缓存告警的读数（字段与 `CacheAlertPayload` 逐字同形） */
 const CACHE_READING: CacheAlertReading = {
   lane: 'heavy',
+  model: 'deepseek-chat',
+  modelsInWindow: ['deepseek-chat'],
   windowTurns: 20,
+  windowInputTokens: 1_000_000,
+  windowProviderHitTokens: 700_000,
   missRatio: 0.3,
   baselineMissRatio: 0.01,
   estCostPerTurn: 37_100,
@@ -87,6 +91,8 @@ const CACHE_READING: CacheAlertReading = {
   topContributor: 'reasoning-echo-eviction',
   renderVersion: '77',
   missRatioBand: 3,
+  cacheReported: true,
+  cacheEstimated: false,
   windowCalls: 20,
   windowReasoningCalls: 2,
   windowRetries: 1,

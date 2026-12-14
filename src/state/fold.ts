@@ -261,6 +261,8 @@ export function applyOne(p: Projection, e: AppEvent): void {
     case 'wake/timer': case 'wake/file': case 'wake/webhook':
     case 'wake/manual': case 'wake/intention': case 'wake/job':
     case 'wake/heartbeat': case 'wake/channel': {
+      // Ingress 策略判定为不唤醒（`wake: false`）的外部事件仅作留痕，不入 pending、不改 lastWake/idleTicks
+      if (e.type === 'wake/webhook' && e.data.wake === false) break;
       const key = 'dedupeKey' in e.data ? e.data.dedupeKey : undefined;
       if (key && p.dedupeKeys.includes(key)) break; // 重复幂等键：丢弃
       if (key) pushDedupeKey(p, key);
@@ -489,6 +491,7 @@ export function wakeSourceOf(type: string): WakeSource {
     case 'wake/heartbeat': return 'heartbeat';
     case 'wake/intention': return 'intention';
     case 'wake/job': return 'job';
+    case 'wake/channel': return 'channel';
     default: return 'manual';
   }
 }

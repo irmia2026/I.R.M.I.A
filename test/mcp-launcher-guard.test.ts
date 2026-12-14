@@ -235,8 +235,9 @@ test('⑤ 显式放行口生效：`IRMIA_MCP_STDIO_ALLOWLIST` 放行自定义启
     'args 控制字符那一层不因放行口而关掉');
   assert.match(checkStdioLauncher('git-mcp', ['x'], { TOKEN: 'a\nb' }, hatch) ?? '', /控制字符/u,
     'env 那一层不因放行口而关掉');
-  assert.notEqual(checkLauncherSpec('git-mcp; rm -rf /', [], hatch).reason, '',
-    '元字符那一层也不因放行口而关掉');
+  const metaSpec = checkLauncherSpec('git-mcp; rm -rf /', [], hatch);
+  assert.equal(metaSpec.ok, false, '元字符那一层也不因放行口而关掉');
+  if (!metaSpec.ok) assert.notEqual(metaSpec.reason, '', '元字符那一层也不因放行口而关掉');
 
   // 没设那个变量时，生效表就等于默认表（**默认收紧**这条不能被环境里别的东西影响）
   assert.deepEqual(extraAllowedLaunchers(NO_ENV), []);
@@ -316,8 +317,9 @@ test('⑧ 配置格放行口 `mcp.extraLaunchers`：与 `..._ALLOWLIST` 同语�
     'args 控制字符那一层不因配置放行而关掉');
   assert.match(checkStdioLauncher('obscura', ['x'], { TOKEN: 'a\nb' }, NO_ENV, ['obscura']) ?? '', /控制字符/u,
     'env 那一层不因配置放行而关掉');
-  assert.notEqual(checkLauncherSpec('obscura; rm -rf /', [], NO_ENV, ['obscura']).reason, '',
-    '元字符那一层也不因配置放行而关掉');
+  const metaCfg = checkLauncherSpec('obscura; rm -rf /', [], NO_ENV, ['obscura']);
+  assert.equal(metaCfg.ok, false, '元字符那一层也不因配置放行而关掉');
+  if (!metaCfg.ok) assert.notEqual(metaCfg.reason, '', '元字符那一层也不因配置放行而关掉');
   // 逐启动器禁内联执行：放行一个**默认表里本来就有**的解释器时，那一层照旧生效
   assert.equal(checkLauncherSpec('node', ['-e', 'x'], NO_ENV, ['node']).ok, false,
     '放行口不是"关掉这一层"：node -e 仍然被拒');

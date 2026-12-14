@@ -112,7 +112,7 @@ describe('OneBot 家族判据：一处判据，覆盖别名实例', () => {
 
     // 别名实例造出来的地址（`onebot:` scheme）⇒ 必须走 OneBot 那一支
     return dispatcher
-      .post({ url: 'onebot:c2c:10001', idempotencyKey: 'k' }, { fileType: 'image', data: 'AA==' })
+      .post({ url: 'onebot:c2c:10001', idempotencyKey: 'k' }, { fileType: 1, data: new Uint8Array([1, 2, 3]) })
       .then((outcome) => {
         assert.deepEqual(used, [ONEBOT_CHANNEL_NAME], 'OneBot 的地址只能派给 OneBot 的投递口');
         assert.equal(typeof outcome.ok, 'boolean');

@@ -139,6 +139,8 @@ async function makeRig(t: TestContext, patch: (config: AppConfig) => void = () =
   const projection = fold([]);
   const now = (): Date => new Date('2026-10-11T06:00:00.000Z');
   const config = defaultConfig(dir);
+  config.channels.debounce.enabled = false;
+  config.channels.qqOfficial.groupBatchMinutes = 0;
   patch(config);
   t.after(() => {
     log.close();

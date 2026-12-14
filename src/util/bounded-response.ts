@@ -56,6 +56,8 @@ export async function readBoundedBody(
   const reader = response.body.getReader();
   let rejectAbort: ((reason: unknown) => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+  // 防止任一分支先结算后，另一分支的后续拒绝成为 UnhandledPromiseRejection
+  aborted.catch(() => {});
   const cancel = (reason: unknown): void => {
     try { void reader.cancel(reason).catch(() => {}); } catch { /* preserve failure */ }
   };
@@ -65,25 +67,30 @@ export async function readBoundedBody(
     rejectAbort?.(error);
   };
   signal?.addEventListener('abort', onAbort, { once: true });
-  // Bound allocation and bookkeeping even if a server produces many tiny chunks.
-  const bytes = Buffer.allocUnsafe(maxBytes);
+  // 按 chunk 受限累积再一次性拼接：避免每次请求都按 maxBytes 预分配并靠 subarray 钉住整块底层内存
+  const chunks: Uint8Array[] = [];
   let total = 0;
   const consume = async (): Promise<Uint8Array> => {
     for (;;) {
       const chunk = await reader.read();
       if (isAborted()) throw abortError();
-      if (chunk.done) return bytes.subarray(0, total);
+      if (chunk.done) {
+        if (total === 0) return new Uint8Array();
+        return Buffer.concat(chunks, total);
+      }
       const value = chunk.value;
-      if (value === undefined) continue;
+      if (value === undefined || value.byteLength === 0) continue;
       const next = total + value.byteLength;
       if (next > maxBytes) throw tooLarge(next, false);
-      bytes.set(value, total);
+      chunks.push(value);
       total = next;
     }
   };
   try {
     if (isAborted()) throw abortError();
-    return await Promise.race([consume(), aborted]);
+    const consuming = consume();
+    consuming.catch(() => {});
+    return await Promise.race([consuming, aborted]);
   } catch (error) {
     cancel(error);
     throw error;

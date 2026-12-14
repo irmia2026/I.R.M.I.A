@@ -5,6 +5,7 @@ const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 export const MIN_IMAGE_BYTES = 129;
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+export const MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 export const MIN_DIMENSION = 32;
 export const MIN_ASPECT = 0.3;
 export const MAX_ASPECT = 3.2;
@@ -133,6 +134,7 @@ function pngDHash(buf) {
   let interlace = 0;
   let palette = null;
   const idatChunks = [];
+  let idatTotalBytes = 0;
 
   while (offset + 12 <= buf.length) {
     const len = buf.readUInt32BE(offset);
@@ -149,6 +151,8 @@ function pngDHash(buf) {
     } else if (type === 'PLTE') {
       palette = data;
     } else if (type === 'IDAT') {
+      idatTotalBytes += data.length;
+      if (idatTotalBytes > MAX_IMAGE_BYTES) return null;
       idatChunks.push(data);
     } else if (type === 'IEND') {
       break;
@@ -164,14 +168,21 @@ function pngDHash(buf) {
   if (!bpp) return null;
   if (width * height > 16_000_000) return null;
 
+  const stride = width * bpp;
+  const expectedRawBytes = height * (stride + 1);
+  if (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes <= 0 || expectedRawBytes > MAX_PNG_DECOMPRESSED_BYTES) {
+    return null;
+  }
+  const maxOutputLength = Math.min(MAX_PNG_DECOMPRESSED_BYTES, expectedRawBytes + 64 * 1024);
+
   let raw;
   try {
-    raw = inflateSync(Buffer.concat(idatChunks));
+    // 强制传入 maxOutputLength 阻断高压缩比 PNG 解压炸弹（Decompression Bomb）OOM
+    raw = inflateSync(Buffer.concat(idatChunks, idatTotalBytes), { maxOutputLength });
   } catch {
     return null;
   }
-  const stride = width * bpp;
-  if (raw.length < height * (stride + 1)) return null;
+  if (raw.length < expectedRawBytes) return null;
 
   const pixels = new Uint8Array(height * stride);
   for (let y = 0; y < height; y += 1) {

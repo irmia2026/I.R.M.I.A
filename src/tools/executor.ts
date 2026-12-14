@@ -255,7 +255,7 @@ export interface ExecutionContext {
    * 「有人插话」计数读取器（turn 级）：人每开口一次加一，透传给工具的 `ctx.interruptEpoch`。
    * 与 `signal` 不同，它**不中止执行体、也不改结局**——只是让慢工具（speak）自己收手。
    */
-  interruptEpoch?: () => number;
+  interruptEpoch?: (scope?: string | null) => number;
   /**
    * 「有人插话」的销账口（turn 级）：speak **只在她真被打断时**调它，把那条"她已经看见了"
    * 的唤醒补记进本轮的 `input/claimed`。账本由循环写，工具不碰日志——
@@ -925,6 +925,7 @@ function completedResult(
   if (isError) result.isError = true;
   if (value.error !== undefined) result.error = value.error;
   if (value.additionalContext !== undefined) result.additionalContext = value.additionalContext;
+  if (Array.isArray(value.images) && value.images.length > 0) result.images = value.images;
   return result;
 }
 

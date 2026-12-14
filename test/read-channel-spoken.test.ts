@@ -22,6 +22,7 @@ import { describe, test } from 'node:test';
 import {
   createAdminTools,
   deliveredToSid,
+  isChannelSpoken,
   mergeChannelSpeech,
   SELF_SPEAK_LABEL,
   SENT_CREDENTIAL_NOTE,
@@ -129,7 +130,9 @@ describe('read_channel · 她自己说过的话', () => {
       20,
     );
     assert.equal(batch.length, 2, '一条外部消息 + 她的一次发言 = 两行（不是四行）');
-    assert.equal(batch[1]!.text, bubbles.join(''), '内容是发出去的那一整段，一个字不少');
+    const item = batch[1];
+    assert.ok(item !== undefined && isChannelSpoken(item));
+    assert.equal(item.text, bubbles.join(''), '内容是发出去的那一整段，一个字不少');
   });
 
   test('她的行与外部消息**按时间轴交错**，行首标记占"谁"那一格', async () => {
@@ -506,6 +509,7 @@ test('工具描述里写明了"也会列出你自己说过的话"（她看不到
   // 判据没变——她必须从描述里知道**自己的发言也在里面**，以及怎么认那一行。
   assert.match(description, /也包括你自己说过的/u, `她只能靠描述理解这条能力：${description}`);
   assert.match(description, /（我）/u, '要告诉她怎么认那一行');
-  const limit = tk.byName('read_channel').parameters.properties['limit'] as { description: string };
+  const props = tk.byName('read_channel').parameters['properties'] as Record<string, { description: string }>;
+  const limit = props['limit']!;
   assert.match(limit.description, /也占行/u, 'limit 的口径变了，描述必须跟着变（她据此决定要几行）');
 });

@@ -26,7 +26,7 @@ import test, { type TestContext } from 'node:test';
 
 import { defaultConfig, type AppConfig } from '../src/config/config.ts';
 import { EventLog } from '../src/log/event-log.ts';
-import type { AppEvent, Projection, TurnEnd, Visibility } from '../src/log/types.ts';
+import type { AppEvent, AppEventType, Projection, TurnEnd, Visibility } from '../src/log/types.ts';
 import { defaultVisibility, planFingerprint } from '../src/log/types.ts';
 import type { DsClient, DsRequest, DsStreamResult } from '../src/model/ds-client.ts';
 import type { PersonaAssets } from '../src/persona/loader.ts';
@@ -38,6 +38,7 @@ import { createAdminTools } from '../src/tools/admin.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
 
 // ──────────────────────────────── 常量与替身 ────────────────────────────────
 
@@ -138,7 +139,7 @@ interface Harness {
   /** 盘上的全部事件（循环自己写的事件只有这里看得见） */
   events: () => Promise<AppEvent[]>;
   types: () => Promise<string[]>;
-  ofType: <T extends AppEvent['type']>(type: T) => Promise<Array<Extract<AppEvent, T>>>;
+  ofType: <T extends AppEventType>(type: T) => Promise<Array<Extract<AppEvent, { type: T }>>>;
   advanceMs: (ms: number) => void;
 }
 
@@ -189,9 +190,10 @@ async function makeHarness(t: TestContext, options: HarnessOptions): Promise<Har
   for (const tool of admin.tools) registry.register(tool);
 
   const model = fakeModel(options.script);
+  const defaults = defaultConfig(dir);
   const config: AppConfig = {
-    ...defaultConfig(dir),
-    tools: { destructiveEnabled: false, planMode: options.planMode },
+    ...defaults,
+    tools: { ...defaults.tools, destructiveEnabled: false, planMode: options.planMode },
   };
   const loop = new RealLoop({
     log,
@@ -214,8 +216,8 @@ async function makeHarness(t: TestContext, options: HarnessOptions): Promise<Har
     for await (const event of log.readAll()) out.push(event);
     return out;
   };
-  const ofType = async <T extends AppEvent['type']>(type: T): Promise<Array<Extract<AppEvent, T>>> =>
-    (await events()).filter((event): event is Extract<AppEvent, T> => event.type === type);
+  const ofType = async <T extends AppEventType>(type: T): Promise<Array<Extract<AppEvent, { type: T }>>> =>
+    eventsOfType(await events(), type);
 
   return {
     dir,
@@ -273,6 +275,7 @@ function guardOf(h: Harness): BudgetGuard {
       softRatio: 0.8, failStreakMax: 5,
     },
     projection: h.projection,
+    emit: () => undefined,
     now: () => h.clock.now,
   });
 }
@@ -749,6 +752,7 @@ test('答复在停机期间写下：重启后由 scanSuspension 重建挂起线�
   const runs = { count: 0 };
   const registry = new ToolRegistry();
   registry.register(makeDangerTool(runs));
+  const restartDefaults = defaultConfig(h.dir);
   const restart = new RealLoop({
     log: h.log,
     dataDir: h.dir,
@@ -758,7 +762,7 @@ test('答复在停机期间写下：重启后由 scanSuspension 重建挂起线�
     ds: fakeModel([toolCall('call_d2', 'destroy_workspace', { target: 'tmp' })]).ds,
     registry,
     persona: PERSONA,
-    config: { ...defaultConfig(h.dir), tools: { destructiveEnabled: false, planMode: true } },
+    config: { ...restartDefaults, tools: { ...restartDefaults.tools, destructiveEnabled: false, planMode: true } },
     out: () => {},
     pollMs: 3_600_000,
     humanTimeoutMs: HUMAN_TIMEOUT_MS,
@@ -768,8 +772,8 @@ test('答复在停机期间写下：重启后由 scanSuspension 重建挂起线�
   const after = await h.events();
   // 同一条注：只数**重建挂起线索**那一笔（整轮失败也会退回输入，reason 不同）。
   // reason 是 `human-answered`——重建走的是"答复已到位"那条路（real-loop 的 settleHumanSuspension）。
-  const requeued = after.filter(
-    event => event.type === 'input/requeued' && event.data.reason === 'human-answered',
+  const requeued = eventsOfType(after, 'input/requeued').filter(
+    event => event.data.reason === 'human-answered',
   );
   assert.equal(requeued.length, 1, '重建出的线索要真的把输入送回队列');
   assert.deepEqual(requeued[0]!.data.wakeSeqs, [wakeEvent.seq]);

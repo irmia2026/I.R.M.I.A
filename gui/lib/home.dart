@@ -7,6 +7,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'app.dart';
+import 'i18n/app_strings.dart';
+import 'i18n/strings_scope.dart';
 import 'theme.dart';
 import 'ui_state.dart';
 // 主界面顶部那条"有新版本"提醒（一次性可关；required 不可关。文案在 i18n，数据在 AppState）
@@ -38,8 +40,9 @@ class HomeShell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final brightness = Theme.of(context).brightness;
+    final mood = MoodPalette.of(context);
+    final strings = IrmiaStrings.of(context);
 
     return Scaffold(
       body: Row(
@@ -47,8 +50,8 @@ class HomeShell extends StatelessWidget {
           Container(
             width: 220,
             decoration: BoxDecoration(
-              color: scheme.surfaceContainer,
-              border: Border(right: BorderSide(color: scheme.outlineVariant)),
+              color: mood.shell,
+              border: Border(right: BorderSide(color: mood.edge)),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -69,7 +72,7 @@ class HomeShell extends StatelessWidget {
                           key: ValueKey('nav-${page.id}'),
                           icon: page.icon,
                           activeIcon: page.activeIcon,
-                          label: page.label,
+                          label: _navLabel(strings, page),
                           selected: state.pageId == page.id,
                           badge: _badgeOf(state, page),
                           onTap: () => state.setPage(page.id),
@@ -77,7 +80,7 @@ class HomeShell extends StatelessWidget {
                     ],
                   ),
                 ),
-                const Divider(height: 1),
+                Divider(height: 1, color: mood.edge),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(_sideInset, 10, _sideInset, 10),
                   child: _MoreGroup(state: state),
@@ -119,10 +122,25 @@ class HomeShell extends StatelessWidget {
 ///
 /// **待批**挂在扩展页（2026-10-21）：右下角那张快速审批卡 15 秒后会收成细条，
 /// 人把它收起来之后得有第二处痕迹——这个角标就是那一处（0 时不显示，不摆一个「0」）。
+/// 侧栏条目展示文案：新增入口（情绪 / 子代理 / 插件页）走 [AppStrings]，其余沿用注册表标签。
+String _navLabel(AppStrings strings, PageEntry page) {
+  switch (page.id) {
+    case 'mood':
+      return strings.navMood;
+    case 'subagents':
+      return strings.navSubagents;
+    case 'plugin-views':
+      return strings.navPlugins;
+    default:
+      return page.label;
+  }
+}
+
 int? _badgeOf(AppState state, PageEntry page) {
   if (page.id == 'logs' && state.needsReview > 0) return state.needsReview;
   if (page.id == 'chat' && state.askTotal > 0) return state.askTotal;
   if (page.id == 'extensions' && state.pendingGrantCount > 0) return state.pendingGrantCount;
+  if (page.id == 'subagents' && state.subagentActiveCount > 0) return state.subagentActiveCount;
   return null;
 }
 
@@ -132,14 +150,14 @@ class _Brand extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Padding(
       // 左边距走整列那条基线（原来 14 是配着图案给的，图案撤掉之后 14 就显得贴边了）
       padding: const EdgeInsets.fromLTRB(_sideInset, 16, _sideInset, 0),
       child: Container(
         padding: const EdgeInsets.only(bottom: 14),
         decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: scheme.outlineVariant)),
+          border: Border(bottom: BorderSide(color: mood.edge)),
         ),
         child: Row(
           children: [
@@ -162,7 +180,11 @@ class _Brand extends StatelessWidget {
                     state.herBrandLabel,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600),
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                      color: mood.heading,
+                    ),
                   ),
                   const SizedBox(height: 3),
                   Row(
@@ -181,7 +203,7 @@ class _Brand extends StatelessWidget {
                           state.stateTextForBrand,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                          style: TextStyle(fontSize: 11.5, color: mood.muted),
                         ),
                       ),
                     ],
@@ -258,6 +280,8 @@ class _MoreGroupState extends State<_MoreGroup> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
+    final strings = IrmiaStrings.of(context);
     final collapsedBadge = _collapsedBadge;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -265,7 +289,7 @@ class _MoreGroupState extends State<_MoreGroup> {
         _NavItem(
           icon: Icons.more_horiz_rounded,
           activeIcon: Icons.more_horiz_rounded,
-          label: '更多',
+          label: strings.navMore,
           selected: _holdsSelection,
           badge: open || collapsedBadge == 0 ? null : collapsedBadge,
           trailing: AnimatedRotation(
@@ -274,7 +298,7 @@ class _MoreGroupState extends State<_MoreGroup> {
             child: Icon(
               Icons.expand_more_rounded,
               size: 18,
-              color: _holdsSelection ? scheme.primary : scheme.onSurfaceVariant,
+              color: _holdsSelection ? scheme.primary : mood.muted,
             ),
           ),
           onTap: _toggle,
@@ -292,7 +316,7 @@ class _MoreGroupState extends State<_MoreGroup> {
                         key: ValueKey('nav-${page.id}'),
                         icon: page.icon,
                         activeIcon: page.activeIcon,
-                        label: page.label,
+                        label: _navLabel(strings, page),
                         selected: widget.state.pageId == page.id,
                         badge: _badgeOf(widget.state, page),
                         indented: true,
@@ -334,13 +358,12 @@ class _NavItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    // **回退**：选中态曾经被换成主题 token（`navSelectedFill/On` = secondaryContainer 一族），
-    // 亮主题下原来是 primary 蓝的字也跟着变了。用户 2026-10-05 圈的范围只有气泡与发送键
-    // （"改其他的干嘛"），所以这里回到原样：底 surfaceContainerHighest、字与图标 primary。
-    // 暗主题下唯一新加的东西是气泡与发送键那两圈白描边，见 theme.dart 的 IrmiaDarkPair。
+    final mood = MoodPalette.of(context);
+    // 选中态底沿用 scheme.surfaceContainerHighest（浅色即 #EAF3FB = MoodPalette.light.primarySoft，
+    // 暗色即 #232A3A = MoodPalette.dark.track），字与图标走 scheme.primary；常态接入 MoodPalette。
     final fill = selected ? scheme.surfaceContainerHighest : Colors.transparent;
-    final tone = selected ? scheme.primary : scheme.onSurface;
-    final iconTone = selected ? scheme.primary : scheme.onSurfaceVariant;
+    final tone = selected ? scheme.primary : mood.ink;
+    final iconTone = selected ? scheme.primary : mood.muted;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Material(
@@ -348,6 +371,7 @@ class _NavItem extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
+          hoverColor: mood.hover,
           onTap: onTap,
           child: Padding(
             // 一级项左边距写 0：外层的 ListView 已经把它推到 [_sideInset] 那条基线上了。

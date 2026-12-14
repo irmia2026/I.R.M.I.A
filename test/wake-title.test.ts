@@ -216,7 +216,7 @@ test('③ 渠道唤醒端到端：她的任务卡标题是那句人话（v45 起
   // 而且机器标识一个都不许进上下文"。资产那一侧的新判据在 `test/digital-assets.test.ts` ①。
   const rig = await makeRealWakeRig({
     // 渠道那一拍只有注入判定那一次 light（挑资产那一次已经取消）
-    generate: [{ outputItems: [{ type: 'message', text: NO_RISK }] }],
+    generate: [{ outputItems: [{ type: 'message', id: 'msg-1', text: NO_RISK }] }],
     stream: [{ text: '', toolCalls: [] }],
   });
   t.after(rig.dispose);
@@ -285,7 +285,7 @@ test('④ 附带：手动唤醒的标题口径没变（空输入仍然是"（空
 test('⑤ 界面预览的标题与运行期同一个口径：都出自 wakeTitle，不会一边人话一边包裹', async (t) => {
   const rig = await makeRealWakeRig({
     // 渠道那一拍只有注入判定那一次 light（v45 起挑资产那一次没有了）
-    generate: [{ outputItems: [{ type: 'message', text: NO_RISK }] }],
+    generate: [{ outputItems: [{ type: 'message', id: 'msg-1', text: NO_RISK }] }],
     stream: [{ text: '', toolCalls: [] }],
   });
   t.after(rig.dispose);
@@ -315,7 +315,7 @@ test('⑤ 界面预览的标题与运行期同一个口径：都出自 wakeTitle
 test('⑥ 提及那一轮：任务卡标题在运行期与界面预览里**逐字节相同**，且是那句通知（不是正文）', async (t) => {
   const rig = await makeRealWakeRig({
     // 群里被 @ 的那一轮只会跑注入判定那一次 light（没有资产清单，不挑资产）
-    generate: [{ outputItems: [{ type: 'message', text: NO_RISK }] }],
+    generate: [{ outputItems: [{ type: 'message', id: 'msg-1', text: NO_RISK }] }],
     stream: [{ text: '', toolCalls: [] }],
   });
   t.after(rig.dispose);
@@ -376,7 +376,7 @@ test('⑦ 提及那一轮：Wake 钩子的入参与本轮新输入**逐字节相
   });
 
   const rig = await makeRealWakeRig({
-    generate: [{ outputItems: [{ type: 'message', text: NO_RISK }] }],
+    generate: [{ outputItems: [{ type: 'message', id: 'msg-1', text: NO_RISK }] }],
     stream: [{ text: '', toolCalls: [] }],
     hooks,
   });

@@ -9,7 +9,10 @@ import 'package:flutter/material.dart';
 
 import '../app.dart';
 import '../format.dart';
+import '../i18n/app_strings.dart';
+import '../i18n/strings_scope.dart';
 import '../theme.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 part 'logs_format.dart';
@@ -299,22 +302,26 @@ class _LogsPageState extends State<LogsPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PageHeader(
-          title: '日志',
-          subtitle: '用量、事件日志、告警落盘与请求体重建',
-          bottom: _TabBar(labels: _tabs, index: tab, onPick: switchTab),
-        ),
-        Expanded(
-          child: switch (tab) {
-            0 => overviewTab(context),
-            1 => eventsTab(context),
-            _ => traceTab(context),
-          },
-        ),
-      ],
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeader(
+            title: '日志',
+            subtitle: '用量、事件日志、告警落盘与请求体重建',
+            bottom: _TabBar(labels: _tabs, index: tab, onPick: switchTab),
+          ),
+          Expanded(
+            child: switch (tab) {
+              0 => overviewTab(context),
+              1 => eventsTab(context),
+              _ => traceTab(context),
+            },
+          ),
+        ],
+      ),
     );
   }
 }

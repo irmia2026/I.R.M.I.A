@@ -137,7 +137,16 @@ interface Harness {
 
 function makeConfig(dir: string, budget: Partial<BudgetConfig>, alerts: Partial<AlertsConfig> = {}): AppConfig {
   const base = defaultConfig(dir);
-  return { ...base, budget: { ...base.budget, ...budget }, alerts: { ...base.alerts, ...alerts } };
+  return {
+    ...base,
+    channels: {
+      ...base.channels,
+      debounce: { ...base.channels.debounce, enabled: false },
+      qqOfficial: { ...base.channels.qqOfficial, groupBatchMinutes: 0 },
+    },
+    budget: { ...base.budget, ...budget },
+    alerts: { ...base.alerts, ...alerts },
+  };
 }
 
 /** 消耗事件的完整形状（字段一个不少：投影靠它累计，缺字段就是伪造事实） */

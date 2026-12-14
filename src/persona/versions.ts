@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -109,7 +109,7 @@ export function listPersonaVersions(dataDir: string, file: string): PersonaVersi
 
 function statSize(path: string): number {
   try {
-    return readFileSync(path).byteLength;
+    return statSync(path).size;
   } catch {
     return 0;
   }

@@ -20,6 +20,8 @@ import '../theme.dart';
 // 新写的间距/字号/圆角一律走令牌（本轮新增的「配置引导」按钮就是这么摆的）
 import '../theme/design_tokens.dart';
 import '../ui_kit.dart';
+import '../win_trace.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 /// 运行情况页（默认首页）——与 Web 端同构。
@@ -84,6 +86,7 @@ class _OverviewPageState extends State<OverviewPage> {
   /// 没有新事件时零 IO、零解析，所以刷新它的代价只有一次本地 HTTP；而它答的是"她现在还欠
   /// 多少没看"，慢于十几秒的读数就没有意义了。
   Timer? _sessionsPoll;
+  int _sessionsRead = 0;
 
   /// 死信动作（重投 / 丢弃）上一次失败的原因。
   ///
@@ -97,13 +100,14 @@ class _OverviewPageState extends State<OverviewPage> {
     super.initState();
     widget.state.addListener(_onStateChange);
     unawaited(load());
-    // 进页就读一次（`load()` 里已经带了），之后每 `_sessionsPollEvery` 再读一次：
-    // 她读没读那个群，只有这条轮询能把"未读从 X 变 0"送到屏幕上（见 `_sessionsPoll` 的注释）。
-    _sessionsPoll = Timer.periodic(_sessionsPollEvery, (_) => unawaited(_loadSessions(silent: true)));
+    // 窗口不可见（收进托盘/最小化）时停掉 15s 轮询，恢复可见立刻静默补读并重启定时
+    WinTrace.instance.visibilityChanges.addListener(_onVisibilityChange);
+    _onVisibilityChange(refresh: false);
   }
 
   @override
   void dispose() {
+    WinTrace.instance.visibilityChanges.removeListener(_onVisibilityChange);
     _sessionsPoll?.cancel();
     _sessionsPoll = null;
     widget.state.removeListener(_onStateChange);
@@ -112,6 +116,17 @@ class _OverviewPageState extends State<OverviewPage> {
 
   /// 未读徽章那条轮询的间隔（见 `_sessionsPoll`）
   static const Duration _sessionsPollEvery = Duration(seconds: 15);
+
+  void _onVisibilityChange({bool refresh = true}) {
+    _sessionsPoll?.cancel();
+    _sessionsPoll = null;
+    if (WinTrace.instance.visibility != WinVisibility.visible) return;
+
+    if (refresh) unawaited(_loadSessions(silent: true));
+    _sessionsPoll = Timer.periodic(_sessionsPollEvery, (_) {
+      unawaited(_loadSessions(silent: true));
+    });
+  }
 
   void _onStateChange() {
     if (widget.state.online && error != null) unawaited(load());
@@ -155,11 +170,13 @@ class _OverviewPageState extends State<OverviewPage> {
   /// 红字——后台刷新把卡片打回三态里的另外两态，比数字晚十几秒难看得多。人按的「重试」与
   /// 进页那一次照旧走完整三态（`silent: false`）。
   Future<void> _loadSessions({bool silent = false}) async {
+    if (silent && sessionsLoading) return;
+    final read = ++_sessionsRead;
     if (mounted && !silent) setState(() => sessionsLoading = true);
     try {
       final data = await widget.state.api.get('/api/sessions');
       final list = data is Map ? data['sessions'] : null;
-      if (!mounted) return;
+      if (!mounted || read != _sessionsRead) return;
       // 非对象/缺字段当"读失败"而不是"没有会话"：说"没有"是断言，得先真的读到
       final rows = list is List
           ? [for (final item in list) _SessionRow.from(item)]
@@ -171,7 +188,7 @@ class _OverviewPageState extends State<OverviewPage> {
         sessionsLoading = false;
       });
     } catch (err) {
-      if (!mounted || silent) return;
+      if (!mounted || read != _sessionsRead || silent) return;
       setState(() {
         sessionsError = err.toString();
         sessionsLoading = false;
@@ -228,64 +245,68 @@ class _OverviewPageState extends State<OverviewPage> {
   @override
   Widget build(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PageHeader(title: s.navOverview, subtitle: s.overviewSubtitle),
-        Expanded(
-          child: RefreshIndicator(
-            onRefresh: load,
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(26, 16, 26, 30),
-              children: [
-                if (loading) const _Loading() else if (error != null) _ErrorBlock(message: error!, onRetry: load) else ...[
-                  _HeroCard(
-                    state: widget.state,
-                    stats: stats,
-                    onRestart: _restart,
-                    onConfigGuide: _openConfigGuide,
-                    onGoto: _goto,
-                  ),
-                  if (_reviewItems.isNotEmpty) _ReviewCard(key: _reviewKey, items: _reviewItems, onResolve: _resolve),
-                  const SizedBox(height: 16),
-                  // 一排三张卡：今日用量 · 缓存命中率 · 当前上下文构成。
-                  // 上下文卡原来单独占一整行（`_ContextBoard`），用户 2026-10-25 问
-                  // 「为什么上下文构成还在这一行？而不是跟用量、命中率在同一行？」——并进来了。
-                  _Tiles(
-                    stats: stats,
-                    breakdown: breakdown,
-                    breakdownError: breakdownError,
-                    breakdownLoading: breakdownLoading,
-                    onRetryBreakdown: _loadBreakdown,
-                  ),
-                  if (_advice.isNotEmpty) ...[
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeader(title: s.navOverview, subtitle: s.overviewSubtitle),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: load,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(26, 16, 26, 30),
+                children: [
+                  if (loading) const _Loading() else if (error != null) _ErrorBlock(message: error!, onRetry: load) else ...[
+                    _HeroCard(
+                      state: widget.state,
+                      stats: stats,
+                      onRestart: _restart,
+                      onConfigGuide: _openConfigGuide,
+                      onGoto: _goto,
+                    ),
+                    if (_reviewItems.isNotEmpty) _ReviewCard(key: _reviewKey, items: _reviewItems, onResolve: _resolve),
+                    const SizedBox(height: 16),
+                    // 一排三张卡：今日用量 · 缓存命中率 · 当前上下文构成。
+                    // 上下文卡原来单独占一整行（`_ContextBoard`），用户 2026-10-25 问
+                    // 「为什么上下文构成还在这一行？而不是跟用量、命中率在同一行？」——并进来了。
+                    _Tiles(
+                      stats: stats,
+                      breakdown: breakdown,
+                      breakdownError: breakdownError,
+                      breakdownLoading: breakdownLoading,
+                      onRetryBreakdown: _loadBreakdown,
+                    ),
+                    if (_advice.isNotEmpty) ...[
+                      const SizedBox(height: 18),
+                      _SectionTitle(IrmiaStrings.of(context).overviewSectionAdvice),
+                      CappedChildren(children: [for (final item in _advice) _adviceCardFor(item)]),
+                    ],
+                    const SizedBox(height: 16),
+                    _ExternalSessionsCard(
+                      sessions: sessions,
+                      error: sessionsError,
+                      loading: sessionsLoading,
+                      onRetry: _loadSessions,
+                    ),
+                    const SizedBox(height: 16),
+                    _FrameworkNotesCard(
+                      notes: notes,
+                      error: notesError,
+                      loading: notesLoading,
+                      onRetry: _loadNotes,
+                    ),
                     const SizedBox(height: 18),
-                    _SectionTitle(IrmiaStrings.of(context).overviewSectionAdvice),
-                    CappedChildren(children: [for (final item in _advice) _adviceCardFor(item)]),
+                    _SectionTitle(IrmiaStrings.of(context).overviewSectionRecent),
+                    _RecentList(stats: stats, onWake: () => unawaited(_restart())),
                   ],
-                  const SizedBox(height: 16),
-                  _ExternalSessionsCard(
-                    sessions: sessions,
-                    error: sessionsError,
-                    loading: sessionsLoading,
-                    onRetry: _loadSessions,
-                  ),
-                  const SizedBox(height: 16),
-                  _FrameworkNotesCard(
-                    notes: notes,
-                    error: notesError,
-                    loading: notesLoading,
-                    onRetry: _loadNotes,
-                  ),
-                  const SizedBox(height: 18),
-                  _SectionTitle(IrmiaStrings.of(context).overviewSectionRecent),
-                  _RecentList(stats: stats, onWake: () => unawaited(_restart())),
                 ],
-              ],
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -523,20 +544,21 @@ class _ErrorBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
         border: Border.all(color: IrmiaTheme.danger.withValues(alpha: 0.4)),
+        boxShadow: mood.cardShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(IrmiaStrings.of(context).overviewLoadFailedTitle, style: TextStyle(color: IrmiaTheme.danger, fontWeight: FontWeight.w600)),
           const SizedBox(height: 6),
-          Text(message, style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant)),
+          Text(message, style: TextStyle(fontSize: 12.5, color: mood.muted)),
           const SizedBox(height: 12),
           OutlinedButton(
             onPressed: () => unawaited(onRetry()),
@@ -567,14 +589,14 @@ class _HeroCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       padding: const EdgeInsets.all(22),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: mood.edge),
+        boxShadow: mood.cardShadow,
       ),
       child: Row(
         children: [
@@ -593,23 +615,23 @@ class _HeroCard extends StatelessWidget {
                 // 界面过去自己按 `paused` 拼"已暂停（预算耗尽）"，而那时候她早就跑起来了
                 // （用户 2026-10-05 报的假话）。现在这里一个字都不推断。
                 Text(state.stateText,
-                    style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w600)),
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: mood.heading)),
                 if (state.stateNote.isNotEmpty) ...[
                   const SizedBox(height: 4),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(Icons.history_rounded, size: 14, color: scheme.onSurfaceVariant),
+                      Icon(Icons.history_rounded, size: 14, color: mood.muted),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(state.stateNote,
-                            style: TextStyle(fontSize: 12, height: 1.5, color: scheme.onSurfaceVariant)),
+                            style: TextStyle(fontSize: 12, height: 1.5, color: mood.muted)),
                       ),
                     ],
                   ),
                 ],
                 const SizedBox(height: 4),
-                Text(state.subText, style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant)),
+                Text(state.subText, style: TextStyle(fontSize: 12.5, color: mood.muted)),
               ],
             ),
           ),
@@ -660,14 +682,15 @@ class _ReviewCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       margin: const EdgeInsets.only(top: 16),
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
         border: Border.all(color: IrmiaTheme.warn),
+        boxShadow: mood.cardShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -685,9 +708,9 @@ class _ReviewCard extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(item['name']?.toString() ?? item['callId']?.toString() ?? '?',
-                            style: const TextStyle(fontWeight: FontWeight.w500)),
+                            style: TextStyle(fontWeight: FontWeight.w500, color: mood.ink)),
                         Text(AppState.hhmm(item['at']?.toString() ?? ''),
-                            style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+                            style: TextStyle(fontSize: 11.5, color: mood.muted)),
                       ],
                     ),
                   ),
@@ -902,15 +925,15 @@ class _TileShell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       padding: const EdgeInsets.all(Space.x4),
       clipBehavior: clipBehavior,
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: mood.edge),
+        boxShadow: mood.cardShadow,
       ),
       child: child,
     );
@@ -1266,17 +1289,18 @@ class _AdviceCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final body = Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: mood.edge),
+        boxShadow: mood.cardShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(advice.text(IrmiaStrings.of(context)), style: const TextStyle(fontSize: 13.5)),
+          Text(advice.text(IrmiaStrings.of(context)), style: TextStyle(fontSize: 13.5, color: mood.ink)),
           if (onAct != null) ...[
             const SizedBox(height: 6),
             // 按钮文案是**服务端给的**（`actLabel`）：四个动作的名字由产出建议的那一侧定，
@@ -1303,8 +1327,8 @@ class _AdviceCard extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
         child: onTap == null
             ? body
             : InkWell(
@@ -1495,6 +1519,7 @@ class _ExternalSessionsCard extends StatelessWidget {
     final unread = list.fold<int>(0, (sum, row) => sum + row.unread);
 
     return _Card(
+      icon: Icons.forum_outlined,
       title: IrmiaStrings.of(context).overviewExternalSessions,
       // 用户 ② 指定的文案：只讲这张卡收什么、消息去哪。
       // 这里原先挂着一句接口限制（"官方接口只推单聊与 @ 她的群消息——群里没 @ 的话到不了这里"），
@@ -1795,6 +1820,7 @@ class _FrameworkNotesCard extends StatelessWidget {
     final history = [for (final note in list) if (note.historical) note];
     final ordered = [...current, ...history];
     return _Card(
+      icon: Icons.notifications_active_outlined,
       title: IrmiaStrings.of(context).overviewFrameworkNote,
       // 用户 ②：这张卡不要副标题（原来那句是"外部消息里的注入迹象，以及框架自己发出的告警。"）。
       // 每条提示自己带类别徽章与来源，标题已经说清这是什么地方。
@@ -1915,9 +1941,10 @@ class _QuoteBlock extends StatelessWidget {
 /// 2026-10-25 那张卡并进三卡一排之后，那个数挪进了卡内的第三行（见 [_ContextTile]）——
 /// 于是这一格连同它的参数一起删掉，免得留一个"永远没人传"的口子。
 class _Card extends StatelessWidget {
-  const _Card({required this.title, required this.children, this.note});
+  const _Card({required this.title, required this.children, this.note, this.icon});
 
   final String title;
+  final IconData? icon;
 
   /// 副标题：一句话说清这张卡收什么。**不写就整块不占高度**——
   /// 「框架提示」那张卡按用户 ② 的要求不摆副标题（条目自带类别徽章，标题已经够用）。
@@ -1927,25 +1954,19 @@ class _Card extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final note = this.note;
-    return Container(
+    return MoodPanelFrame(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+          MoodPanelTop(icon: icon ?? Icons.dashboard_outlined, title: title),
           if (note != null && note.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(note,
-                  style: TextStyle(fontSize: 12.5, height: 1.5, color: scheme.onSurfaceVariant)),
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: mood.muted)),
             ),
           const SizedBox(height: 12),
           ...children,
@@ -2634,7 +2655,6 @@ class _RecentList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final events = ((stats?['recent'] as List?) ?? const [])
         .whereType<Map>()
         .map((e) => e.cast<String, dynamic>())
@@ -2654,32 +2674,38 @@ class _RecentList extends StatelessWidget {
       );
     }
 
-    return Column(
-      children: [
-        for (final e in events)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: scheme.outlineVariant)),
+    final mood = MoodPalette.of(context);
+    return MoodPanelFrame(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+      child: Column(
+        children: [
+          for (var i = 0; i < events.length; i++)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              decoration: i == 0
+                  ? null
+                  : BoxDecoration(
+                      border: Border(top: BorderSide(color: mood.edge)),
+                    ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(AppState.hhmm(events[i]['ts']?.toString() ?? ''),
+                      style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11.5,
+                          color: mood.muted)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(events[i]['summary']?.toString() ?? events[i]['type']?.toString() ?? '',
+                        style: TextStyle(fontSize: 13.5, color: mood.ink)),
+                  ),
+                ],
+              ),
             ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(AppState.hhmm(e['ts']?.toString() ?? ''),
-                    style: TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 11.5,
-                        color: scheme.onSurfaceVariant)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(e['summary']?.toString() ?? e['type']?.toString() ?? '',
-                      style: const TextStyle(fontSize: 13.5)),
-                ),
-              ],
-            ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 

@@ -26,7 +26,7 @@ import test, { type TestContext } from 'node:test';
 
 import { defaultConfig, DEFAULT_ASK_HUMAN_TIMEOUT_MIN, type AppConfig } from '../src/config/config.ts';
 import { EventLog } from '../src/log/event-log.ts';
-import type { AppEvent, Projection, TurnEnd, Visibility } from '../src/log/types.ts';
+import type { AppEvent, AppEventType, Projection, TurnEnd, Visibility } from '../src/log/types.ts';
 import { defaultVisibility } from '../src/log/types.ts';
 import type { DsClient, DsRequest, DsStreamResult } from '../src/model/ds-client.ts';
 import { inputContentText, NOW_LAYER_BANNER, type RenderPersona } from '../src/model/render.ts';
@@ -38,8 +38,10 @@ import { applyOne, fold } from '../src/state/fold.ts';
 import { buildDashboard } from '../src/web/server.ts';
 import { createAdminTools } from '../src/tools/admin.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
+import { isMessageItem } from './helpers/render-assert.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
 
 // ──────────────────────────────── 常量与替身 ────────────────────────────────
 
@@ -135,7 +137,7 @@ interface Harness {
   append: (type: string, data: unknown, ts?: string) => AppEvent;
   writeEventForTest: (type: string, data: unknown, visibility: Visibility) => number;
   events: () => Promise<AppEvent[]>;
-  ofType: <T extends AppEvent['type']>(type: T) => Promise<Array<Extract<AppEvent, T>>>;
+  ofType: <T extends AppEventType>(type: T) => Promise<Array<Extract<AppEvent, { type: T }>>>;
   advanceMs: (ms: number) => void;
 }
 
@@ -183,7 +185,13 @@ async function makeHarness(t: TestContext, script: ScriptedResult[]): Promise<Ha
   const model = fakeModel(script);
   const config: AppConfig = {
     ...defaultConfig(dir),
-    tools: { destructiveEnabled: false, planMode: false, disabled: [], askHumanTimeoutMin: 30 },
+    tools: {
+      ...defaultConfig(dir).tools,
+      destructiveEnabled: false,
+      planMode: false,
+      disabled: [],
+      askHumanTimeoutMin: 30,
+    },
   };
   const loop = new RealLoop({
     log,
@@ -218,8 +226,8 @@ async function makeHarness(t: TestContext, script: ScriptedResult[]): Promise<Ha
     writeEventForTest: (type, data, visibility) =>
       writeEvent(type, data, visibility, clock.now.toISOString()).seq,
     events,
-    ofType: async <T extends AppEvent['type']>(type: T): Promise<Array<Extract<AppEvent, T>>> =>
-      (await events()).filter((event): event is Extract<AppEvent, T> => event.type === type),
+    ofType: async <T extends AppEventType>(type: T): Promise<Array<Extract<AppEvent, { type: T }>>> =>
+      eventsOfType(await events(), type),
     advanceMs: (ms: number) => {
       clock.now = new Date(clock.now.getTime() + ms);
     },
@@ -294,10 +302,10 @@ function renderedTexts(h: Harness, events: readonly AppEvent[]): Array<{ role: s
     lane: 'heavy',
     contact: null,
     loadImage: null,
+    channelRender: null,
   });
   return request.input
-    .filter((item): item is { type: 'message'; role: string; content: string | never[] } =>
-      item.type === 'message')
+    .filter(isMessageItem)
     .map(item => ({ role: item.role, text: inputContentText(item.content) }));
 }
 
@@ -526,7 +534,7 @@ test('她问人 ⑤：卡的标题与按钮由框架写死，她只能给 questi
   assert.equal(asked.length, 1);
   // 第一道：写进日志的那条事件是**闭集**——多给的字段一律丢，冒充不了系统
   assert.deepEqual(
-    Object.keys(asked[0]!.data as Record<string, unknown>).sort(),
+    Object.keys(asked[0]!.data).sort(),
     ['context', 'question', 'source', 'turn'],
     'human/asked 的负载是闭集：她给不了 title/acceptLabel/kind，更给不了 source:system',
   );

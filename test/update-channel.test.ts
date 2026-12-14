@@ -14,6 +14,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
+import type { JsonObject } from '../src/config/config.ts';
 import {
   applyUpdateChannelToDoc,
   isUpdateChannel,
@@ -22,7 +23,7 @@ import {
   verifyUpdateChannelWrite,
 } from '../src/update/channel-write.ts';
 
-const doc = (): Record<string, unknown> => ({
+const doc = (): JsonObject => ({
   $comment: ['手写注释'],
   schemaVersion: 1,
   budget: { softRatio: 0.8 },
@@ -50,7 +51,7 @@ describe('isUpdateChannel / readSavedUpdateChannel', () => {
 describe('applyUpdateChannelToDoc：只碰这一格', () => {
   test('合法且不同 ⇒ 只改 update.channel，其余原样', () => {
     const target = doc();
-    const before = JSON.parse(JSON.stringify(target)) as Record<string, unknown>;
+    const before = JSON.parse(JSON.stringify(target)) as JsonObject;
     const result = applyUpdateChannelToDoc(target, 'stable');
     assert.deepEqual([result.changed, result.problem], [true, null]);
     assert.equal((target['update'] as Record<string, unknown>)['channel'], 'stable');
@@ -83,7 +84,7 @@ describe('applyUpdateChannelToDoc：只碰这一格', () => {
   });
 
   test('没有 update 段 ⇒ 合法地补一段（缺省配置的形状）', () => {
-    const target: Record<string, unknown> = { schemaVersion: 1 };
+    const target: JsonObject = { schemaVersion: 1 };
     const result = applyUpdateChannelToDoc(target, 'stable');
     assert.equal(result.changed, true);
     assert.deepEqual(target['update'], { channel: 'stable' });

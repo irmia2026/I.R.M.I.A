@@ -47,12 +47,14 @@ import test, { type TestContext } from 'node:test';
 
 import { CONTEXT_IMAGE_HARD_BYTES, readFileImage } from '../src/channel/attachment-store.ts';
 import { EventLog } from '../src/log/event-log.ts';
-import { EVENT_VISIBILITY, resolveEventVisibility, type AppEvent, type Visibility } from '../src/log/types.ts';
-import { render, type RenderImageRef, type RenderedRequest } from '../src/model/render.ts';
+import { EVENT_VISIBILITY, resolveEventVisibility, type AppEvent, type AppEventType, type Visibility } from '../src/log/types.ts';
+import { inputContentText, render, type RenderImageRef, type RenderedRequest } from '../src/model/render.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { buildCatalogRegistry } from '../src/tools/catalog.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType } from './helpers/events.ts';
+import { isMessageItem, type MessageInputItem } from './helpers/render-assert.ts';
 
 const TZ = 'Asia/Shanghai';
 
@@ -72,7 +74,7 @@ interface Rig {
   events: AppEvent[];
   call: (name: string, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }>;
   request: () => RenderedRequest;
-  ofType: (type: string) => AppEvent[];
+  ofType: <T extends AppEventType>(type: T) => Array<Extract<AppEvent, { type: T }>>;
 }
 
 /**
@@ -194,7 +196,8 @@ async function makeRig(t: TestContext): Promise<Rig> {
       stateBytes: null,
       stateBudgetBytes: null,
     }),
-    ofType: (type) => events.filter((e) => e.type === type),
+    ofType: <T extends AppEventType>(type: T): Array<Extract<AppEvent, { type: T }>> =>
+      eventsOfType(events, type),
   };
 }
 
@@ -211,8 +214,8 @@ function imageUrls(r: RenderedRequest): string[] {
 /** 请求体里所有 assistant 消息的正文（顺序即进请求体的顺序） */
 function assistantTexts(r: RenderedRequest): string[] {
   return r.input
-    .filter((item) => item.type === 'message' && item.role === 'assistant')
-    .map((item) => (typeof item.content === 'string' ? item.content : JSON.stringify(item.content)));
+    .filter((item): item is MessageInputItem => isMessageItem(item) && item.role === 'assistant')
+    .map((item) => inputContentText(item.content));
 }
 
 // ─────────────────── ① vision_read inline：请求体里真有 image part ───────────────────

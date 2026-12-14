@@ -674,7 +674,7 @@ export class BudgetGuard {
   }
 
   private writeExhausted(breach: BudgetBreach, p: Projection | null): void {
-    if (this.emit === null) return;
+    if (this.emit == null) return;
     if (this.exhaustedWritten.has(breach.layer)) return;
     this.exhaustedWritten.add(breach.layer);
     // 投影里这个停顿已记过账（例如刚恢复回来就再次越线）——不重复写同一条事实

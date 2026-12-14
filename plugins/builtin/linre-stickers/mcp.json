@@ -5,6 +5,10 @@
     "args": ["server.mjs"],
     "requestTimeoutMs": 20000,
     "maxInFlight": 2,
-    "toolsCache": true
+    "toolsCache": true,
+    "tools": {
+      "sticker_find": { "sideEffect": "none", "executionMode": "parallel" },
+      "sticker_steal": { "sideEffect": "destructive", "executionMode": "exclusive" }
+    }
   }
 ]

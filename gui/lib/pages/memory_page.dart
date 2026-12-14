@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import '../app.dart';
 import '../theme.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 /// 记忆页 —— 她的长期记忆（`data/workspace/MEMORIES/`）。
@@ -172,32 +173,44 @@ class _MemoryPageState extends State<MemoryPage> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Column(
-      children: [
-        const PageHeader(title: '记忆', subtitle: '她的长期记忆：事实、流水账与日记'),
-        Expanded(
-          child: loading
-              ? const Center(child: CircularProgressIndicator())
-              : error != null
-                  ? _notice(scheme, '读取失败：$error', retry: true)
-                  : Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _rail(scheme),
-                        VerticalDivider(width: 1, color: scheme.outlineVariant),
-                        Expanded(child: _reader(scheme)),
-                      ],
-                    ),
-        ),
-      ],
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        children: [
+          const PageHeader(title: '记忆', subtitle: '她的长期记忆：事实、流水账与日记'),
+          Expanded(
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : error != null
+                    ? _notice(scheme, '读取失败：$error', retry: true)
+                    : Padding(
+                        padding: const EdgeInsets.fromLTRB(26, 12, 26, 22),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _rail(scheme),
+                            const SizedBox(width: 16),
+                            Expanded(
+                              child: MoodPanelFrame(
+                                padding: EdgeInsets.zero,
+                                child: _reader(scheme),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+          ),
+        ],
+      ),
     );
   }
 
   Widget _rail(ColorScheme scheme) {
     return SizedBox(
       width: 320,
-      child: Container(
-        color: scheme.surfaceContainerHighest.withValues(alpha: 0.3),
+      child: MoodPanelFrame(
+        padding: EdgeInsets.zero,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
           children: [
@@ -223,6 +236,7 @@ class _MemoryPageState extends State<MemoryPage> {
   }
 
   Widget _summary(ColorScheme scheme) {
+    final mood = MoodPalette.of(context);
     final facts = (view?['facts'] as Map?)?.cast<String, dynamic>();
     final cron = ((view?['maintain'] as Map?)?['cron'] ?? '') as Object;
     final items = ((facts?['sections'] as List?) ?? const [])
@@ -236,23 +250,20 @@ class _MemoryPageState extends State<MemoryPage> {
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
+        color: mood.chipBg,
+        borderRadius: BorderRadius.circular(MoodPalette.radius - 5),
+        border: Border.all(color: mood.edge),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('记忆概览',
-              style: TextStyle(
-                  fontSize: 12, fontWeight: FontWeight.w600, color: scheme.onSurface)),
-          const SizedBox(height: 6),
+          const MoodPanelTop(icon: Icons.auto_stories_outlined, title: '记忆概览'),
+          const SizedBox(height: 8),
           for (final line in lines)
             Padding(
               padding: const EdgeInsets.only(bottom: 2),
               child: Text(line,
-                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant, height: 1.4)),
+                  style: TextStyle(fontSize: 11.5, color: mood.muted, height: 1.4)),
             ),
         ],
       ),

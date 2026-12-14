@@ -322,7 +322,7 @@ describe('v78⑤：索引里那条路径读得到、改不了', () => {
 
     const { registry } = await buildCatalogRegistry({
       dataDir: join(dir, 'data'),
-      timers: new TimerStore({ dir: join(dir, 'data'), fire: () => {} }),
+      timers: new TimerStore(join(dir, 'data', 'timers.json')),
       emit: () => {},
       destructiveEnabled: true,
     });

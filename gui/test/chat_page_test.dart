@@ -73,9 +73,37 @@ class _FakeApi extends IrmiaApi {
     return {'ok': true};
   }
 
+  /// 每次 `POST` 请求的路径与载荷（验附件随 wake 提交、急停命令等）。
+  final posted = <({String path, Map<String, dynamic> body})>[];
+
+  /// 每次 `uploadMedia` 上传的文件名记录。
+  final uploaded = <String>[];
+
   @override
-  Future<dynamic> post(String path, Map<String, dynamic> body, {String? confirm, Duration? timeout}) async =>
-      {'ok': true};
+  Future<dynamic> post(String path, Map<String, dynamic> body, {String? confirm, Duration? timeout}) async {
+    posted.add((path: path, body: body));
+    return {'ok': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> uploadMedia({
+    required String filename,
+    required List<int> bytes,
+    String? contentType,
+    Duration? timeout,
+  }) async {
+    uploaded.add(filename);
+    return <String, dynamic>{
+      'id': 'att-${uploaded.length}',
+      'kind': (contentType ?? '').startsWith('image/') ? 'image' : 'file',
+      'type': contentType ?? 'application/octet-stream',
+      'name': filename,
+      'size': bytes.length,
+      'sha256': 'sha-${uploaded.length}',
+      'url': '/api/media/uploads/2026-12-09/$filename',
+      'localPath': '/data/media/uploads/2026-12-09/$filename',
+    };
+  }
 
   /// 不发真实 SSE：本页只验历史渲染这一条路径
   @override
@@ -158,6 +186,7 @@ void main() {
     Map<String, dynamic>? contacts,
     bool sessionsFail = false,
     ThemeData? theme,
+    ChatAttachmentPicker? attachmentPicker,
   }) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1.0;
@@ -170,7 +199,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       // 默认亮主题；暗主题那两处白描边的用例显式传 IrmiaTheme.dark()
       theme: theme ?? IrmiaTheme.light(),
-      home: Scaffold(body: ChatPage(state: state)),
+      home: Scaffold(body: ChatPage(state: state, attachmentPicker: attachmentPicker)),
     ));
     await tester.pump();
     // 进页面那一屏要**排完版再等动画走完**：`_scrollToEnd` 是滚到底的动画，
@@ -535,7 +564,10 @@ void main() {
 
     await tester.drag(find.byType(CustomScrollView), const Offset(0, 4000));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
+    // 等拖拽惯性完全停稳后再量 before，避免惯性减速尾帧把像素差算到锚定头上
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(api.requested.any((p) => p.contains('from_seq=41')), isTrue, reason: '翻页已经发出去了');
     final before = tester.getTopLeft(find.text('第 245 句')).dy;
 
@@ -944,5 +976,88 @@ void main() {
 
   testWidgets('工具行「出错」暗模：同一个红，没被换成 errorOn', (tester) async {
     await expectErrorTone(tester, IrmiaTheme.dark());
+  });
+
+  // ─────────── Phase 2 新交互：附件上传、只读引擎标、Webhook/Presence、子代理过滤 ───────────
+
+  testWidgets('附件上传：预览芯片可移除，支持无字仅附件通过 wake 提交', (tester) async {
+    final api = await pumpChat(
+      tester,
+      history: const [],
+      attachmentPicker: () async => const [
+        PickedChatAttachment(filename: 'a.png', bytes: [1, 2, 3], contentType: 'image/png'),
+        PickedChatAttachment(filename: 'note.txt', bytes: [65, 66], contentType: 'text/plain'),
+      ],
+    );
+
+    await tester.tap(find.byKey(const ValueKey('chat-attach-button')));
+    await tester.pumpAndSettle();
+
+    expect(api.uploaded, ['a.png', 'note.txt']);
+    expect(find.byKey(const ValueKey('chat-attachments-bar')), findsOneWidget);
+    expect(find.text('a.png'), findsOneWidget);
+    expect(find.text('note.txt'), findsOneWidget);
+
+    // 移除第一个附件
+    await tester.tap(find.byKey(const ValueKey('chat-attachment-remove-0')));
+    await tester.pumpAndSettle();
+    expect(find.text('a.png'), findsNothing);
+    expect(find.text('note.txt'), findsOneWidget);
+
+    // 无字仅附件直接发送
+    await tester.tap(find.byKey(const ValueKey('chat-send')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('chat-attachments-bar')), findsNothing);
+    final wakeCalls = api.posted.where((c) => c.path == '/api/commands/wake').toList();
+    expect(wakeCalls, hasLength(1));
+    expect(wakeCalls.single.body['note'], '');
+    final sentAttachments = wakeCalls.single.body['attachments'] as List<dynamic>;
+    expect(sentAttachments, hasLength(1));
+    expect((sentAttachments.single as Map)['name'], 'note.txt');
+  });
+
+  testWidgets('子代理事件（agentId 非空）不进入主对话流', (tester) async {
+    await pumpChat(tester, history: [
+      evt(1, 'message/assistant', {'text': '主代理的话'}),
+      <String, dynamic>{
+        'seq': 2,
+        'ts': '2026-09-30T02:00:02.000Z',
+        'type': 'message/assistant',
+        'agentId': 'sub-worker-1',
+        'data': <String, dynamic>{'text': '子代理内部发言不应上屏'},
+      },
+    ]);
+
+    expect(find.text('主代理的话'), findsOneWidget);
+    expect(find.text('子代理内部发言不应上屏'), findsNothing);
+  });
+
+  testWidgets('wake/webhook 与 presence/entered|left 复用右侧 420 宽提醒卡', (tester) async {
+    await pumpChat(tester, history: [
+      evt(1, 'wake/webhook', {'title': 'CI 构建完成', 'message': '主干测试全绿'}),
+      evt(2, 'presence/entered', {'sid': 'qq:group:1001', 'label': '开发群', 'trigger': 'mention'}),
+      evt(3, 'presence/left', {'sid': 'qq:group:1001', 'label': '开发群', 'reason': 'explicit', 'trigger': 'leave_channel'}),
+    ]);
+
+    final webhookCard = find.byKey(const ValueKey('webhook-card'));
+    final presenceCards = find.byKey(const ValueKey('presence-card'));
+    expect(webhookCard, findsOneWidget);
+    expect(presenceCards, findsNWidgets(2));
+    expect(tester.getSize(webhookCard).width, 420);
+    expect(tester.getSize(presenceCards.first).width, 420);
+    expect(find.text('CI 构建完成'), findsOneWidget);
+    expect(find.text('主干测试全绿'), findsOneWidget);
+    expect(find.text('已进入频道'), findsOneWidget);
+    expect(find.text('已离开频道'), findsOneWidget);
+    expect(find.textContaining('开发群'), findsNWidgets(2));
+  });
+
+  testWidgets('页头展示只读引擎状态标', (tester) async {
+    await pumpChat(tester, history: const []);
+    final badge = find.byKey(const ValueKey('chat-engine-badge'));
+    expect(badge, findsOneWidget);
+    // 只读展示，不包含 Switch 或热切按钮
+    expect(find.descendant(of: badge, matching: find.byType(Switch)), findsNothing);
   });
 }

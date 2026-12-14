@@ -70,6 +70,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 export function skillFilePathProblem(path: string): string | null {
   if (path === '') return 'files[].path 不能为空';
   if (path.length > FILE_PATH_MAX_CHARS) return `files[].path 太长了（超过 ${FILE_PATH_MAX_CHARS} 字符）`;
+  if (/[\u0000-\u001f\u007f]/u.test(path)) return `files[].path 不能包含控制字符：收到「${path}」`;
   if (/^[a-zA-Z]:/u.test(path) || path.startsWith('/') || path.startsWith('\\')) {
     return `files[].path 必须是相对技能目录的路径，收到绝对路径形态「${path}」`;
   }
@@ -78,7 +79,8 @@ export function skillFilePathProblem(path: string): string | null {
   if (parts.some((part) => part === '' || part === '.' || part === '..')) {
     return `files[].path 里有空的或上跳的路径段（不接受 ..）：收到「${path}」`;
   }
-  if (parts[parts.length - 1] === SKILL_FILE_NAME) {
+  // Windows 文件系统大小写不敏感：skill.md / Skill.MD 都会覆写 SKILL.md，必须不区分大小写拦截
+  if (parts[parts.length - 1]!.toLowerCase() === SKILL_FILE_NAME.toLowerCase()) {
     return `files[].path 不许是 ${SKILL_FILE_NAME}：正文有它自己那一格（body），`
       + '从这里塞进来会绕过正文的长度校验';
   }
@@ -206,9 +208,27 @@ function hashOf(text: string): string {
 
 // ──────────────────────────────── 卡面（人看到的那两段话） ────────────────────────────────
 
-/** 卡面上那行"它会带什么"：`scripts/` **单列**（用户批的 D8：那是可执行内容） */
+/** 任意路径下都视为可执行/脚本风险文件的扩展名（全小写匹配） */
+const EXECUTABLE_SCRIPT_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.ps1', '.psm1', '.psd1', '.bat', '.cmd', '.sh', '.bash', '.zsh',
+  '.py', '.pyw', '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts',
+  '.vbs', '.vbe', '.wsf', '.wsh', '.rb', '.pl', '.php',
+  '.exe', '.dll', '.com', '.msi',
+]);
+
+function isExecutableSkillFile(path: string): boolean {
+  const lower = path.toLowerCase();
+  const segments = lower.split('/');
+  if (segments.length >= 2 && segments.slice(0, -1).includes('scripts')) return true;
+  const leaf = segments[segments.length - 1] ?? '';
+  const dot = leaf.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return EXECUTABLE_SCRIPT_EXTENSIONS.has(leaf.slice(dot));
+}
+
+/** 卡面上那行"它会带什么"：`scripts/`（不区分大小写）及任意目录下的可执行脚本扩展名全部**单列**（用户批的 D8） */
 export function skillScriptNames(files: ReadonlyArray<{ path: string }>): string[] {
-  return files.filter((file) => file.path.startsWith('scripts/')).map((file) => file.path);
+  return files.filter((file) => isExecutableSkillFile(file.path)).map((file) => file.path);
 }
 
 /** `skill-*` 那一支的 `question`（与 `grantQuestionOf` 同一处口径：一进制，界面读同一串字节） */
@@ -228,7 +248,8 @@ export function skillGrantContextOf(request: SkillGrantRequest): string {
     lines.push('来源：这份申请单是她自己写的（名字、描述、正文、随包文件都来自那张单子）；'
       + '框架只校验格式与安全边界，一个字都没替她补。');
     const scripts = skillScriptNames(request.files);
-    const others = request.files.filter((file) => !file.path.startsWith('scripts/'));
+    const scriptSet = new Set(scripts);
+    const others = request.files.filter((file) => !scriptSet.has(file.path));
     if (scripts.length > 0) {
       // **这一行是用户点名的风险点**（D8）：装技能 = 引入可执行内容，而本机上真发生过
       lines.push(`风险点：它带 ${scripts.length} 个可执行脚本（scripts/）：${scripts.join('、')}`

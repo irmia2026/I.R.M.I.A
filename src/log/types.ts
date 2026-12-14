@@ -352,9 +352,25 @@ export interface WakeFile extends EventEnvelope<'wake/file', {
   dedupeKey?: string;
 }> {}
 
+export type IngressSeverity = 'info' | 'warning' | 'critical';
+
 export interface WakeWebhook extends EventEnvelope<'wake/webhook', {
   path: string; body: string; headers: Record<string, string>;
   dedupeKey?: string;
+  /** Ingress 源标识（经 `.ingress-sources.json` 鉴权命中时填入） */
+  ingressSourceId?: string;
+  /** 结构化 ingress 字段（解析自 webhook 载荷，全部可选） */
+  source?: string;
+  kind?: string;
+  severity?: IngressSeverity | (string & {});
+  title?: string;
+  message?: string;
+  observedAt?: string;
+  /**
+   * 是否唤醒 turn：缺省或 `true` 正常入队唤醒；`false` 仅记账落库（`visibility:'internal'`），
+   * `state/fold.ts` 门控不将其加入 `projection.pending`。
+   */
+  wake?: boolean;
 }> {}
 
 /**
@@ -376,8 +392,32 @@ export interface AuthzDenied extends EventEnvelope<'authz/denied', {
   code: string;
 }> {}
 
+export type ManualAttachmentKind = 'image' | 'text' | 'file';
+
+/** GUI 桌面端上传并随 `wake/manual` 附带的附件元数据 */
+export interface ManualAttachment {
+  id: string;
+  kind: ManualAttachmentKind;
+  /** MIME 型别（如 `image/png`、`text/plain`、`application/pdf`） */
+  type: string;
+  /** 原始文件名（已做安全清理） */
+  name: string;
+  size: number;
+  sha256: string;
+  /** 相对 API 路径（如 `/api/media/uploads/YYYY-MM-DD/<sha16>-<name>`） */
+  url: string;
+  /** 本机落盘绝对路径（位于 `<dataDir>/media/uploads/` 内） */
+  localPath: string;
+  /** 文本/代码类附件的前段摘要（≤2000 字） */
+  excerpt?: string;
+  /** `excerpt` 是否被截断 */
+  truncated?: boolean;
+}
+
 export interface WakeManual extends EventEnvelope<'wake/manual', {
   note: string; dedupeKey?: string;
+  /** 随本条桌面消息上传的附件（图片直通多模态，文本/代码附摘要） */
+  attachments?: ManualAttachment[];
   /**
    * 带人唤醒：本机用户说话时带上 `config.persona.owner`，于是对应关系档案注入。
    * 缺省 = 不带人（子代理任务文本、外部脚本的裸注入）。
@@ -555,6 +595,8 @@ export interface WakeChannel extends EventEnvelope<'wake/channel', {
   person: string;
   /** 平台给的**昵称/群名片**（只用于显示认人；**不是身份**——身份永远按 id 判） */
   nickname?: string;
+  /** 平台给的群成员角色（官方群消息里带；如 member / admin / owner，仅作显示用，不作身份/权限判据） */
+  memberRole?: string;
   /** 会话标识（群 openid 或用户 openid——speak 回投目标） */
   chatId: string;
   text: string;
@@ -572,6 +614,11 @@ export interface WakeChannel extends EventEnvelope<'wake/channel', {
    * 它只是留个线索（比如全量群消息模式下，content 里的 @ 前缀已被官方去掉，这是唯一还看得出指向的字段）。
    */
   mentionsMe?: boolean;
+  /**
+   * 唤醒缘由：缺省表示常规唤醒（私聊 / @ / 关键词提及 / 戳一戳）；
+   * `'presence'` 表示林芮当前停留在该群窗口，由入站 Hook 将普通群消息提升为防抖唤醒。
+   */
+  wakeReason?: 'presence';
   dedupeKey?: string;
 }> {}
 
@@ -2975,6 +3022,19 @@ export interface ModelRestored extends EventEnvelope<'model/restored', {
 }> {}
 
 /**
+ * 模型流式请求退避重试进度（internal，不进请求体）：
+ * 供桌面端在静默退避期间展示「第 N 次重试 · 等 M 秒」，避免界面长时间静止被误判为卡死。
+ */
+export interface ModelRetryProgress extends EventEnvelope<'model/retry-progress', {
+  turn: number;
+  step: number;
+  attempt: number;
+  delayMs: number;
+  kind: string;
+  lane: ModelLane;
+}> {}
+
+/**
  * **协议切换的留痕**（2026-10-21，协议回退 C-3）。internal：它是审计账，不是给她的输入。
  *
  * 为什么单独一种事件而不塞进 `budget/consumed`：一次切换要能在"没有请求成功"的情况下也留痕
@@ -3440,6 +3500,17 @@ export interface RuntimeRestart extends EventEnvelope<'runtime/restart', {
   wake: boolean;
 }> {}
 
+export interface RuntimeSlowTick extends EventEnvelope<'runtime/slow-tick', {
+  elapsedMs: number;
+  pollMs: number;
+  skipped: number;
+  busy: boolean;
+  turnMs: number;
+  compactMs: number;
+  events: number;
+  eventsThroughSeq?: number;
+}> {}
+
 // ──────────────────────────── 临时目录兜底扫（2026-10-21 加）────────────────────────────
 
 /**
@@ -3510,16 +3581,138 @@ export interface UpdateChecked extends EventEnvelope<'update/checked', {
   reason?: string;
 }> {}
 
+// ──────────────────────────────── 子代理 / 引擎切换 / Presence ────────────────────────────────
+
+export type SubagentStatus = 'running' | 'completed' | 'failed' | 'canceled';
+
+/** 子代理启动（internal，供 `/api/subagents` 与 SSE 观测） */
+export interface SubagentStarted extends EventEnvelope<'subagent/started', {
+  agentId: string;
+  profileId: string;
+  label?: string;
+  parentCallId: string;
+  parentTurn: number;
+  status: 'running';
+  task?: string;
+  tokenLimit?: number;
+}> {}
+
+/** 子代理阶段汇报（internal） */
+export interface SubagentReport extends EventEnvelope<'subagent/report', {
+  agentId: string;
+  profileId: string;
+  parentCallId: string;
+  parentTurn: number;
+  status?: SubagentStatus;
+  report: string;
+  tokensUsed?: number;
+  tokenLimit?: number;
+}> {}
+
+/** 向运行中子代理发送的追加消息（internal） */
+export interface SubagentMessage extends EventEnvelope<'subagent/message', {
+  agentId: string;
+  profileId: string;
+  parentCallId: string;
+  parentTurn: number;
+  status?: SubagentStatus;
+  text: string;
+  by?: string;
+}> {}
+
+/** 子代理正常完成（internal） */
+export interface SubagentFinished extends EventEnvelope<'subagent/finished', {
+  agentId: string;
+  profileId: string;
+  parentCallId: string;
+  parentTurn: number;
+  status: 'completed';
+  report?: string;
+  tokensUsed?: number;
+  tokenLimit?: number;
+  durationMs?: number;
+}> {}
+
+/** 子代理被取消（internal） */
+export interface SubagentCanceled extends EventEnvelope<'subagent/canceled', {
+  agentId: string;
+  profileId: string;
+  parentCallId: string;
+  parentTurn: number;
+  status: 'canceled';
+  reason?: string;
+  by?: string;
+  tokensUsed?: number;
+  tokenLimit?: number;
+}> {}
+
+/** 子代理执行失败（internal） */
+export interface SubagentFailed extends EventEnvelope<'subagent/failed', {
+  agentId: string;
+  profileId: string;
+  parentCallId: string;
+  parentTurn: number;
+  status: 'failed';
+  error: string;
+  code?: string;
+  tokensUsed?: number;
+  tokenLimit?: number;
+}> {}
+
+export type EngineMode = 'native' | 'agy';
+
+/** 运行期 Turn 边界引擎热切留痕（internal） */
+export interface EngineSwitched extends EventEnvelope<'engine/switched', {
+  from: EngineMode;
+  to: EngineMode;
+  driver?: string;
+  persisted?: boolean;
+  reason?: string;
+  by?: string;
+}> {}
+
+/** 频道在场状态迁移触发源 */
+export type PresenceTrigger =
+  | 'enter_channel' | 'leave_channel' | 'read_channel'
+  | 'speak' | 'report' | 'send_media'
+  | 'wake/channel' | 'wake/manual' | 'linre-onebot' | 'ttl_expired' | 'idle_silent';
+
+/** 正式进入某外部频道在场态（visibility: 'model'） */
+export interface PresenceEntered extends EventEnvelope<'presence/entered', {
+  sid: string;
+  label?: string;
+  trigger: Exclude<PresenceTrigger, 'leave_channel' | 'wake/manual' | 'ttl_expired' | 'idle_silent'>;
+  fromSid?: string;
+  callId?: string;
+  wakeSeq?: number;
+  turn?: number;
+}> {}
+
+/** 正式离开某外部频道在场态（visibility: 'model'） */
+export interface PresenceLeft extends EventEnvelope<'presence/left', {
+  sid: string;
+  label?: string;
+  reason: 'explicit' | 'switched' | 'manual_wake' | 'ttl_expired' | 'idle_silent';
+  trigger: PresenceTrigger;
+  toSid?: string;
+  idleMs?: number;
+  silentStreak?: number;
+  callId?: string;
+  wakeSeq?: number;
+  turn?: number;
+}> {}
+
 // ──────────────────────────────── 联合类型 ────────────────────────────────
 
 export type AppEvent =
   | SessionStart | SessionEnd
-  | RuntimeRestart
+  | RuntimeRestart | RuntimeSlowTick
   | TurnStart | TurnEnd | StepStart | StepEnd | StepReasoningProgress
   | UserMessage | AssistantMessage | ReasoningMessage | DeveloperMessage
   | ToolCall | ToolResult
   | WakeTimer | WakeFile | WakeWebhook | WakeManual | WakeHeartbeat | WakeIntention | WakeJob | WakeChannel
   | ChannelMessage | ChannelNotice | ChannelSelfAction | ChannelRead | ChannelTopic | InjectionFlagged | InjectionNoted
+  | PresenceEntered | PresenceLeft
   | ImageAttached | ImageTrace
   | RenderHistoryRewrite
   | TimerSet | TimerFired | TimerCancelled
@@ -3537,14 +3730,16 @@ export type AppEvent =
   | GrantRequested | GrantResolved
   | IntentionRaised | IntentionActed | TodoUpdated
   | JobStarted | JobFinished
+  | SubagentStarted | SubagentReport | SubagentMessage | SubagentFinished | SubagentCanceled | SubagentFailed
   | HumanAsked | HumanAnswered | HumanExpired | HumanTimedOut
   | PlanPending | PlanResolved
   | AuthPasswordSet
   | AuthWebhookTokenRotated
   | TempSwept
   | UpdateChecked
-  | ModelDegraded | ModelRestored | ModelProtocolSwitched | ModelReasoningEcho | ModelRejectRecord | ModelZeroByteRetry
-  | RuntimeModelSwitch;
+  | ModelDegraded | ModelRestored | ModelRetryProgress | ModelProtocolSwitched | ModelReasoningEcho | ModelRejectRecord | ModelZeroByteRetry
+  | RuntimeModelSwitch
+  | EngineSwitched;
 
 export type AppEventType = AppEvent['type'];
 
@@ -3565,6 +3760,7 @@ export const EVENT_VISIBILITY: Record<string, Visibility> = {
   // （`compaction/decision` internal + `wake/manual{via:'compact'}` model）逐字同形。
   // 写成 model 的代价是同一件事在她眼前出现两遍（见 RuntimeRestart 的注释 ②）。
   'runtime/restart': 'internal',
+  'runtime/slow-tick': 'internal',
   'turn/start': 'internal', 'turn/end': 'internal',
   'step/start': 'internal', 'step/end': 'internal',
   // 推理进度的实时读数（2026-10-17）：**刻意 internal，写在这里是让"这条线是有意画的"看得见**
@@ -3701,6 +3897,17 @@ export const EVENT_VISIBILITY: Record<string, Visibility> = {
   // ⚠ 它**不进请求体 ⇒ 不动 `RENDER_VERSION`**：`renderEvents` 的 default 分支不认它。
   'model/reject-record': 'internal',
   'model/zero-byte-retry': 'internal',
+  'model/retry-progress': 'internal',
+  'subagent/started': 'internal',
+  'subagent/report': 'internal',
+  'subagent/message': 'internal',
+  'subagent/finished': 'internal',
+  'subagent/canceled': 'internal',
+  'subagent/failed': 'internal',
+  'engine/switched': 'internal',
+  // Presence 频道进出场状态迁移：显式进模型上下文（#6 方案，RENDER_VERSION v91）
+  'presence/entered': 'model',
+  'presence/left': 'model',
   // 申请单的两条都 **internal，刻意不进她的上下文**（2026-10-11）：
   //   · `grant/requested` —— 她**知道**自己递过单子（工具回执当场回了她一句），
   //     而"框架在下一拍把这份单子拾起来了"是簿记，进上下文只是同一件事渲染两遍；

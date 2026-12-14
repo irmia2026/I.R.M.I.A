@@ -444,6 +444,7 @@ test('失败连击④b：软提醒真的进上下文 —— timeout 那条 outpu
     taskCard: { title: '扫一眼这几个会话', turn: 1, step: 6, todoOpen: [] },
     now: NOW,
     model: 'fake-heavy',
+    channelRender: null,
   });
   const outputs = new Map<string, string>();
   for (const item of rendered.input) {

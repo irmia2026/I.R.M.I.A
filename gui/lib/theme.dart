@@ -66,11 +66,13 @@ class IrmiaTheme {
     // 与 Web token 表对齐的少量覆写：外壳用 surfaceContainer 系。
     // 取值全部来自 [Palette]（见 design_tokens.dart 的映射表）。
     final surface = palette.bg;
+    final cardSurface = palette.card;
     final surfaceContainer = palette.sunken;
     final surfaceHighest = palette.raised;
     final outline = palette.border;
     final onSurface = palette.ink;
     final onVariant = palette.inkFaint;
+    final mood = brightness == Brightness.dark ? MoodPalette.dark : MoodPalette.light;
 
     final base = ThemeData(
       useMaterial3: true,
@@ -89,8 +91,11 @@ class IrmiaTheme {
       fontFamily: Platform.isWindows ? windowsUiFont : null,
       visualDensity: VisualDensity.standard,
       splashFactory: InkSparkle.splashFactory,
-      // 文字三档挂上去：页面取 `IrmiaInk.of(context)` 就有主/次/弱三个语义名
-      extensions: <ThemeExtension<dynamic>>[IrmiaInk.fromPalette(palette)],
+      // 文字三档 + 全壳情绪色板挂上去：页面取 `IrmiaInk.of(context)` / `MoodPalette.of(context)`
+      extensions: <ThemeExtension<dynamic>>[
+        IrmiaInk.fromPalette(palette),
+        mood,
+      ],
     );
 
     // 按钮文字：**只在这里定义一次**。
@@ -132,11 +137,11 @@ class IrmiaTheme {
       // 弹窗圆角统一到卡片那一档（M3 默认是 28，与同一屏里的卡片/输入框不是一个形；
       // 用户 ⑧ 的统一令在这一处过去被漏掉了）。
       dialogTheme: DialogThemeData(
-        backgroundColor: surface,
+        backgroundColor: cardSurface,
         shape: RoundedRectangleBorder(borderRadius: Shape.card),
       ),
       cardTheme: CardThemeData(
-        color: surface,
+        color: cardSurface,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
@@ -572,7 +577,8 @@ class _BreathDotState extends State<BreathDot> with SingleTickerProviderStateMix
   }
 }
 
-class MoodPalette {
+@immutable
+class MoodPalette extends ThemeExtension<MoodPalette> {
   const MoodPalette({
     required this.shell,
     required this.card,
@@ -587,15 +593,116 @@ class MoodPalette {
     required this.track,
     required this.chipBorder,
     required this.chipBg,
+    required this.hover,
+    required this.sheetBg,
+    required this.tabBg,
+    required this.tabActive,
+    required this.statValue,
+    required this.deltaUp,
+    required this.deltaUpBg,
+    required this.deltaDown,
+    required this.deltaDownBg,
     required this.concern,
     required this.warmth,
     required this.shyness,
     required this.joy,
     required this.distress,
     required this.irritation,
+    required this.curiosity,
+    required this.trust,
+    required this.pride,
+    required this.anxiety,
+    required this.longing,
     required this.chartLine,
     required this.chartGrid,
+    required this.chartAreaTop,
+    required this.chartAreaBottom,
+    required this.sheetMask,
+    required this.toneBlueBg,
+    required this.toneBlue,
+    required this.toneGoldBg,
+    required this.toneGold,
+    required this.tonePurpleBg,
+    required this.tonePurple,
+    required this.toneGreenBg,
+    required this.toneGreen,
+    required this.toneRoseBg,
+    required this.toneRose,
+    required this.toneGrayBg,
+    required this.toneGray,
+    required this.cardShadow,
+    required this.tabShadow,
   });
+
+  /// 全壳大面板圆角 19px
+  static const double radius = Shape.radiusPanel;
+
+  /// 上游六维情绪兜底顺序（关切 / 温暖 / 害羞 / 喜悦 / 低落 / 烦躁）
+  static const List<String> emotionOrder = <String>[
+    'concern',
+    'warmth',
+    'shyness',
+    'joy',
+    'distress',
+    'irritation',
+  ];
+
+  /// 本地九维心绪兜底顺序（linre-affect）
+  static const List<String> linreEmotionOrder = <String>[
+    'joy',
+    'sadness',
+    'anger',
+    'anxiety',
+    'longing',
+    'trust',
+    'pride',
+    'shame',
+    'curiosity',
+  ];
+
+  // 情绪球：按主导情绪换一组径向渐变（四套 radial-gradient）
+  static const List<Color> orbSteady = <Color>[
+    Color(0xFFFBFFFF),
+    Color(0xFFE8F5FF),
+    Color(0xFFB7D9F3),
+    Color(0xFF83B3DB),
+    Color(0xFF5B89B4),
+  ];
+  static const List<Color> orbJoy = <Color>[
+    Color(0xFFFFFEFC),
+    Color(0xFFFBF3E5),
+    Color(0xFFECDBC4),
+    Color(0xFFCCBCDA),
+    Color(0xFF97AECF),
+  ];
+  static const List<Color> orbConcern = <Color>[
+    Color(0xFFF8FFFE),
+    Color(0xFFD4EDE9),
+    Color(0xFFAACDCC),
+    Color(0xFF78A6B7),
+    Color(0xFF617D9E),
+  ];
+  static const List<Color> orbIrritation = <Color>[
+    Color(0xFFFFFAFB),
+    Color(0xFFF0DCE9),
+    Color(0xFFC6BED9),
+    Color(0xFF91A0C4),
+    Color(0xFF677DA8),
+  ];
+
+  static const List<double> orbSteadyStops = <double>[0, .17, .45, .68, 1];
+  static const List<double> orbJoyStops = <double>[0, .16, .42, .72, 1];
+  static const List<double> orbConcernStops = <double>[0, .20, .48, .71, 1];
+  static const List<double> orbIrritationStops = <double>[0, .21, .45, .69, 1];
+
+  /// 按主导情绪挑球体渐变：平稳蓝 / 喜悦金 / 关切青 / 烦躁玫紫。
+  /// 同时兼容本地九维心绪与上游六维键。
+  static (List<Color>, List<double>) orbGradient(String? dominant) => switch (dominant) {
+        'joy' || 'pride' => (orbJoy, orbJoyStops),
+        'concern' || 'shyness' || 'shame' || 'longing' || 'curiosity' => (orbConcern, orbConcernStops),
+        'irritation' || 'anger' || 'anxiety' => (orbIrritation, orbIrritationStops),
+        _ => (orbSteady, orbSteadyStops),
+      };
 
   final Color shell;
   final Color card;
@@ -610,22 +717,59 @@ class MoodPalette {
   final Color track;
   final Color chipBorder;
   final Color chipBg;
+  final Color hover;
+  final Color sheetBg;
+  final Color tabBg;
+  final Color tabActive;
+  final Color statValue;
+  final Color deltaUp;
+  final Color deltaUpBg;
+  final Color deltaDown;
+  final Color deltaDownBg;
   final Color concern;
   final Color warmth;
   final Color shyness;
   final Color joy;
   final Color distress;
   final Color irritation;
+  final Color curiosity;
+  final Color trust;
+  final Color pride;
+  final Color anxiety;
+  final Color longing;
   final Color chartLine;
   final Color chartGrid;
+  final Color chartAreaTop;
+  final Color chartAreaBottom;
+  final Color sheetMask;
+  final Color toneBlueBg;
+  final Color toneBlue;
+  final Color toneGoldBg;
+  final Color toneGold;
+  final Color tonePurpleBg;
+  final Color tonePurple;
+  final Color toneGreenBg;
+  final Color toneGreen;
+  final Color toneRoseBg;
+  final Color toneRose;
+  final Color toneGrayBg;
+  final Color toneGray;
+  final List<BoxShadow> cardShadow;
+  final List<BoxShadow> tabShadow;
 
+  /// 按情绪维度键取色：同时兼容本地九维心绪与上游六维键，未知维度回主色。
   Color emotionColor(String key) => switch (key) {
         'concern' => concern,
         'warmth' => warmth,
-        'shyness' => shyness,
+        'shyness' || 'shame' => shyness,
         'joy' => joy,
-        'distress' => distress,
-        'irritation' => irritation,
+        'distress' || 'sadness' => distress,
+        'irritation' || 'anger' => irritation,
+        'curiosity' => curiosity,
+        'trust' => trust,
+        'pride' => pride,
+        'anxiety' => anxiety,
+        'longing' => longing,
         _ => primary,
       };
 
@@ -643,14 +787,49 @@ class MoodPalette {
     track: Color(0xFFF0F4F7),
     chipBorder: Color(0xFFEDF2F6),
     chipBg: Color(0xFFF8FBFD),
+    hover: Color(0xFFF5F9FC),
+    sheetBg: Color(0xFFFDFEFE),
+    tabBg: Color(0xFFF4F7FA),
+    tabActive: Color(0xFF5E82A8),
+    statValue: Color(0xFF4A6E91),
+    deltaUp: Color(0xFF7FA8A2),
+    deltaUpBg: Color(0xFFEEF8F5),
+    deltaDown: Color(0xFFB597A2),
+    deltaDownBg: Color(0xFFF9F1F4),
     concern: Color(0xFF83A9CE),
     warmth: Color(0xFFB4A5C3),
     shyness: Color(0xFF8FBCB3),
     joy: Color(0xFFD7B487),
     distress: Color(0xFFAAB1C0),
     irritation: Color(0xFFC5A6AA),
+    curiosity: Color(0xFF7FB3C4),
+    trust: Color(0xFF88B4A0),
+    pride: Color(0xFFC8A67C),
+    anxiety: Color(0xFFB89CB5),
+    longing: Color(0xFF8EA5CB),
     chartLine: Color(0xFF83ACCC),
     chartGrid: Color(0xFFEAF0F5),
+    chartAreaTop: Color(0x85C2DBED),
+    chartAreaBottom: Color(0x0FE9F4FB),
+    sheetMask: Color(0x381B324E),
+    toneBlueBg: Color(0xFFEDF4FC),
+    toneBlue: Color(0xFF789EC3),
+    toneGoldBg: Color(0xFFFBF6ED),
+    toneGold: Color(0xFFC7A16F),
+    tonePurpleBg: Color(0xFFF5F1F8),
+    tonePurple: Color(0xFFA394BB),
+    toneGreenBg: Color(0xFFEEF8F5),
+    toneGreen: Color(0xFF8CACAA),
+    toneRoseBg: Color(0xFFFBF1F2),
+    toneRose: Color(0xFFBF959E),
+    toneGrayBg: Color(0xFFF1F3F7),
+    toneGray: Color(0xFF9DAAB8),
+    cardShadow: <BoxShadow>[
+      BoxShadow(color: Color(0x0F486484), blurRadius: 45, offset: Offset(0, 15)),
+    ],
+    tabShadow: <BoxShadow>[
+      BoxShadow(color: Color(0x12445A75), blurRadius: 4, offset: Offset(0, 1)),
+    ],
   );
 
   static const MoodPalette dark = MoodPalette(
@@ -667,16 +846,224 @@ class MoodPalette {
     track: Color(0xFF232A3A),
     chipBorder: Color(0xFF2C3138),
     chipBg: Color(0xFF1F242C),
+    hover: Color(0xFF222832),
+    sheetBg: Color(0xFF181C22),
+    tabBg: Color(0xFF1F242C),
+    tabActive: Color(0xFF7FA7D6),
+    statValue: Color(0xFF9CC2E8),
+    deltaUp: Color(0xFF8FD0C6),
+    deltaUpBg: Color(0xFF1C2D2B),
+    deltaDown: Color(0xFFD6A8B6),
+    deltaDownBg: Color(0xFF2D2026),
     concern: Color(0xFF9CC2E8),
     warmth: Color(0xFFC9B8DA),
     shyness: Color(0xFFA5D2C7),
     joy: Color(0xFFE8C899),
     distress: Color(0xFFC0C7D6),
     irritation: Color(0xFFDDB8BD),
+    curiosity: Color(0xFF96CCE0),
+    trust: Color(0xFF9FD0B9),
+    pride: Color(0xFFE2BE90),
+    anxiety: Color(0xFFD0B2CE),
+    longing: Color(0xFFA7BFE6),
     chartLine: Color(0xFF9CC2E8),
     chartGrid: Color(0xFF262B33),
+    chartAreaTop: Color(0x557FA7D6),
+    chartAreaBottom: Color(0x0A7FA7D6),
+    sheetMask: Color(0x660A0D12),
+    toneBlueBg: Color(0xFF1D2938),
+    toneBlue: Color(0xFF9CC2E8),
+    toneGoldBg: Color(0xFF2E271D),
+    toneGold: Color(0xFFE2BE90),
+    tonePurpleBg: Color(0xFF292334),
+    tonePurple: Color(0xFFC5B4DE),
+    toneGreenBg: Color(0xFF1D2C2A),
+    toneGreen: Color(0xFF9FD0C6),
+    toneRoseBg: Color(0xFF302227),
+    toneRose: Color(0xFFDFB3BC),
+    toneGrayBg: Color(0xFF23272F),
+    toneGray: Color(0xFFB3BECB),
+    cardShadow: <BoxShadow>[
+      BoxShadow(color: Color(0x40000000), blurRadius: 30, offset: Offset(0, 12)),
+    ],
+    tabShadow: <BoxShadow>[
+      BoxShadow(color: Color(0x33000000), blurRadius: 4, offset: Offset(0, 1)),
+    ],
   );
 
-  static MoodPalette of(BuildContext context) =>
-      Theme.of(context).brightness == Brightness.dark ? dark : light;
+  /// 优先取挂在 ThemeData 上的 ThemeExtension；测试裸用未注册时按 brightness 兜底。
+  static MoodPalette of(BuildContext context) {
+    final theme = Theme.of(context);
+    return theme.extension<MoodPalette>() ??
+        (theme.brightness == Brightness.dark ? dark : light);
+  }
+
+  @override
+  MoodPalette copyWith({
+    Color? shell,
+    Color? card,
+    Color? ink,
+    Color? heading,
+    Color? title,
+    Color? muted,
+    Color? mutedSoft,
+    Color? edge,
+    Color? primary,
+    Color? primarySoft,
+    Color? track,
+    Color? chipBorder,
+    Color? chipBg,
+    Color? hover,
+    Color? sheetBg,
+    Color? tabBg,
+    Color? tabActive,
+    Color? statValue,
+    Color? deltaUp,
+    Color? deltaUpBg,
+    Color? deltaDown,
+    Color? deltaDownBg,
+    Color? concern,
+    Color? warmth,
+    Color? shyness,
+    Color? joy,
+    Color? distress,
+    Color? irritation,
+    Color? curiosity,
+    Color? trust,
+    Color? pride,
+    Color? anxiety,
+    Color? longing,
+    Color? chartLine,
+    Color? chartGrid,
+    Color? chartAreaTop,
+    Color? chartAreaBottom,
+    Color? sheetMask,
+    Color? toneBlueBg,
+    Color? toneBlue,
+    Color? toneGoldBg,
+    Color? toneGold,
+    Color? tonePurpleBg,
+    Color? tonePurple,
+    Color? toneGreenBg,
+    Color? toneGreen,
+    Color? toneRoseBg,
+    Color? toneRose,
+    Color? toneGrayBg,
+    Color? toneGray,
+    List<BoxShadow>? cardShadow,
+    List<BoxShadow>? tabShadow,
+  }) =>
+      MoodPalette(
+        shell: shell ?? this.shell,
+        card: card ?? this.card,
+        ink: ink ?? this.ink,
+        heading: heading ?? this.heading,
+        title: title ?? this.title,
+        muted: muted ?? this.muted,
+        mutedSoft: mutedSoft ?? this.mutedSoft,
+        edge: edge ?? this.edge,
+        primary: primary ?? this.primary,
+        primarySoft: primarySoft ?? this.primarySoft,
+        track: track ?? this.track,
+        chipBorder: chipBorder ?? this.chipBorder,
+        chipBg: chipBg ?? this.chipBg,
+        hover: hover ?? this.hover,
+        sheetBg: sheetBg ?? this.sheetBg,
+        tabBg: tabBg ?? this.tabBg,
+        tabActive: tabActive ?? this.tabActive,
+        statValue: statValue ?? this.statValue,
+        deltaUp: deltaUp ?? this.deltaUp,
+        deltaUpBg: deltaUpBg ?? this.deltaUpBg,
+        deltaDown: deltaDown ?? this.deltaDown,
+        deltaDownBg: deltaDownBg ?? this.deltaDownBg,
+        concern: concern ?? this.concern,
+        warmth: warmth ?? this.warmth,
+        shyness: shyness ?? this.shyness,
+        joy: joy ?? this.joy,
+        distress: distress ?? this.distress,
+        irritation: irritation ?? this.irritation,
+        curiosity: curiosity ?? this.curiosity,
+        trust: trust ?? this.trust,
+        pride: pride ?? this.pride,
+        anxiety: anxiety ?? this.anxiety,
+        longing: longing ?? this.longing,
+        chartLine: chartLine ?? this.chartLine,
+        chartGrid: chartGrid ?? this.chartGrid,
+        chartAreaTop: chartAreaTop ?? this.chartAreaTop,
+        chartAreaBottom: chartAreaBottom ?? this.chartAreaBottom,
+        sheetMask: sheetMask ?? this.sheetMask,
+        toneBlueBg: toneBlueBg ?? this.toneBlueBg,
+        toneBlue: toneBlue ?? this.toneBlue,
+        toneGoldBg: toneGoldBg ?? this.toneGoldBg,
+        toneGold: toneGold ?? this.toneGold,
+        tonePurpleBg: tonePurpleBg ?? this.tonePurpleBg,
+        tonePurple: tonePurple ?? this.tonePurple,
+        toneGreenBg: toneGreenBg ?? this.toneGreenBg,
+        toneGreen: toneGreen ?? this.toneGreen,
+        toneRoseBg: toneRoseBg ?? this.toneRoseBg,
+        toneRose: toneRose ?? this.toneRose,
+        toneGrayBg: toneGrayBg ?? this.toneGrayBg,
+        toneGray: toneGray ?? this.toneGray,
+        cardShadow: cardShadow ?? this.cardShadow,
+        tabShadow: tabShadow ?? this.tabShadow,
+      );
+
+  @override
+  MoodPalette lerp(ThemeExtension<MoodPalette>? other, double t) {
+    if (other is! MoodPalette) return this;
+    return MoodPalette(
+      shell: Color.lerp(shell, other.shell, t)!,
+      card: Color.lerp(card, other.card, t)!,
+      ink: Color.lerp(ink, other.ink, t)!,
+      heading: Color.lerp(heading, other.heading, t)!,
+      title: Color.lerp(title, other.title, t)!,
+      muted: Color.lerp(muted, other.muted, t)!,
+      mutedSoft: Color.lerp(mutedSoft, other.mutedSoft, t)!,
+      edge: Color.lerp(edge, other.edge, t)!,
+      primary: Color.lerp(primary, other.primary, t)!,
+      primarySoft: Color.lerp(primarySoft, other.primarySoft, t)!,
+      track: Color.lerp(track, other.track, t)!,
+      chipBorder: Color.lerp(chipBorder, other.chipBorder, t)!,
+      chipBg: Color.lerp(chipBg, other.chipBg, t)!,
+      hover: Color.lerp(hover, other.hover, t)!,
+      sheetBg: Color.lerp(sheetBg, other.sheetBg, t)!,
+      tabBg: Color.lerp(tabBg, other.tabBg, t)!,
+      tabActive: Color.lerp(tabActive, other.tabActive, t)!,
+      statValue: Color.lerp(statValue, other.statValue, t)!,
+      deltaUp: Color.lerp(deltaUp, other.deltaUp, t)!,
+      deltaUpBg: Color.lerp(deltaUpBg, other.deltaUpBg, t)!,
+      deltaDown: Color.lerp(deltaDown, other.deltaDown, t)!,
+      deltaDownBg: Color.lerp(deltaDownBg, other.deltaDownBg, t)!,
+      concern: Color.lerp(concern, other.concern, t)!,
+      warmth: Color.lerp(warmth, other.warmth, t)!,
+      shyness: Color.lerp(shyness, other.shyness, t)!,
+      joy: Color.lerp(joy, other.joy, t)!,
+      distress: Color.lerp(distress, other.distress, t)!,
+      irritation: Color.lerp(irritation, other.irritation, t)!,
+      curiosity: Color.lerp(curiosity, other.curiosity, t)!,
+      trust: Color.lerp(trust, other.trust, t)!,
+      pride: Color.lerp(pride, other.pride, t)!,
+      anxiety: Color.lerp(anxiety, other.anxiety, t)!,
+      longing: Color.lerp(longing, other.longing, t)!,
+      chartLine: Color.lerp(chartLine, other.chartLine, t)!,
+      chartGrid: Color.lerp(chartGrid, other.chartGrid, t)!,
+      chartAreaTop: Color.lerp(chartAreaTop, other.chartAreaTop, t)!,
+      chartAreaBottom: Color.lerp(chartAreaBottom, other.chartAreaBottom, t)!,
+      sheetMask: Color.lerp(sheetMask, other.sheetMask, t)!,
+      toneBlueBg: Color.lerp(toneBlueBg, other.toneBlueBg, t)!,
+      toneBlue: Color.lerp(toneBlue, other.toneBlue, t)!,
+      toneGoldBg: Color.lerp(toneGoldBg, other.toneGoldBg, t)!,
+      toneGold: Color.lerp(toneGold, other.toneGold, t)!,
+      tonePurpleBg: Color.lerp(tonePurpleBg, other.tonePurpleBg, t)!,
+      tonePurple: Color.lerp(tonePurple, other.tonePurple, t)!,
+      toneGreenBg: Color.lerp(toneGreenBg, other.toneGreenBg, t)!,
+      toneGreen: Color.lerp(toneGreen, other.toneGreen, t)!,
+      toneRoseBg: Color.lerp(toneRoseBg, other.toneRoseBg, t)!,
+      toneRose: Color.lerp(toneRose, other.toneRose, t)!,
+      toneGrayBg: Color.lerp(toneGrayBg, other.toneGrayBg, t)!,
+      toneGray: Color.lerp(toneGray, other.toneGray, t)!,
+      cardShadow: BoxShadow.lerpList(cardShadow, other.cardShadow, t) ?? cardShadow,
+      tabShadow: BoxShadow.lerpList(tabShadow, other.tabShadow, t) ?? tabShadow,
+    );
+  }
 }

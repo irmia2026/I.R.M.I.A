@@ -29,7 +29,7 @@ import {
 import { EventLog } from '../src/log/event-log.ts';
 import {
   defaultVisibility, emptyProjection,
-  type AppEvent, type ModelLane, type PolicyDenied, type Projection, type ToolCall, type ToolResult,
+  type AppEvent, type HookFired, type ModelLane, type PolicyDenied, type Projection, type ToolCall, type ToolResult,
 } from '../src/log/types.ts';
 import type { DsClient, DsRequest, DsStreamResult } from '../src/model/ds-client.ts';
 import { NOW_LAYER_BANNER, TURN_BLOCK_BANNER } from '../src/model/render.ts';
@@ -534,7 +534,7 @@ test('M7-5 exit 1：非阻塞错误，主流程继续（工具与日志都按放
   assert.equal(ofType<ToolCall>(report.events, 'tool/call').length, 1);
   assert.equal(ofType<PolicyDenied>(report.events, 'policy/denied').length, 0);
   assert.deepEqual(report.fired, [{ hook: 'PreToolUse', outcome: 'error' }]);
-  const fired = ofType<{ data: { hook: string; outcome: string } }>(report.events, 'hook/fired');
+  const fired = ofType<HookFired>(report.events, 'hook/fired');
   assert.equal(fired[0]!.visibility, 'internal', 'hook/fired 是簿记，永不进模型请求');
 });
 

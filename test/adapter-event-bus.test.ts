@@ -20,7 +20,7 @@ function tick(): Promise<void> {
 test('publishes after commit, filters by type, and delivers asynchronously in FIFO order', async () => {
   const bus = new AfterCommitEventBus({ queueLimit: 4 });
   const seen: number[] = [];
-  bus.subscribe({
+  bus.subscribe<{ value: number }>({
     types: ['message/created'],
     handler: (received) => {
       seen.push(received.data.value);
@@ -70,7 +70,7 @@ test('cancellation clears queued events and prevents later delivery', async () =
     release = resolve;
   });
   const seen: number[] = [];
-  const handle = bus.subscribeWithHandle({
+  const handle = bus.subscribeWithHandle<{ value: number }>({
     types: ['message/created'],
     handler: async (received) => {
       seen.push(received.data.value);

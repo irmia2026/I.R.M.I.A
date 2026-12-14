@@ -284,11 +284,11 @@ class Palette {
   /// **4.74:1**，色相不变（还是那支冷灰），只是压暗一档——这是"不许为了好看降对比度"
   /// 的反向操作：变深、更好读，不是变浅。
   static const Palette light = Palette(
-    bg: Color(0xFFFFFFFF),
+    bg: Color(0xFFF8FBFD),
     card: Color(0xFFFFFFFF),
     sunken: Color(0xFFF5F7FA),
-    raised: Color(0xFFE8EEF9),
-    border: Color(0xFFE8ECF0),
+    raised: Color(0xFFEAF3FB),
+    border: Color(0xFFE5EDF3),
     primary: seed,
     ink: Color(0xFF1F2329),
     inkSecondary: Color(0xFF4B5563),
@@ -308,7 +308,7 @@ class Palette {
   /// 一个值都不动。
   static const Palette dark = Palette(
     bg: Color(0xFF14161A),
-    card: Color(0xFF14161A),
+    card: Color(0xFF1A1D22),
     sunken: Color(0xFF1A1D22),
     raised: Color(0xFF232A3A),
     border: Color(0xFF2C3138),
@@ -357,8 +357,11 @@ class Palette {
 /// **分隔线只在"卡片内分节"用**（[dividerInset] 左边从那道内边距起画）：
 /// 卡片与卡片之间靠 24 的间距分开，不靠线；页面区块之间也不画线。
 abstract final class Shape {
-  /// 卡片 / 弹窗 / 面板圆角（16）
+  /// 卡片 / 弹窗 / 面板圆角（12）
   static const double radiusCard = 12;
+
+  /// 全壳大面板圆角（19px：情绪 / 子代理 / 换肤面板统一圆角）
+  static const double radiusPanel = 19;
 
   /// 控件圆角（按钮 / 输入框 / 分段 / 小容器）（10）
   static const double radiusControl = 10;
@@ -371,6 +374,9 @@ abstract final class Shape {
 
   /// 卡片圆角
   static BorderRadius get card => BorderRadius.circular(radiusCard);
+
+  /// 全壳大面板圆角（19px）
+  static BorderRadius get panel => BorderRadius.circular(radiusPanel);
 
   /// 控件圆角
   static BorderRadius get control => BorderRadius.circular(radiusControl);

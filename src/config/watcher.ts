@@ -95,6 +95,12 @@ export const CONFIG_POLL_INTERVAL_MS = 250;
 export const HOT_RELOAD_FIELDS: readonly string[] = ['mcp.servers'];
 
 /**
+ * 热切受控字段：由专用运行时控制器（如 `EngineController`）负责安全切换并写盘持久化，
+ * 不走 `ConfigWatcher` 的自动就地覆写，但在 `reloadOnce` 与配置保存回执中不误报为“需要重启”。
+ */
+export const CONTROLLED_HOT_FIELDS: readonly string[] = ['engine.mode', 'channels.debounce.'];
+
+/**
  * **配置生效口径的唯一一句话**（2026-10-18 立）。
  *
  * 为什么要有个常量：这句话过去被手抄在五个地方（`README.md`、`docs/ARCHITECTURE.md`、
@@ -163,6 +169,11 @@ function matchesAny(field: string, patterns: readonly string[]): boolean {
     }
   }
   return false;
+}
+
+/** 判断字段是否属于专用控制器托管的热切受控字段 */
+export function isControlledHotField(field: string): boolean {
+  return matchesAny(field, CONTROLLED_HOT_FIELDS);
 }
 
 /** 单个字段路径（如 `budget.softRatio`）的归类 */
@@ -482,6 +493,12 @@ export interface ConfigWatcherOptions {
   pollMs?: number;
   /** 加载函数覆盖点（测试注入慢加载/抛错）；默认 config.ts 的 loadConfig */
   load?: (dir: string) => Promise<LoadedConfig>;
+  /** 受控热更字段回调：由宿主就地同步（如 channels.debounce.*），返回实际已应用的字段名数组 */
+  onControlledHotFields?: (ctx: {
+    fields: readonly string[];
+    next: AppConfig;
+    current: AppConfig;
+  }) => readonly string[] | void;
 }
 
 /**
@@ -496,6 +513,7 @@ export class ConfigWatcher {
   private readonly minIntervalMs: number;
   private readonly reloadTimeoutMs: number;
   private readonly load: (dir: string) => Promise<LoadedConfig>;
+  private readonly onControlledHotFields: ConfigWatcherOptions['onControlledHotFields'];
   private readonly files: FileWatcher;
   private readonly listeners = new Set<ConfigChangeListener>();
 
@@ -518,6 +536,7 @@ export class ConfigWatcher {
     this.minIntervalMs = Math.max(0, options.minIntervalMs ?? CONFIG_MIN_RELOAD_INTERVAL_MS);
     this.reloadTimeoutMs = Math.max(1, options.reloadTimeoutMs ?? CONFIG_RELOAD_TIMEOUT_MS);
     this.load = options.load ?? ((dir: string) => loadConfig(dir));
+    this.onControlledHotFields = options.onControlledHotFields;
     this.config = options.initial.config;
     this.hash = options.initial.configHash;
     const fileOptions: FileWatcherOptions = {
@@ -620,8 +639,10 @@ export class ConfigWatcher {
 
   /** 单次重载：间隔纪律 → 超时保护的加载 → 白名单过滤 → 事件化 → 通知 */
   private async reloadOnce(trigger: string): Promise<ConfigReloadOutcome | null> {
+    if (this.stopped) return null;
     const waitMs = this.lastReloadAtMs + this.minIntervalMs - this.nowMs();
     if (waitMs > 0) await delay(waitMs);
+    if (this.stopped) return null;
     this.lastReloadAtMs = this.nowMs();
 
     let loaded: LoadedConfig;
@@ -636,18 +657,40 @@ export class ConfigWatcher {
       this.write(`[配置] ${trigger}触发的重载失败，继续用上一份生效配置：${describe(err)}`);
       return null;
     }
+    if (this.stopped) return null;
 
     const fields = diffConfigFields(this.config, loaded.config);
     if (fields.length === 0) return null;
 
     const hot = fields.filter((field) => classifyConfigField(field) === 'hot');
-    const restart = fields.filter((field) => classifyConfigField(field) !== 'hot');
+    const controlled = fields.filter((field) => isControlledHotField(field));
+    const restart = fields.filter(
+      (field) => classifyConfigField(field) !== 'hot' && !isControlledHotField(field),
+    );
+    let appliedControlled: string[] = [];
+    if (controlled.length > 0 && this.onControlledHotFields !== undefined) {
+      try {
+        const handled = this.onControlledHotFields({
+          fields: controlled,
+          next: loaded.config,
+          current: this.config,
+        });
+        if (Array.isArray(handled) && handled.length > 0) {
+          appliedControlled = [...handled];
+        }
+      } catch (err) {
+        // 单回调异常隔离：受控热更回调抛错不得打断本次常规热更与告警流程
+        this.write(`[配置] 受控热更回调异常（${controlled.join('、')}）：${describe(err)}`);
+      }
+    }
+    if (hot.length === 0 && appliedControlled.length === 0 && restart.length === 0) return null;
     const warnings: string[] = [];
     if (restart.length > 0) {
       warnings.push(`以下字段需要重启才生效（本次未应用）：${restart.join('、')}；改完请重启 Irmia 进程`);
     }
 
-    if (hot.length === 0) {
+    const appliedFields = [...hot, ...appliedControlled];
+    if (appliedFields.length === 0) {
       // 没有任何可热更字段：不写 config/changed（那个事件只描述"已生效"）
       this.write(`[配置] ${trigger}：未检测到可热更字段变化`);
       for (const warning of warnings) this.write(`[配置] ${warning}`);
@@ -663,20 +706,22 @@ export class ConfigWatcher {
 
     // **就地**并入（不是换一个新对象）：活的 AppConfig 被按引用交给了 RealLoop 与 WebServer，
     // 换对象等于"她与界面继续读旧配置"。判据与两条纪律见 `applyHotFieldsInPlace` 的注释。
-    const next = applyHotFieldsInPlace(this.config, loaded.config, hot);
+    const next = hot.length > 0
+      ? applyHotFieldsInPlace(this.config, loaded.config, hot)
+      : this.config;
     this.config = next;
     // 指纹取的是**生效配置**（热更字段已并入、需重启字段保持旧值）：所以它与
     // renderVersion、personaHash 一起仍然是 render 的唯一输入指纹。代价如实说：
     // 热更一次 ⇒ 这个指纹就变一次（**设计内**，见 HOT_RELOAD_FIELDS 注释的①）。
     this.hash = configHash(next);
-    this.emit('config/changed', { fields: hot, configHash: this.hash }, 'internal');
-    this.write(`[配置] ${trigger}：热更生效 ${hot.length} 项（${hot.join('、')}）`
+    this.emit('config/changed', { fields: appliedFields, configHash: this.hash }, 'internal');
+    this.write(`[配置] ${trigger}：热更生效 ${appliedFields.length} 项（${appliedFields.join('、')}）`
       + `，configHash ${this.hash.slice(0, 8)}`);
     for (const warning of warnings) this.write(`[配置] ${warning}`);
 
     const change: ConfigChange = {
       applied: true,
-      fields: hot,
+      fields: appliedFields,
       requiresRestart: restart,
       warnings,
       configHash: this.hash,

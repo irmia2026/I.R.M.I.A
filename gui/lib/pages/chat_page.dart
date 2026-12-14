@@ -4,6 +4,7 @@
 // 不许迁的：她的人设文案、她的发言/记忆正文、她说话的口吻——那是内容，不是界面的一层皮。
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 // `ValueListenable` / `ValueNotifier`：那一行进度只重画自己，靠的就是它
 // （见 ChatPageState.thinkingNow —— 换 setState 会把整页重建）
@@ -11,6 +12,7 @@ import 'dart:convert';
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../app.dart';
 import '../i18n/app_strings.dart';
@@ -33,9 +35,34 @@ import 'page_chrome.dart';
 /// **历史能一直往上翻**（修订清单 ⑮）：界面上不再只有最近一屏，滚到顶会再往前取一页，
 /// 直到日志开头那行状态说"没有更早的记录了"。做法与代价见 [ChatPageState._loadEarlier]
 /// 与 [ChatPageState._anchorKey]。
+/// 待上传的本地附件载荷（由选文件弹窗、拖拽或单测注入产生）。
+@immutable
+class PickedChatAttachment {
+  const PickedChatAttachment({
+    required this.filename,
+    required this.bytes,
+    this.contentType,
+  });
+
+  final String filename;
+  final List<int> bytes;
+  final String? contentType;
+}
+
+/// 附件选择器回调签名（默认在 Windows 上调用 PowerShell STA 文件选框；单测可注入假实现）。
+typedef ChatAttachmentPicker = Future<List<PickedChatAttachment>> Function();
+
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key, required this.state});
+  const ChatPage({
+    super.key,
+    required this.state,
+    this.attachmentPicker,
+  });
+
   final AppState state;
+
+  /// 可选附件选择器：null 时在 Windows 上弹出系统 OpenFileDialog，单测可注入以脱离系统弹窗。
+  final ChatAttachmentPicker? attachmentPicker;
 
   @override
   State<ChatPage> createState() => ChatPageState();
@@ -141,7 +168,16 @@ String frameworkNoticeLabel(String via, {AppStrings strings = const ZhStrings()}
   }
 }
 
-enum _ItemKind { text, tool, channel, mention, boundary, injection }
+enum _ItemKind { text, tool, channel, mention, boundary, injection, webhook, presence }
+
+/// 单条 SSE 事件对聊天列表的影响程度（PR #5 增量降载）：
+///   · [unchanged]：不上屏、或被去重/过滤，**绝不触发整页 setState**；
+///   · [updated]：原地更新已有条目（工具回执/话题认领），需重绘但**不触发滚到底**；
+///   · [appended]：新增了条目，需重绘并按底部状态决定是否跟随与补量。
+enum _EventChange { unchanged, updated, appended }
+
+/// 单条 `wake/manual` 允许附带的最大附件数（与后端 `MAX_MANUAL_ATTACHMENTS` 对齐）。
+const int _kMaxAttachments = 16;
 
 /// 会话流里的一条：文本气泡、**一次工具调用**、**一条从消息适配器进来的消息**，
 /// 或**一处上下文分界**（人工 reset / 系统压缩）。
@@ -152,8 +188,13 @@ enum _ItemKind { text, tool, channel, mention, boundary, injection }
 /// 通道消息独立成类型（而不是塞进 `side: 'them'` 的气泡）：它不是"谁说的话"，
 /// 是**外面递进来的一条输入**，形态与工具调用同类。见 [_ChannelBlock] 的说明。
 class _BubbleItem {
-  _BubbleItem.text({required this.side, required this.text, this.ts, this.detail})
-      : kind = _ItemKind.text,
+  _BubbleItem.text({
+    required this.side,
+    required this.text,
+    this.ts,
+    this.detail,
+    this.attachments = const [],
+  })  : kind = _ItemKind.text,
         quotes = const [],
         mentionsMe = false,
         mentionSid = null,
@@ -162,7 +203,8 @@ class _BubbleItem {
         chatId = null,
         callId = null,
         toolName = null,
-        toolArgs = null;
+        toolArgs = null,
+        cardTag = null;
 
   _BubbleItem.tool({
     required this.callId,
@@ -173,13 +215,15 @@ class _BubbleItem {
         side = 'tool',
         text = name,
         quotes = const [],
+        attachments = const [],
         mentionsMe = false,
         mentionSid = null,
         channel = null,
         chatType = null,
         chatId = null,
         detail = null,
-        toolName = name;
+        toolName = name,
+        cardTag = null;
 
   /// 通道消息：`channel` / `chatType` / `chatId` 是拼 sid 用的三件套，**别在这里就把
   /// 发送者名字定下来**——名字来自 `/api/sessions`，那张表是单独取、可能后到的
@@ -194,11 +238,13 @@ class _BubbleItem {
   })  : kind = _ItemKind.channel,
         side = 'channel',
         quotes = const [],
+        attachments = const [],
         mentionSid = null,
         callId = null,
         detail = null,
         toolName = null,
-        toolArgs = null;
+        toolArgs = null,
+        cardTag = null;
 
   /// 群里有人叫她（@ 或喊她的名字）——**框架注入的提醒卡**，不是通道消息卡。
   ///
@@ -214,12 +260,14 @@ class _BubbleItem {
   })  : kind = _ItemKind.mention,
         side = 'injection',
         quotes = const [],
+        attachments = const [],
         mentionsMe = true,
         channel = null,
         callId = null,
         detail = null,
         toolName = null,
-        toolArgs = null;
+        toolArgs = null,
+        cardTag = null;
 
   /// 上下文分界：`compaction/summary` 那一条在流里的位置（修订清单 ⑮）。
   ///
@@ -228,9 +276,50 @@ class _BubbleItem {
   _BubbleItem.boundary({required this.text, this.detail, this.ts})
       : kind = _ItemKind.boundary,
         quotes = const [],
+        attachments = const [],
         mentionsMe = false,
         mentionSid = null,
         side = 'boundary',
+        channel = null,
+        chatType = null,
+        chatId = null,
+        callId = null,
+        toolName = null,
+        toolArgs = null,
+        cardTag = null;
+
+  /// Ingress webhook：一条由外部系统投递进来的事件。
+  ///
+  /// 它不是聊天消息（没有会话、没有发送者），所以不摆成气泡；复用右侧的提醒卡，
+  /// 只把徽章换成「外部事件」。入站原文仍留在事件日志里，这里只展示给人看的 title / message。
+  _BubbleItem.webhook({required this.text, this.detail, this.ts})
+      : kind = _ItemKind.webhook,
+        quotes = const [],
+        attachments = const [],
+        mentionsMe = false,
+        mentionSid = null,
+        side = 'webhook',
+        channel = null,
+        chatType = null,
+        chatId = null,
+        callId = null,
+        toolName = null,
+        toolArgs = null,
+        cardTag = null;
+
+  /// 频道在场态迁移（`presence/entered` / `presence/left`）：复用右侧提醒卡，
+  /// 与通道消息同级展示，标记当前进入或离开的外部频道。
+  _BubbleItem.presence({
+    required this.cardTag,
+    required this.text,
+    this.detail,
+    this.ts,
+  })  : kind = _ItemKind.presence,
+        quotes = const [],
+        attachments = const [],
+        mentionsMe = false,
+        mentionSid = null,
+        side = 'presence',
         channel = null,
         chatType = null,
         chatId = null,
@@ -254,6 +343,7 @@ class _BubbleItem {
     this.quotes = const [],
   })  : kind = _ItemKind.injection,
         side = 'injection',
+        attachments = const [],
         mentionsMe = false,
         mentionSid = null,
         channel = null,
@@ -261,12 +351,19 @@ class _BubbleItem {
         chatId = null,
         callId = null,
         toolName = null,
-        toolArgs = null;
+        toolArgs = null,
+        cardTag = null;
 
   final _ItemKind kind;
-  final String side; // 'her' | 'me' | 'channel' | 'sys' | 'tool' | 'boundary'
+  final String side; // 'her' | 'me' | 'channel' | 'sys' | 'tool' | 'boundary' | 'webhook' | 'presence'
   final String text;
   final String? ts;
+
+  /// 用户消息随附的已落盘附件（名称/类型列表，用于气泡内芯片展示）。
+  final List<String> attachments;
+
+  /// 提醒卡自定义徽章标签（presence 等动态标签条目使用）。
+  final String? cardTag;
 
   /// 注入预警卡里那几段**外人原话**（`injection/noted.quotes`）：与运行情况页同一形态
   /// ——左边一条竖线，一眼分得开"框架的结论"与"别人说了什么"。
@@ -334,15 +431,34 @@ class ChatPageState extends State<ChatPage> {
   /// 那几条卡会整张消失（判过的事不该在界面上凭空不见）。
   final _flaggedByMessage = <String, ({String reason, List<String> quotes, String by})>{};
 
-  /// sid → light 给出的话题结论（`channel/topic` 折出来的）。**不上屏**：它属于提及卡上那一行
-  /// （"那边在聊什么"）。后到的结论也能补上——卡在读这张表，`setState` 一来就重画。
-  final _topicBySid = <String, String>{};
   final scroll = ScrollController();
   final input = TextEditingController();
   final inputFocus = FocusNode();
   StreamSubscription<Map<String, dynamic>>? sub;
   Timer? _retry;
   bool loadingHistory = true;
+
+  /// 进程内打字机临时流式文本槽（仅消费无 `id:` 的 SSE `text/delta` / `text/delta-reset`，
+  /// 不推进 `_lastEventSeq`，不触发整页 `setState`）。
+  final streamingText = ValueNotifier<String>('');
+  int? _streamingTurn;
+  int? _streamingStep;
+  int _streamingChunkSeq = -1;
+
+  /// 已落盘待随下一条消息发送的附件列表（调用 `api.uploadMedia` 落盘后暂存于此）。
+  final List<_UploadedAttachment> _attachments = <_UploadedAttachment>[];
+  bool _uploadingAttachment = false;
+
+  /// 是否正在请求 `/api/commands/stop`（防双击重复提交）。
+  bool _stopping = false;
+
+  /// 最近一次模型降级状态（`model/degraded` 置位、`model/restored` 清除）。
+  _ModelDegradedInfo? _modelDegraded;
+
+  /// 缓存上次在 `_onStateChange` 观察到的引擎状态与运行态，仅变化时重绘页头标与停止键。
+  String _lastEngineMode = '';
+  String? _lastEnginePhase;
+  bool _lastStateRunning = false;
 
   /// 历史读失败的原因（null = 没失败）。
   ///
@@ -483,6 +599,9 @@ class ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    _lastEngineMode = widget.state.engineMode;
+    _lastEnginePhase = widget.state.enginePhase;
+    _lastStateRunning = widget.state.thinking || widget.state.openTurn != null;
     unawaited(loadHistory());
     connectStream();
     // 滚到顶就自动往前翻一页（见 [_onScroll]）
@@ -507,7 +626,9 @@ class ChatPageState extends State<ChatPage> {
     _retry?.cancel();
     _thinkingFlush?.cancel();
     thinkingNow.dispose();
-    scroll.removeListener(_onScroll);    scroll.dispose();
+    streamingText.dispose();
+    scroll.removeListener(_onScroll);
+    scroll.dispose();
     input.dispose();
     inputFocus.removeListener(_onFocusChange);
     inputFocus.dispose();
@@ -517,6 +638,15 @@ class ChatPageState extends State<ChatPage> {
   void _onStateChange() {
     if (widget.state.online && !_contactsLoaded) unawaited(_loadContacts());
     reconcileThinking();
+    final mode = widget.state.engineMode;
+    final phase = widget.state.enginePhase;
+    final running = widget.state.thinking || widget.state.openTurn != null;
+    if (mode != _lastEngineMode || phase != _lastEnginePhase || running != _lastStateRunning) {
+      _lastEngineMode = mode;
+      _lastEnginePhase = phase;
+      _lastStateRunning = running;
+      if (mounted) setState(() {});
+    }
   }
 
   /// 那一行收掉：清账 + 收掉待发的那一拍 + 立刻隐藏（**唯一**的收口，两条路共用）。
@@ -717,8 +847,12 @@ class ChatPageState extends State<ChatPage> {
       _earliestSeq = null;
       _olderCount = 0;
       _atHead = false;
+      _modelDegraded = null;
+      _clearStreamingText();
       for (final raw in events.whereType<Map>()) {
-        _consume(raw.cast<String, dynamic>());
+        final cast = raw.cast<String, dynamic>();
+        _trackModelStatus(cast, live: false);
+        _consume(cast);
       }
       if (!mounted) return;
       setState(() {
@@ -817,6 +951,94 @@ class ChatPageState extends State<ChatPage> {
     }
   }
 
+  /// 当前是否处于思考/运行态（用于将发送键切换为红色停止按钮）。
+  bool get _isRunning =>
+      thinkingNow.value != null || _pendingThinking != null || widget.state.thinking || widget.state.openTurn != null;
+
+  /// 清空进程内打字机临时流式槽。
+  void _clearStreamingText() {
+    _streamingTurn = null;
+    _streamingStep = null;
+    _streamingChunkSeq = -1;
+    if (streamingText.value.isNotEmpty) {
+      streamingText.value = '';
+    }
+  }
+
+  /// 处理无 `id:` 的进程内临时流式帧（`text/delta` / `text/delta-reset`）。
+  ///
+  /// 严禁进入 `_consume`，绝不推进 `_lastEventSeq`，且仅更新独立 [streamingText]
+  /// notifier，不触发整页 `setState`。返回 true 表示已消费该帧。
+  bool _handleLiveStream(Map<String, dynamic> event) {
+    final type = event['type']?.toString();
+    if (type != 'text/delta' && type != 'text/delta-reset') return false;
+    if ((event['agentId']?.toString() ?? '').trim().isNotEmpty) return true;
+    final data = (event['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    if (type == 'text/delta-reset') {
+      _clearStreamingText();
+      return true;
+    }
+    final target = (data['target']?.toString() ?? '').trim();
+    if (target == 'channel') return true;
+    final delta = data['delta']?.toString() ?? '';
+    if (delta.isEmpty) return true;
+    final wasAtBottom = _atBottomNow();
+    final turn = _intOf(data['turn']);
+    final step = _intOf(data['step']);
+    final chunkSeq = _intOf(data['chunkSeq']);
+    final slotChanged =
+        (turn != null && _streamingTurn != null && turn != _streamingTurn) ||
+            (step != null && _streamingStep != null && step != _streamingStep);
+    if (slotChanged) {
+      _streamingChunkSeq = -1;
+      streamingText.value = '';
+    }
+    if (chunkSeq != null && chunkSeq <= _streamingChunkSeq) return true;
+    _streamingTurn = turn ?? _streamingTurn;
+    _streamingStep = step ?? _streamingStep;
+    if (chunkSeq != null) _streamingChunkSeq = chunkSeq;
+    streamingText.value = '${streamingText.value}$delta';
+    if (wasAtBottom) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !scroll.hasClients) return;
+        scroll.jumpTo(scroll.position.maxScrollExtent);
+      });
+    }
+    return true;
+  }
+
+  /// 跟踪模型降级/恢复事件（`model/degraded` / `model/restored`）。
+  void _trackModelStatus(Map<String, dynamic> event, {required bool live}) {
+    if ((event['agentId']?.toString() ?? '').trim().isNotEmpty) return;
+    final type = event['type']?.toString();
+    if (type != 'model/degraded' && type != 'model/restored') return;
+    final data = (event['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final lane = (data['lane']?.toString() ?? '').trim();
+    if (type == 'model/degraded') {
+      final reason = (data['reason']?.toString() ?? '').trim();
+      final from = (data['from']?.toString() ?? '').trim();
+      final to = (data['to']?.toString() ?? '').trim();
+      _modelDegraded = _ModelDegradedInfo(
+        lane: lane,
+        from: from,
+        to: to,
+        reason: reason,
+      );
+      return;
+    }
+    if (_modelDegraded != null &&
+        (lane.isEmpty || _modelDegraded!.lane.isEmpty || _modelDegraded!.lane == lane)) {
+      _modelDegraded = null;
+      if (live && mounted) {
+        IrmiaToast.show(
+          context,
+          IrmiaStrings.read(context).chatModelRestoredNotice,
+          kind: ToastKind.success,
+        );
+      }
+    }
+  }
+
   void connectStream() {
     sub?.cancel();
     // **补拉锚点**：把最后收到的那条 seq 交给服务端（见 [_lastEventSeq]）。
@@ -824,26 +1046,38 @@ class ChatPageState extends State<ChatPage> {
     // 不传的话那一段永久丢，工具块会永远停在「正在执行…」。
     sub = widget.state.api.events(lastEventId: _lastEventSeq).listen(
       (event) {
+        // 无 id: 的进程内流式增量直接进独立 notifier，不进 _consume、不推进 _lastEventSeq。
+        if (_handleLiveStream(event)) return;
+        final prevFailure = _turnFailure;
+        final prevRunning = _isRunning;
+        final prevDegraded = _modelDegraded;
         // 她跑到哪儿了：**只在这条实时链路上采**，不走 [_consume]。
         // 理由是实测出来的那条：`loadHistory()` 与 [_loadEarlier] 也调 `_consume`，
         // 把采集挂进去的话，一进页面就会拿**历史里那些** turn/reasoning 事件算出一份
         // 假的"她正在想第 N 步、已想 X 字"（翻页时更糟：翻到哪一年的旧账就报哪一年）。
         _trackThinking(event);
+        _trackModelStatus(event, live: true);
         // **先量位置、再吃事件**：`_consume` 会把内容变长，而内容一变长，
         // "离底部还有多远"就跟着变大——那时候再量，一个本来贴在底部的人会被误判成
         // "他往上翻了"（于是第一次来新内容就不再跟随了）。所以这一读必须在前面。
         final wasAtBottom = _atBottomNow();
-        final added = _consume(event);
+        final change = _consume(event);
         if (!mounted) return;
-        setState(() {});
+        final stateChanged = _turnFailure != prevFailure ||
+            _isRunning != prevRunning ||
+            _modelDegraded != prevDegraded;
+        // PR #5 增量降载：仅当消息流内容或横幅/运行态真实变化时才重绘整页。
+        if (change != _EventChange.unchanged || stateChanged) {
+          setState(() {});
+        }
         // **不自动滚动**（用户 2026-10-16 ①）：她说话、回执原地更新、工具卡片刷新，
         // 一律不许把视图拽到底——人正在往回看的时候被拽走，正是他要修的那件事。
         // 新内容到达这件事改由「跳到最新」那颗按钮说（不在底部时亮一个小点，见 [_onScroll]）。
         // 只剩"他本来就在看最新"这一种情况跟着走：那是他自己停在底部的选择，跟着滚不打扰他。
-        if (added && wasAtBottom) _jumpToLatest();
+        if (change == _EventChange.appended && wasAtBottom) _jumpToLatest();
         // 内容新增了一条：下一帧补量一次（列表短到滚不动时 `_onScroll` 不会被叫到，
         // 那正是"她刚开口"的时候——见 [_remeasureAfterAdded]）
-        if (added) _remeasureAfterAdded();
+        if (change == _EventChange.appended) _remeasureAfterAdded();
       },
       onError: (_) {
         // 断线重连：3 秒后重连，并把最后收到的 seq 当 `Last-Event-ID` 交出去
@@ -891,6 +1125,16 @@ class ChatPageState extends State<ChatPage> {
     }
   }
 
+  String? _resolveSidName(String? sid) {
+    if (sid == null || sid.isEmpty) return null;
+    final legacy = _legacySidOf(sid);
+    final name = _contacts[sid] ??
+        _contacts[legacy] ??
+        _aliases[sid] ??
+        _aliases[legacy];
+    return (name == null || name.isEmpty) ? null : name;
+  }
+
   /// 一条通道消息在界面上该写谁发的：**别名**（人在「消息适配器 → 会话联系人」里填的那个）。
   ///
   /// 这里刻意**不退回 openid**（用户的硬要求）：那串字符既不是名字也不是给人认的，
@@ -901,18 +1145,28 @@ class ChatPageState extends State<ChatPage> {
     if (sid == null) return kUnnamedSender;
     // 新旧两种写法都试（与后端 `sidLookupKeys` 同口径）：联系人表里可能还留着归一之前的
     // `qq:group-at:<群id>`——只查一种写法，群聊就会显示「未命名会话」（实测撞到过两次）
-    final legacy = _legacySidOf(sid);
-    final name = _contacts[sid] ??
-        _contacts[legacy] ??
-        _aliases[sid] ??
-        _aliases[legacy];
-    return name == null || name.isEmpty ? kUnnamedSender : name;
+    return _resolveSidName(sid) ?? kUnnamedSender;
+  }
+
+  List<String> _attachmentNamesOf(Object? raw) {
+    if (raw is! List) return const [];
+    final names = <String>[];
+    for (final entry in raw) {
+      if (entry is Map) {
+        final name = (entry['name']?.toString() ?? entry['filename']?.toString() ?? '').trim();
+        if (name.isNotEmpty) names.add(name);
+      } else if (entry is String && entry.trim().isNotEmpty) {
+        names.add(entry.trim());
+      }
+    }
+    return names;
   }
 
   /// 事件 → 流里的一条（与 Web chat.js 同一张映射表；镜像与过程不上屏）。
   ///
-  /// 返回 true 表示**新增了一条**——回执是原地更新已有块的，不该把正在看的人拽到末尾。
-  bool _consume(Map<String, dynamic> event) {
+  /// 返回 [_EventChange] 供流式回调按需重绘（PR #5 增量降载）：
+  ///   · [unchanged] 不重绘；[updated] 原地更新不滚底；[appended] 新增条目并按底部态跟随。
+  _EventChange _consume(Map<String, dynamic> event) {
     // 事件处理器里取文案：**不登记依赖**（read 而不是 of）。这些字是"发生过的事"
     // 的记录，落进 items 之后就不再跟着语言变——与她的发言正文同一档。
     final s = IrmiaStrings.read(context);
@@ -925,17 +1179,23 @@ class ChatPageState extends State<ChatPage> {
       // 出现了两次。工具块靠"同一 callId 不立第二块"自保，别的条目没有这层保护——
       // 历史那一份与流里那一份（或翻页接缝）会各画一遍。闸门放在最前面：
       // 连游标都不必再更新，那条早就记过了。
-      if (!_seenSeqs.add(value)) return false;
+      if (!_seenSeqs.add(value)) return _EventChange.unchanged;
       // 断线补拉的锚点（见 [_lastEventSeq]）：每条事件都记、只增不减
       if (_lastEventSeq == null || value > _lastEventSeq!) _lastEventSeq = value;
       if (_earliestSeq == null || value < _earliestSeq!) _earliestSeq = value;
+    }
+    // 子代理自己的活动不进主对话流：事件带 `agentId`（主代理调用没有 agentId）。
+    if ((event['agentId']?.toString() ?? '').trim().isNotEmpty) {
+      return _EventChange.unchanged;
     }
     final data = (event['data'] as Map?)?.cast<String, dynamic>() ?? const {};
     final ts = event['ts']?.toString();
     switch (event['type']) {
       case 'message/assistant':
         final text = (data['text']?.toString() ?? '').trim();
-        if (text.isEmpty) return false;
+        if (text.isEmpty) return _EventChange.unchanged;
+        // 正式气泡落盘 ⇒ 清空临时流式打字机槽，避免双份气泡。
+        _clearStreamingText();
         // 这一发成功了 ⇒ 「现在还坏着没有」的答案是"没有"（见 [_TurnFailure]）：
         // 横幅留着的话，会在她明明已经正常说话之后继续宣称她坏了。
         if (_turnFailure != null) _turnFailure = null;
@@ -948,21 +1208,15 @@ class ChatPageState extends State<ChatPage> {
           _publishThinking(_pendingThinking, force: true);
         }
         _sink.add(_BubbleItem.text(side: 'her', text: text, ts: ts));
-        return true;
+        return _EventChange.appended;
       case 'message/user':
-        return false; // 唤醒输入的渲染镜像，不上屏
+        return _EventChange.unchanged; // 唤醒输入的渲染镜像，不上屏
       case 'wake/manual': {
         final note = (data['note']?.toString() ?? '').trim();
+        final attachmentNames = _attachmentNamesOf(data['attachments']);
         // **判据只有这一处：`via` 有值 = 框架通报**——框架替他做的那个动作留下的通报
         // （界面的 /dream、MCP 声明面被改……）。用户自己在输入框里打的话从来不经过这一格：
         // 看门文件那条路（`src/wake/sources.ts`）只搬 note / dedupeKey / person，压根没有 via。
-        //
-        // 为什么**不按 via 的值分流**：原先这里写死成 `via == 'dream'`，2026-10-09 补上
-        // `'mcp'` 时就漏了一次——那条通报落进下面"有 note = 用户的话"那一支，被摆成右侧
-        // 蓝气泡（用户当天截的图：他自己"说"了一段 MCP 通报）。**文案会改、来源会加**，
-        // 只有"是不是框架通报"这一层是稳定的；以后再加 `'compact'`（压缩通报）这类
-        // **不必回来改界面**：一样走同一张框架卡，标签由 [frameworkNoticeLabel] 兜底。
-        // 往这里加分支之前先读这一段：这一格只该有这一个判断。
         final via = (data['via']?.toString() ?? '').trim();
         if (via.isNotEmpty) {
           _sink.add(_BubbleItem.text(
@@ -971,11 +1225,11 @@ class ChatPageState extends State<ChatPage> {
             detail: note.isEmpty ? null : note,
             ts: ts,
           ));
-          return true;
+          return _EventChange.appended;
         }
-        // 空 note = 界面上按了「立即唤醒」：那是**框架的动作**，不是谁说的话 → 走提醒卡（靠右）。
-        // 有 note = 用户在输入框里打的话 → 仍是他自己的右侧气泡：人说的话才用气泡。
-        if (note.isEmpty) {
+        // 空 note 且无附件 = 界面上按了「立即唤醒」：那是**框架的动作** → 走提醒卡（靠右）。
+        // 有 note 或有附件 = 用户在输入框里发的消息 → 仍是他自己的右侧气泡。
+        if (note.isEmpty && attachmentNames.isEmpty) {
           // 谁按的这一下也算信息（`person` 是用户时更该说清）
           final person = (data['person']?.toString() ?? '').trim();
           _sink.add(_BubbleItem.text(
@@ -984,14 +1238,57 @@ class ChatPageState extends State<ChatPage> {
             detail: person.isEmpty ? null : s.fromWho(person),
             ts: ts,
           ));
-          return true;
+          return _EventChange.appended;
         }
-        final mine = _BubbleItem.text(side: 'me', text: note, ts: ts);
+        final mine = _BubbleItem.text(
+          side: 'me',
+          text: note,
+          attachments: attachmentNames,
+          ts: ts,
+        );
         // 乐观渲染去重：你刚发的那句话已上屏，wake 回显是同一句话。
         // 只跟**这次要落的那一份**比：往上翻历史时拿屏上的气泡去比，会把一句老话误删。
-        if (_sink.any((e) => e.side == 'me' && e.text == mine.text)) return false;
+        if (_sink.any((e) =>
+            e.side == 'me' &&
+            e.text == mine.text &&
+            listEquals(e.attachments, mine.attachments))) {
+          return _EventChange.unchanged;
+        }
         _sink.add(mine);
-        return true;
+        return _EventChange.appended;
+      }
+      case 'wake/webhook': {
+        // 外部 Ingress 投递：没有会话与发送者，不能伪装成 user 气泡。
+        // 有 title 就做卡头，message 做正文；旧脚本只有 kind 时至少把 kind 露出来。
+        final title = (data['title']?.toString() ?? '').trim();
+        final message = (data['message']?.toString() ?? '').trim();
+        final kind = (data['kind']?.toString() ?? '').trim();
+        final headline = title.isNotEmpty
+            ? title
+            : (message.isNotEmpty ? message : (kind.isNotEmpty ? kind : s.tagWebhook));
+        final detail = title.isNotEmpty && message.isNotEmpty ? message : null;
+        _sink.add(_BubbleItem.webhook(text: headline, detail: detail, ts: ts));
+        return _EventChange.appended;
+      }
+      case 'presence/entered':
+      case 'presence/left': {
+        final entered = event['type'] == 'presence/entered';
+        final sid = (data['sid']?.toString() ?? '').trim();
+        final label = (data['label']?.toString() ?? '').trim();
+        final target = label.isNotEmpty
+            ? label
+            : (_resolveSidName(sid) ?? (sid.isNotEmpty ? sid : s.dash));
+        final peerSid = entered
+            ? (data['fromSid']?.toString() ?? '').trim()
+            : (data['toSid']?.toString() ?? '').trim();
+        final peerLabel = peerSid.isEmpty ? null : (_resolveSidName(peerSid) ?? peerSid);
+        _sink.add(_BubbleItem.presence(
+          cardTag: entered ? s.chatPresenceEnteredTitle : s.chatPresenceLeftTitle,
+          text: entered ? s.chatPresenceEnteredBody(target) : s.chatPresenceLeftBody(target),
+          detail: peerLabel,
+          ts: ts,
+        ));
+        return _EventChange.appended;
       }
       case 'wake/channel': {
         // 通道消息**不是她的气泡**：它是外面递进来的一条输入，靠右、成卡片（修订清单 ⑬）。
@@ -1010,7 +1307,7 @@ class ChatPageState extends State<ChatPage> {
             mentionSid: _BubbleItem.sidOfRaw(data),
             ts: ts,
           ));
-          return true;
+          return _EventChange.appended;
         }
         _sink.add(_BubbleItem.channel(
           text: data['text']?.toString() ?? '',
@@ -1020,31 +1317,25 @@ class ChatPageState extends State<ChatPage> {
           mentionsMe: data['mentionsMe'] == true,
           ts: ts,
         ));
-        return true;
+        return _EventChange.appended;
       }
       case 'channel/topic': {
         // light 给出的话题结论：缀在**它自己那一次**的提及卡上。**不上屏**——它属于那张卡的一行，
         // 单独摆出来就成了"框架在自言自语"。位置天然正确：概括就在叫她那一条之后写。
-        //
-        // **只缀一次、只缀最近那一张**（2026-10-02 用户：「有了新话题，旧的卡片也变了？」）：
-        // 原来卡是在渲染时读"这个会话最新的话题"，于是新话题一来，之前每一张提卡都跟着改
-        // ——把当时那张卡的内容改掉了，等于改写历史。现在按事件顺序**认领**：
-        // 这张话题属于"它之前最后一张还没拿到话题的提及卡"，认领过就不再看别人。
         final sid = data['sid']?.toString() ?? '';
         final topic = (data['topic']?.toString() ?? '').trim();
         if (sid != '' && topic != '') {
-          _topicBySid[sid] = topic;
           // 归**最近那一张**提及卡：真实链路上话题就是它触发的那次概括写下来的（紧跟在被叫
-          // 那一条之后）。同一张卡后来的新结论覆盖旧的（那是同一个"当时"）；而**更早的卡不动**
-          // ——它们各自有自己那一次的话题，或者就没有（用户 2026-10-02 报过"旧卡片也变了"）。
+          // 那一条之后）。同一张卡后来的新结论覆盖旧的（那是同一个"当时"）；而**更早的卡不动**。
           for (var i = items.length - 1; i >= 0; i -= 1) {
             final candidate = items[i];
             if (candidate.kind != _ItemKind.mention || candidate.mentionSid != sid) continue;
+            if (candidate.topic == topic) break;
             candidate.topic = topic;
-            break;
+            return _EventChange.updated;
           }
         }
-        return false;
+        return _EventChange.unchanged;
       }
       case 'compaction/summary': {
         // 上下文的一处分界（修订清单 ⑮）。**位置天然正确**：它就是流里那两条事件之间的一条，
@@ -1055,15 +1346,12 @@ class ChatPageState extends State<ChatPage> {
           detail: manual ? s.contextClearedHereDetail : s.contextCompactedHereDetail,
           ts: ts,
         ));
-        return true;
+        return _EventChange.appended;
       }
       case 'injection/flagged': {
         // 判定结论（谁判的、凭什么、引了哪几句）——**不上屏**，只记进内存表。
-        // 为什么留着它：`injection/noted` 的 `reason`/`quotes` 是 2026-10-02 才加的，
-        // 那之前落库的示警事件只有给她的 `note`；没有这张表，那几条卡会**整张消失**
-        // （判过的事不该在界面上凭空不见）。示警那条优先用自己的字段，缺了才回退到这里。
         final messageId = data['messageId']?.toString() ?? '';
-        if (messageId.isEmpty) return false;
+        if (messageId.isEmpty) return _EventChange.unchanged;
         final rawQuotes = data['quotes'];
         _flaggedByMessage[messageId] = (
           reason: (data['reason']?.toString() ?? '').trim(),
@@ -1072,18 +1360,9 @@ class ChatPageState extends State<ChatPage> {
               : const <String>[],
           by: data['by']?.toString() ?? '',
         );
-        return false;
+        return _EventChange.unchanged;
       }
       case 'injection/noted': {
-        // 框架对某条外部消息给出的判定（v25；2026-10-02 改成"给人看的那一半"）。
-        // **位置天然正确**：它就是流里紧跟在
-        // 那条通道消息之后的一条事件，所以只在这里添一张卡——不往末尾插（那会把它挪到
-        // "最新"的位置上，而它说的是一条已经翻上去的消息）。
-        //
-        // 摆出来的三样都来自服务端：判定结论（`reason`）、引文（`quotes`）、判定来源（`by`）。
-        // **框架对她说的那句话（`note`）不进这张卡**（用户：这张卡是给人看的，
-        // 只需要像运行情况里那样有分析就行）——它仍然逐字留在事件里、也仍然是她看到的那句话。
-        // 卡头那句标题是这里的常量：与 ask 卡同一条防伪口径，别人发的消息改不动框架说的话长什么样。
         final messageId = data['messageId']?.toString() ?? '';
         final fallback = _flaggedByMessage[messageId];
         final reason = (data['reason']?.toString() ?? '').trim().isEmpty
@@ -1094,7 +1373,7 @@ class ChatPageState extends State<ChatPage> {
             ? rawQuotes.map((quote) => '$quote'.trim()).where((quote) => quote.isNotEmpty).toList()
             : const <String>[];
         final quotes = own.isNotEmpty ? own : (fallback?.quotes ?? const <String>[]);
-        if (reason.isEmpty && quotes.isEmpty) return false;
+        if (reason.isEmpty && quotes.isEmpty) return _EventChange.unchanged;
         final who = (data['who']?.toString() ?? '').trim();
         final person = (data['person']?.toString() ?? '').trim();
         final where = (data['chatType']?.toString() ?? '') == 'c2c'
@@ -1110,21 +1389,25 @@ class ChatPageState extends State<ChatPage> {
           by,
         ].join(' · ');
         _sink.add(_BubbleItem.injection(text: reason, detail: source, ts: ts, quotes: quotes));
-        return true;
+        return _EventChange.appended;
       }
       case 'tool/call': {
         // 她动了什么手：一个块，不是一行。call 与 result 是两条事件，人看到的是一件事。
         final name = (data['name']?.toString() ?? '').trim();
-        if (name.isEmpty) return false;
+        if (name.isEmpty) return _EventChange.unchanged;
         final callId = data['callId']?.toString();
         // 同一个 callId 只该有一个块。往上翻历史时会撞上"回执先到、调用后到"：
         // 孤立回执已经按下面的兜底立过一个块（名字只能是「tool」，回执里没有 name），
         // 现在把真名字与参数补上去，而不是再立一块。
         final existing = _findToolBlock(callId);
         if (existing != null) {
+          final oldName = existing.toolName;
+          final oldArgs = existing.toolArgs;
           if (existing.toolName == null || existing.toolName == 'tool') existing.toolName = name;
           existing.toolArgs ??= data['arguments']?.toString();
-          return false;
+          return (existing.toolName != oldName || existing.toolArgs != oldArgs)
+              ? _EventChange.updated
+              : _EventChange.unchanged;
         }
         _sink.add(_BubbleItem.tool(
           callId: callId,
@@ -1132,12 +1415,13 @@ class ChatPageState extends State<ChatPage> {
           toolArgs: data['arguments']?.toString(),
           ts: ts,
         ));
-        return true;
+        return _EventChange.appended;
       }
       case 'tool/result': {
         // 回执**原地**更新那个块——不新起一行，否则工具一多就散成一堆碎行
         final callId = data['callId']?.toString();
         var block = _findToolBlock(callId);
+        var created = false;
         // 孤立回执（call 落在历史窗口之外）：照样摆一个块，不留白
         if (block == null) {
           final fallback = (data['name']?.toString() ?? '').trim();
@@ -1148,18 +1432,17 @@ class ChatPageState extends State<ChatPage> {
             ts: ts,
           );
           _sink.add(block);
+          created = true;
         }
         block.toolStatus = data['status']?.toString();
         // 内容为空时拿 error.message 顶上：失败原因才是人最想看的，不能只写「出错」
         final content = (data['content']?.toString() ?? '').trim();
         final errMessage = (data['error'] as Map?)?['message']?.toString();
         // **上屏前剥掉终端装饰**（用户 2026-10-16 ③：截图里那行 `[32;1mName[0m…`）。
-        // 剥在**入口**而不是画的时候：折叠态与展开态读的是同一份 `toolResult`，
-        // 只修一处的话"展开全部"里那串颜色码照旧露着（而且它还算进"共 N 字"）。
         block.toolResult = sanitizeToolOutput(content.isEmpty ? (errMessage ?? '') : content);
         final ms = data['durationMs'];
         block.toolDurationMs = ms is num ? ms.toInt() : null;
-        return false;
+        return created ? _EventChange.appended : _EventChange.updated;
       }
       case 'wake/timer': {
         // 「人类可能希望关注的信息」（用户 ⑬）：是哪个定时器、原定几点。两者都缺就不写。
@@ -1171,7 +1454,7 @@ class ChatPageState extends State<ChatPage> {
           detail: [if (id.isNotEmpty) id, if (at.isNotEmpty) s.scheduledAt(at)].join(' · '),
           ts: ts,
         ));
-        return true;
+        return _EventChange.appended;
       }
       case 'wake/intention': {
         // 意图的正文就是这条提醒的全部意义——不摆出来，人只看到"意图唤醒"四个字
@@ -1182,7 +1465,7 @@ class ChatPageState extends State<ChatPage> {
           detail: content.isEmpty ? null : content,
           ts: ts,
         ));
-        return true;
+        return _EventChange.appended;
       }
       case 'wake/job': {
         final id = (data['jobId']?.toString() ?? '').trim();
@@ -1192,19 +1475,19 @@ class ChatPageState extends State<ChatPage> {
           detail: id.isEmpty ? null : id,
           ts: ts,
         ));
-        return true;
+        return _EventChange.appended;
       }
       case 'wake/heartbeat':
-        return false; // 心跳不打扰
+        return _EventChange.unchanged; // 心跳不打扰
       case 'human/answered':
         _sink.add(_BubbleItem.text(side: 'sys', text: s.humanReplyRecorded, ts: ts));
-        return true;
+        return _EventChange.appended;
       case 'review/resolved':
         final ok = data['outcome'] == 'succeeded';
         _sink.add(_BubbleItem.text(side: 'sys', text: ok ? s.markedOk : s.markedFailed, ts: ts));
-        return true;
+        return _EventChange.appended;
       default:
-        return false;
+        return _EventChange.unchanged;
     }
   }
 
@@ -1234,6 +1517,7 @@ class ChatPageState extends State<ChatPage> {
 
   /// 一条实时事件 → 更新那一行（**只在这条链路上采**，见 [connectStream] 的注释）
   void _trackThinking(Map<String, dynamic> event) {
+    if ((event['agentId']?.toString() ?? '').trim().isNotEmpty) return;
     final type = event['type']?.toString();
     if (type == null) return;
     final data = (event['data'] as Map?)?.cast<String, dynamic>() ?? const {};
@@ -1308,9 +1592,9 @@ class ChatPageState extends State<ChatPage> {
         break;
       }
       case 'turn/end': {
-        // 这一轮结束：整行隐藏（不是显示"空闲"）。同步收掉待发的那一拍，
-        // 否则它会在一轮结束之后再把这一行点亮 250ms
+        // 这一轮结束：整行隐藏（不是显示"空闲"），同步清空打字机流式临时槽。
         _endThinking();
+        _clearStreamingText();
         // **失败必须说出来**：不然"她没能说完"与"她说完了但没开口"在界面上一模一样
         // （见 [_TurnFailure] 的注释）。这里只认 `error` 那一档，其余几档各有各的出口。
         final reason = (data['reason'] as Map?)?.cast<String, dynamic>();
@@ -1641,32 +1925,55 @@ class ChatPageState extends State<ChatPage> {
 
   Future<void> send() async {
     final text = input.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty && _attachments.isEmpty) return;
     // 关键动作留痕：**在 await 之前**记（卡死正好发生在这条请求上时，日志里要有这一行；
     // 等它回来再记就晚了——那正是"卡在哪"最需要的那一笔）
     traceInput('发送消息');
     input.clear();
     // 斜杠命令：/reset 清空上下文（日志不动，只把遮蔽点推到当前水位）
-    if (text == '/reset') {
+    if (text == '/reset' && _attachments.isEmpty) {
       await _resetContext();
       return;
     }
     // 斜杠命令：/dream 立刻叫她去整理记忆（合并流水账 / 修剪事实 / 写日记）
-    if (text == '/dream') {
+    if (text == '/dream' && _attachments.isEmpty) {
       await _dream();
       return;
     }
+    // 斜杠命令：/stop 立即请求停止当前轮次
+    if (text == '/stop' && _attachments.isEmpty) {
+      await _stopCurrentTurn();
+      return;
+    }
+    final uploaded = List<_UploadedAttachment>.from(_attachments);
+    final attachmentNames = uploaded.map((a) => a.name).toList(growable: false);
     // 乐观渲染：先上屏，wake/manual 事件回来时由去重逻辑跳过重复
-    setState(() => items.add(_BubbleItem.text(side: 'me', text: text)));
+    setState(() {
+      _attachments.clear();
+      items.add(_BubbleItem.text(
+        side: 'me',
+        text: text,
+        attachments: attachmentNames,
+      ));
+    });
     // **用户自己发消息 ⇒ 滚到底一次**（用户 2026-10-16 ① 定的唯一例外）：
     // 他把话递出去了，接下来该看的就是她那一边的回应，停在半截没有意义。
     _jumpToLatest();
     try {
-      final res = await widget.state.api.post('/api/commands/wake', {'note': text});
+      final body = <String, dynamic>{
+        'note': text,
+        if (uploaded.isNotEmpty)
+          'attachments': uploaded.map((a) => a.raw).toList(growable: false),
+      };
+      final res = await widget.state.api.post('/api/commands/wake', body);
       // 幂等键撞上时服务端会静默丢弃（fold 层不写任何事件）——那与"她正在想"在界面上
       // 长得一模一样，所以回执里带了 deduped，这里必须让人看见。
       if (mounted && res is Map && res['deduped'] == true) {
-        setState(() => items.removeWhere((e) => e.side == 'me' && e.text == text && e.ts == null));
+        setState(() => items.removeWhere((e) =>
+            e.side == 'me' &&
+            e.text == text &&
+            e.ts == null &&
+            listEquals(e.attachments, attachmentNames)));
         IrmiaToast.show(context, IrmiaStrings.read(context).toastDuplicateSend,
             kind: ToastKind.info);
       }
@@ -1678,118 +1985,405 @@ class ChatPageState extends State<ChatPage> {
     }
   }
 
+  /// 运行态急停：调用 `POST /api/commands/stop` 掐停当前轮次。
+  Future<void> _stopCurrentTurn() async {
+    if (_stopping) return;
+    final s = IrmiaStrings.read(context);
+    traceInput(s.chatStopTooltip);
+    setState(() => _stopping = true);
+    try {
+      await widget.state.api.post('/api/commands/stop', const {});
+      if (!mounted) return;
+      IrmiaToast.show(context, s.chatStoppedNotice, kind: ToastKind.info);
+    } catch (err) {
+      if (!mounted) return;
+      IrmiaToast.show(context, s.chatStopFailed('$err'), kind: ToastKind.error);
+    } finally {
+      if (mounted) setState(() => _stopping = false);
+    }
+  }
+
+  /// 触发选文件并上传附件（测试可注入 [ChatPage.attachmentPicker]；Windows 默认走 PowerShell STA 选框）。
+  Future<void> _pickAndUploadAttachments() async {
+    if (_uploadingAttachment) return;
+    final s = IrmiaStrings.read(context);
+    traceInput(s.chatAttachTooltip);
+    try {
+      final picker = widget.attachmentPicker ?? _pickFilesWindowsSta;
+      final picked = await picker();
+      if (picked.isEmpty || !mounted) return;
+      await uploadAttachments(picked);
+    } catch (err) {
+      if (!mounted) return;
+      IrmiaToast.show(context, s.chatAttachFailed('$err'), kind: ToastKind.error);
+    }
+  }
+
+  /// 上传一批已选/拖入/粘贴的附件到 `POST /api/media/upload` 并落入待发送预览芯片。
+  Future<void> uploadAttachments(List<PickedChatAttachment> files) async {
+    if (files.isEmpty) return;
+    final s = IrmiaStrings.read(context);
+    final remaining = _kMaxAttachments - _attachments.length;
+    if (remaining <= 0) {
+      IrmiaToast.show(context, s.chatAttachTooMany(_kMaxAttachments), kind: ToastKind.info);
+      return;
+    }
+    var toUpload = files;
+    if (files.length > remaining) {
+      IrmiaToast.show(context, s.chatAttachTooMany(_kMaxAttachments), kind: ToastKind.info);
+      toUpload = files.take(remaining).toList(growable: false);
+    }
+    setState(() => _uploadingAttachment = true);
+    try {
+      for (final file in toUpload) {
+        final raw = await widget.state.api.uploadMedia(
+          filename: file.filename,
+          bytes: file.bytes,
+          contentType: file.contentType ?? _guessMimeType(file.filename),
+        );
+        if (!mounted) return;
+        final item = _UploadedAttachment.fromMap(raw, fallbackName: file.filename);
+        setState(() => _attachments.add(item));
+      }
+    } catch (err) {
+      if (!mounted) return;
+      IrmiaToast.show(context, s.chatAttachFailed('$err'), kind: ToastKind.error);
+    } finally {
+      if (mounted) setState(() => _uploadingAttachment = false);
+    }
+  }
+
+  /// 剪贴板粘贴入口：优先保留普通文本粘贴；Windows 且剪贴板无文本时尝试抓取剪贴板图片上传。
+  Future<void> _handlePasteShortcut() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final clipText = clip?.text;
+    if (clipText != null && clipText.isNotEmpty) {
+      final sel = input.selection;
+      final cur = input.text;
+      if (!sel.isValid) {
+        input.text = '$cur$clipText';
+        input.selection = TextSelection.collapsed(offset: input.text.length);
+      } else {
+        final start = sel.start.clamp(0, cur.length);
+        final end = sel.end.clamp(start, cur.length);
+        final next = cur.replaceRange(start, end, clipText);
+        input.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: start + clipText.length),
+        );
+      }
+      return;
+    }
+    if (!Platform.isWindows || widget.attachmentPicker != null) return;
+    final img = await _readClipboardImageWindowsSta();
+    if (img != null && mounted) {
+      await uploadAttachments([img]);
+    }
+  }
+
+  /// Windows 原生 PowerShell STA 文件选框（零外部 pub 依赖）。
+  static Future<List<PickedChatAttachment>> _pickFilesWindowsSta() async {
+    if (!Platform.isWindows) return const [];
+    const script = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select attachments'
+$dlg.Filter = 'All Files (*.*)|*.*|Images (*.png;*.jpg;*.jpeg;*.gif;*.webp)|*.png;*.jpg;*.jpeg;*.gif;*.webp'
+$dlg.Multiselect = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  $dlg.FileNames | ForEach-Object { Write-Output $_ }
+}
+''';
+    final res = await Process.run(
+      'powershell',
+      const ['-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
+    if (res.exitCode != 0) return const [];
+    final paths = (res.stdout as String)
+        .split(RegExp(r'\r?\n'))
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty);
+    final picked = <PickedChatAttachment>[];
+    for (final path in paths) {
+      final file = File(path);
+      if (!await file.exists()) continue;
+      final bytes = await file.readAsBytes();
+      final name = path.split(RegExp(r'[/\\]')).last;
+      picked.add(PickedChatAttachment(
+        filename: name,
+        bytes: bytes,
+        contentType: _guessMimeType(name),
+      ));
+    }
+    return picked;
+  }
+
+  /// Windows PowerShell STA 读取剪贴板图片（PNG 编码返回）。
+  static Future<PickedChatAttachment?> _readClipboardImageWindowsSta() async {
+    const script = r'''
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($img -ne $null) {
+    $ms = New-Object System.IO.MemoryStream
+    $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    [Convert]::ToBase64String($ms.ToArray())
+  }
+}
+''';
+    try {
+      final res = await Process.run(
+        'powershell',
+        const ['-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
+      if (res.exitCode != 0) return null;
+      final b64 = (res.stdout as String).trim();
+      if (b64.isEmpty) return null;
+      final bytes = base64Decode(b64);
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      return PickedChatAttachment(
+        filename: 'clipboard-$ts.png',
+        bytes: bytes,
+        contentType: 'image/png',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final s = IrmiaStrings.of(context);
     final note = _headNote;
     // 锚点前面那一份（往上翻出来的更早内容）有多长；宽度变化时别让它越界
     final olderCount = _olderCount.clamp(0, items.length);
-    return Column(
-      children: [
-        PageHeader(title: s.chatTitle, subtitle: s.chatSubtitle),
-        Expanded(
-          child: loadingHistory
-              ? const Center(child: CircularProgressIndicator())
-              // 读失败 ≠ 没有历史：**只有在真的读成功之后**才允许说「会话尚未开始」
-              // （见 [ChatPageState._historyError] 与 [_HistoryErrorState]）
-              : _historyError != null && items.isEmpty
-                  ? _HistoryErrorState(
-                      error: _historyError!,
-                      // 「点重试」是关键动作：卡在错误态里时，人最后按的就是这一颗
-                      onRetry: () {
-                        traceInput(s.retry);
-                        unawaited(loadHistory());
-                      },
-                    )
-                  : items.isEmpty
-                      ? _EmptyGuide(onCompose: inputFocus.requestFocus)
-                      : CustomScrollView(
-                      controller: scroll,
-                      // 锚点：这一屏在视口里的位置固定，往上插内容时屏幕不动（见 _anchorKey）
-                      center: _anchorKey,
-                      slivers: [
-                        // 列表顶上那点留白（原来是 ListView 的 padding）。它待在内容最前面
-                        // 不动；顺带给"短会话"留出一点可滚的余量——[_onScroll] 靠位置变化触发，
-                        // 一条都滚不动的列表就永远叫不到它。
-                        const SliverToBoxAdapter(child: SizedBox(height: 18)),
-                        // 往上翻出来的更早内容（最后一格可能是那行状态）：它们住在锚点**前面**。
-                        //
-                        // **倒着放**：锚点前面那个 sliver 是**反向生长**——它的 child 0 贴着锚点，
-                        // 索引越大越靠上。顺放会看到历史整个倒过来（实测：seq 240 跑到 226 上面，
-                        // dy 107 vs 807）。所以这里按"从锚点往上"给：items[olderCount-1] … items[0]，
-                        // 那行状态排在最后（= 整个列表的最上面）。
-                        SliverList(
-                          delegate: SliverChildBuilderDelegate(
-                            (context, index) {
-                              if (note != null && index == olderCount) return _noteRow(note);
-                              return _row(context, olderCount - 1 - index, olderCount);
-                            },
-                            childCount: olderCount + (note == null ? 0 : 1),
-                          ),
-                        ),
-                        // 锚点：进页面时那一屏 + 之后实时到的。
-                        // `center` 认的是 viewport 直接子 sliver 的 key，所以 key 挂在这一层。
-                        SliverList(
-                          key: _anchorKey,
-                          delegate: SliverChildBuilderDelegate(
-                            (context, index) => _row(context, olderCount + index, olderCount),
-                            childCount: items.length - olderCount,
-                          ),
-                        ),
-                        const SliverToBoxAdapter(child: SizedBox(height: 12)),
-                      ],
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        children: [
+          PageHeader(
+            title: s.chatTitle,
+            subtitle: s.chatSubtitle,
+            action: _engineBadge(context, mood),
+          ),
+          Expanded(
+            child: loadingHistory
+                ? const Center(child: CircularProgressIndicator())
+                // 读失败 ≠ 没有历史：**只有在真的读成功之后**才允许说「会话尚未开始」
+                // （见 [ChatPageState._historyError] 与 [_HistoryErrorState]）
+                : _historyError != null && items.isEmpty
+                    ? _HistoryErrorState(
+                        error: _historyError!,
+                        // 「点重试」是关键动作：卡在错误态里时，人最后按的就是这一颗
+                        onRetry: () {
+                          traceInput(s.retry);
+                          unawaited(loadHistory());
+                        },
+                      )
+                    : ValueListenableBuilder<String>(
+                        valueListenable: streamingText,
+                        builder: (context, liveText, _) {
+                          if (items.isEmpty && liveText.isEmpty) {
+                            return _EmptyGuide(onCompose: inputFocus.requestFocus);
+                          }
+                          return CustomScrollView(
+                            controller: scroll,
+                            // 锚点：这一屏在视口里的位置固定，往上插内容时屏幕不动（见 _anchorKey）
+                            center: _anchorKey,
+                            slivers: [
+                              // 列表顶上那点留白（原来是 ListView 的 padding）。
+                              const SliverToBoxAdapter(child: SizedBox(height: 18)),
+                              // 往上翻出来的更早内容（最后一格可能是那行状态）：它们住在锚点**前面**。
+                              SliverList(
+                                delegate: SliverChildBuilderDelegate(
+                                  (context, index) {
+                                    if (note != null && index == olderCount) return _noteRow(note);
+                                    return _row(context, olderCount - 1 - index, olderCount);
+                                  },
+                                  childCount: olderCount + (note == null ? 0 : 1),
+                                ),
+                              ),
+                              // 锚点：进页面时那一屏 + 之后实时到的。
+                              SliverList(
+                                key: _anchorKey,
+                                delegate: SliverChildBuilderDelegate(
+                                  (context, index) => _row(context, olderCount + index, olderCount),
+                                  childCount: items.length - olderCount,
+                                ),
+                              ),
+                              if (liveText.isNotEmpty)
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                                    child: _StreamingBubble(text: liveText),
+                                  ),
+                                ),
+                              const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                            ],
+                          );
+                        },
+                      ),
+          ),
+          // **给「思考中」那一行留的定高槽位**（用户 2026-10-16「加一行紧凑进度」）。
+          SizedBox(
+            height: _kThinkingSlotHeight,
+            child: Padding(
+              // 左边与输入框那条基线对齐（输入框在下面那个 Container 的 18 padding 里）
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: ThinkingRow(progress: thinkingNow),
                     ),
-        ),
-        // **给「思考中」那一行留的定高槽位**（用户 2026-10-16「加一行紧凑进度」）。
-        //
-        // 为什么是"常驻的空槽"而不是"出现时插一行"：用户这一条明写「不许造成跳动：
-        // 出现/消失时其它元素不许移位」。插一行会把输入框与整个消息流往下推 20 像素，
-        // 而这件事在"她开口/收口"的瞬间正好发生——那正是人盯着屏幕的时候。
-        // 同样的理由这一页已经吃过一次（见 [_headNote] 的注释：实测差了 36 像素）。
-        //
-        // 所以高度**恒定**：不在想的时候这里就是一个 20 像素的空槽（代价如实说：
-        // 常驻占 20px 纵向空间），在想的时候内容在里面淡入——几何一个字都不变。
-        //
-        // 槽里住两样东西（同一行、左右两端）：
-        //   · 左：「思考中 · 第 N 步 · 已想 X 字 · 用时 M:SS」（[ThinkingRow]，只重画自己）；
-        //   · 右：「跳到最新」那颗按钮（[_jumpToLatestButton]）。
-        // 两样都**在输入框上方的槽内**、贴右留 18 与输入框同一条基线——所以既不挡住
-        // 输入框，也不压住消息内容（槽本来就在滚动区外面）。
-        SizedBox(
-          height: _kThinkingSlotHeight,
-          child: Padding(
-            // 左边与输入框那条基线对齐（输入框在下面那个 Container 的 18 padding 里）
-            padding: const EdgeInsets.symmetric(horizontal: 18),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: ThinkingRow(progress: thinkingNow),
                   ),
-                ),
-                // 贴右那一格是**定宽**的：它不出现时留在原地的也是一个 26 宽的空气泡，
-                // 所以「思考中」那一行的可用宽度在按钮出现/消失时一个字都不变。
-                SizedBox(
-                  width: _kJumpButtonSize,
-                  child: Center(
-                    child: _atBottom ? null : _jumpToLatestButton(),
+                  // 贴右那一格是**定宽**的：它不出现时留在原地的也是一个 26 宽的空气泡，
+                  // 所以「思考中」那一行的可用宽度在按钮出现/消失时一个字都不变。
+                  SizedBox(
+                    width: _kJumpButtonSize,
+                    child: Center(
+                      child: _atBottom ? null : _jumpToLatestButton(),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
+          if (_modelDegraded != null) _modelDegradedBanner(scheme, mood),
+          // 她这一轮没说完 ⇒ 输入框上方一条横幅（见 [_TurnFailure]）。
+          if (_turnFailure != null) _turnFailureBanner(scheme),
+          _composer(scheme, mood),
+        ],
+      ),
+    );
+  }
+
+  /// 页头只读引擎状态标（读取 `widget.state.engineMode` 与 `enginePhase`，绝不在此放热切开关）。
+  Widget _engineBadge(BuildContext context, MoodPalette mood) {
+    final s = IrmiaStrings.of(context);
+    final rawMode = widget.state.engineMode.trim().toLowerCase();
+    final isAgy = rawMode == 'agy';
+    final label = isAgy ? s.chatEngineLabelAgy : s.chatEngineLabelNative;
+    final phase = widget.state.enginePhase?.trim();
+    final display = (phase != null && phase.isNotEmpty && phase != 'idle')
+        ? '$label · $phase'
+        : label;
+    final dotColor = isAgy ? mood.primary : IrmiaTheme.ok;
+    return Tooltip(
+      message: s.chatEngineTooltip(label),
+      child: Container(
+        key: const ValueKey('chat-engine-badge'),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: mood.card,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: mood.edge),
+          boxShadow: mood.tabShadow,
         ),
-        // 她这一轮没说完 ⇒ 输入框上方一条横幅（见 [_TurnFailure]）。
-        //
-        // 位置就在输入框**正上方**：那是人"刚按下发送、正等着回话"时眼睛落的地方，
-        // 也是「思考中…」刚刚收掉的那个位置——故障该出现在它消失的地方，而不是
-        // 让人回头往消息流里翻。高度随有无变化（这条是偶发事件，不像思考行那样
-        // 每分钟闪一次，插一行不会造成反复跳动）。
-        if (_turnFailure != null) _turnFailureBanner(scheme),
-        _composer(scheme),
-      ],
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              display,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: mood.title,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 模型降级提醒条（`model/degraded` 出现、`model/restored` 或手动点击关闭收起）。
+  Widget _modelDegradedBanner(ColorScheme scheme, MoodPalette mood) {
+    final s = IrmiaStrings.of(context);
+    final info = _modelDegraded!;
+    final detail = (info.from.isNotEmpty && info.to.isNotEmpty)
+        ? s.chatModelDegradedDetail(info.from, info.to)
+        : [
+            if (info.lane.isNotEmpty) info.lane,
+            if (info.reason.isNotEmpty) info.reason,
+          ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+      child: Container(
+        key: const ValueKey('chat-model-degraded'),
+        padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+        decoration: BoxDecoration(
+          color: IrmiaTheme.warn.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(Shape.radiusControl),
+          border: Border.all(color: IrmiaTheme.warn.withValues(alpha: 0.38)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(Icons.warning_amber_rounded, size: 15, color: IrmiaTheme.warn),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    s.chatModelDegradedTitle,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: IrmiaTheme.warn,
+                    ),
+                  ),
+                  if (detail.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      detail,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.45,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            SizedBox(
+              width: 26,
+              height: 22,
+              child: IconButton(
+                key: const ValueKey('chat-model-degraded-dismiss'),
+                padding: EdgeInsets.zero,
+                iconSize: 14,
+                tooltip: s.updateDismiss,
+                icon: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant),
+                onPressed: () => setState(() => _modelDegraded = null),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1898,47 +2492,240 @@ class ChatPageState extends State<ChatPage> {
   /// 用例要按渲染矩形与 `BoxDecoration` 直接量"圆角 12 / 高 52"（`InputDecoration` 里那份
   /// `OutlineInputBorder` 与真实画出来的框不是同一个对象），
   /// 而且聚焦色只需要改这一层。`TextField` 自己的 decoration 因此是**无边框 + 不填充**。
-  Widget _composer(ColorScheme scheme) {
+  Widget _composer(ColorScheme scheme, MoodPalette mood) {
     final s = IrmiaStrings.of(context);
     final radius = BorderRadius.circular(IrmiaTheme.radiusCtlLarge);
     final focused = inputFocus.hasFocus;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
-      child: Row(
-        children: [
-          Expanded(
-            child: Container(
-              key: const ValueKey('chat-composer-field'),
-              height: _kComposerFieldHeight,
-              padding: const EdgeInsets.symmetric(horizontal: Space.x4),
-              alignment: Alignment.centerLeft,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerLowest,
-                borderRadius: radius,
-                border: Border.all(
-                  color: focused ? scheme.primary : scheme.outlineVariant,
-                  width: focused ? Shape.focusWidth : Shape.hairline,
-                ),
+    final running = _isRunning;
+    return DragTarget<List<PickedChatAttachment>>(
+      onWillAcceptWithDetails: (details) => details.data.isNotEmpty,
+      onAcceptWithDetails: (details) => unawaited(uploadAttachments(details.data)),
+      builder: (context, candidateData, _) {
+        final dragging = candidateData.isNotEmpty;
+        return Container(
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_attachments.isNotEmpty || _uploadingAttachment)
+                _attachmentsBar(scheme, mood, s),
+              Row(
+                children: [
+                  _attachButton(mood, radius, s),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: CallbackShortcuts(
+                      bindings: <ShortcutActivator, VoidCallback>{
+                        const SingleActivator(LogicalKeyboardKey.keyV, control: true): () =>
+                            unawaited(_handlePasteShortcut()),
+                      },
+                      child: Container(
+                        key: const ValueKey('chat-composer-field'),
+                        height: _kComposerFieldHeight,
+                        padding: const EdgeInsets.symmetric(horizontal: Space.x4),
+                        alignment: Alignment.centerLeft,
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerLowest,
+                          borderRadius: radius,
+                          border: Border.all(
+                            color: (focused || dragging) ? scheme.primary : scheme.outlineVariant,
+                            width: (focused || dragging) ? Shape.focusWidth : Shape.hairline,
+                          ),
+                        ),
+                        child: TextField(
+                          controller: input,
+                          focusNode: inputFocus,
+                          onSubmitted: (_) => unawaited(send()),
+                          decoration: InputDecoration(
+                            hintText: s.composerHint,
+                            filled: false,
+                            isDense: true,
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            contentPadding: EdgeInsets.zero,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  if (running) _stopButton(radius, s) else _sendButton(scheme, radius),
+                ],
               ),
-              child: TextField(
-                controller: input,
-                focusNode: inputFocus,
-                onSubmitted: (_) => unawaited(send()),
-                decoration: InputDecoration(
-                  hintText: s.composerHint,
-                  filled: false,
-                  isDense: true,
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  contentPadding: EdgeInsets.zero,
-                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// 附件预览芯片栏：展示已落盘待发送的附件（支持逐个移除）与上传中状态。
+  Widget _attachmentsBar(ColorScheme scheme, MoodPalette mood, AppStrings s) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Container(
+        key: const ValueKey('chat-attachments-bar'),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: mood.card,
+          borderRadius: BorderRadius.circular(Shape.radiusControl),
+          border: Border.all(color: mood.edge),
+        ),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              s.chatAttachPreviewTitle,
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: mood.muted),
+            ),
+            for (var i = 0; i < _attachments.length; i += 1)
+              _attachmentChip(_attachments[i], i, mood, s),
+            if (_uploadingAttachment)
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 1.6, color: mood.primary),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    s.chatAttachUploading,
+                    style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _attachmentChip(_UploadedAttachment item, int index, MoodPalette mood, AppStrings s) {
+    final isImage = item.kind == 'image' || item.type.startsWith('image/');
+    return Container(
+      key: ValueKey('chat-attachment-chip-${item.id.isNotEmpty ? item.id : index}'),
+      padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: mood.chipBg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: mood.chipBorder),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isImage ? Icons.image_outlined : Icons.description_outlined,
+            size: 13,
+            color: mood.primary,
+          ),
+          const SizedBox(width: 5),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              item.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, color: mood.ink, fontWeight: FontWeight.w500),
+            ),
+          ),
+          if (item.size > 0) ...[
+            const SizedBox(width: 4),
+            Text(
+              _formatBytes(item.size),
+              style: TextStyle(fontSize: 10.5, color: mood.muted),
+            ),
+          ],
+          const SizedBox(width: 2),
+          Tooltip(
+            message: s.chatAttachRemoveTooltip,
+            child: InkWell(
+              key: ValueKey('chat-attachment-remove-$index'),
+              borderRadius: BorderRadius.circular(999),
+              onTap: () => setState(() => _attachments.removeAt(index)),
+              child: Padding(
+                padding: const EdgeInsets.all(2),
+                child: Icon(Icons.close_rounded, size: 13, color: mood.muted),
               ),
             ),
           ),
-          const SizedBox(width: 10),
-          _sendButton(scheme, radius),
         ],
+      ),
+    );
+  }
+
+  /// 选文件按钮（40×40 圆角矩形，触发 PowerShell STA 文件选框或单测注入 picker）。
+  Widget _attachButton(MoodPalette mood, BorderRadius radius, AppStrings s) {
+    return Tooltip(
+      message: _uploadingAttachment ? s.chatAttachUploading : s.chatAttachTooltip,
+      child: Semantics(
+        button: true,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Ink(
+            key: const ValueKey('chat-attach-button'),
+            width: _kSendButtonSize,
+            height: _kSendButtonSize,
+            decoration: BoxDecoration(
+              color: mood.card,
+              borderRadius: radius,
+              border: Border.all(color: mood.edge),
+            ),
+            child: InkWell(
+              onTap: _uploadingAttachment ? null : () => unawaited(_pickAndUploadAttachments()),
+              borderRadius: radius,
+              child: Center(
+                child: _uploadingAttachment
+                    ? SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 1.8, color: mood.primary),
+                      )
+                    : Icon(Icons.attach_file_rounded, size: 19, color: mood.muted),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 运行态红色停止按钮：40×40 圆角矩形，调用 `POST /api/commands/stop`。
+  Widget _stopButton(BorderRadius radius, AppStrings s) {
+    return Tooltip(
+      message: _stopping ? s.chatStoppingLabel : s.chatStopTooltip,
+      child: Semantics(
+        button: true,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Ink(
+            key: const ValueKey('chat-stop'),
+            width: _kSendButtonSize,
+            height: _kSendButtonSize,
+            decoration: BoxDecoration(
+              color: IrmiaTheme.danger,
+              borderRadius: radius,
+            ),
+            child: InkWell(
+              onTap: _stopping ? null : () => unawaited(_stopCurrentTurn()),
+              borderRadius: radius,
+              child: Center(
+                child: _stopping
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 1.8, color: Colors.white),
+                      )
+                    : const Icon(Icons.stop_rounded, size: 20, color: Colors.white),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1986,6 +2773,159 @@ const double _kComposerFieldHeight = 52;
 
 /// 发送键的边长（40×40，圆角矩形）
 const double _kSendButtonSize = 40;
+
+@immutable
+class _UploadedAttachment {
+  const _UploadedAttachment({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.type,
+    required this.size,
+    required this.raw,
+  });
+
+  factory _UploadedAttachment.fromMap(Map<String, dynamic> map, {required String fallbackName}) {
+    final rawName = (map['name']?.toString() ?? '').trim();
+    final sizeVal = map['size'];
+    return _UploadedAttachment(
+      id: (map['id']?.toString() ?? '').trim(),
+      name: rawName.isEmpty ? fallbackName : rawName,
+      kind: (map['kind']?.toString() ?? 'file').trim(),
+      type: (map['type']?.toString() ?? '').trim(),
+      size: sizeVal is num ? sizeVal.toInt() : 0,
+      raw: Map<String, dynamic>.unmodifiable(map),
+    );
+  }
+
+  final String id;
+  final String name;
+  final String kind;
+  final String type;
+  final int size;
+  final Map<String, dynamic> raw;
+}
+
+@immutable
+class _ModelDegradedInfo {
+  const _ModelDegradedInfo({
+    required this.lane,
+    required this.from,
+    required this.to,
+    required this.reason,
+  });
+
+  final String lane;
+  final String from;
+  final String to;
+  final String reason;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _ModelDegradedInfo &&
+      other.lane == lane &&
+      other.from == from &&
+      other.to == to &&
+      other.reason == reason;
+
+  @override
+  int get hashCode => Object.hash(lane, from, to, reason);
+}
+
+/// 进程内打字机临时气泡：消费无 `id:` 的 SSE `text/delta`，与她的左侧气泡同族，
+/// 收到 `text/delta-reset` / `message/assistant` / `turn/end` 时自动清空。
+class _StreamingBubble extends StatelessWidget {
+  const _StreamingBubble({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 2),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          const HerFace(size: 24),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Container(
+              key: const ValueKey('chat-streaming-bubble'),
+              constraints: const BoxConstraints(maxWidth: 460),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: mood.card,
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(16),
+                  topRight: Radius.circular(16),
+                  bottomLeft: Radius.circular(4),
+                  bottomRight: Radius.circular(16),
+                ),
+                border: Border.all(color: mood.primary.withValues(alpha: 0.35)),
+                boxShadow: mood.cardShadow,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  MarkdownText(
+                    text,
+                    base: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.65,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const BreathingDots(running: true),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+String _formatBytes(int bytes) {
+  if (bytes < 1024) return '${bytes}B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)}KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+}
+
+String? _guessMimeType(String filename) {
+  final dot = filename.lastIndexOf('.');
+  if (dot < 0 || dot == filename.length - 1) return null;
+  switch (filename.substring(dot + 1).toLowerCase()) {
+    case 'png':
+      return 'image/png';
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'gif':
+      return 'image/gif';
+    case 'webp':
+      return 'image/webp';
+    case 'pdf':
+      return 'application/pdf';
+    case 'txt':
+    case 'log':
+      return 'text/plain';
+    case 'md':
+    case 'markdown':
+      return 'text/markdown';
+    case 'json':
+      return 'application/json';
+    case 'csv':
+      return 'text/csv';
+    default:
+      return null;
+  }
+}
 
 /// 这一轮为什么没能说完（`turn/end{kind:'error'}`），只喂输入框上方那条横幅。
 ///
@@ -2644,6 +3584,33 @@ class _BubbleRow extends StatelessWidget {
       );
     }
 
+    // 外部 Ingress webhook：靠右的外部事件卡。它不是聊天消息，不能被误读成
+    // “谁说了一句话”；但人类需要在聊天窗口里看到投递原文。
+    if (item.kind == _ItemKind.webhook) {
+      return Padding(
+        padding: EdgeInsets.only(top: continues ? 6 : 14, bottom: 2),
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: _NoticeCard(item: item, tag: s.tagWebhook, cardKey: 'webhook-card'),
+        ),
+      );
+    }
+
+    // 频道在场态迁移（presence/entered | presence/left）：复用右侧提醒卡，与通道消息同级展示。
+    if (item.kind == _ItemKind.presence) {
+      return Padding(
+        padding: EdgeInsets.only(top: continues ? 6 : 14, bottom: 2),
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: _NoticeCard(
+            item: item,
+            tag: item.cardTag ?? s.tagFrameworkReminder,
+            cardKey: 'presence-card',
+          ),
+        ),
+      );
+    }
+
     // 注入预警（v25）：**靠右的一张卡**，与上下文分界同一形态、只换标签。
     // 位置由事件自己的位置决定——它紧跟在那条通道消息之后（见 _consume）。
     if (item.kind == _ItemKind.injection) {
@@ -2694,21 +3661,53 @@ class _BubbleRow extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 这条分支原来挂的是「会话来源：QQ」那句灰字——只有通道消息会用它，而通道消息
-          // 现在是靠右的卡片（_ChannelBlock），气泡上不再需要一行来源说明。
-          //
-          // **她的与用户的都走同一套 MD 渲染**（用户 2026-10-05："该实现简单的 MD 渲染了"）：
-          // 字面的 `**粗体**`、反引号在气泡里不该再出现。渲染不改变文本本身——选中复制
-          // 拿到的仍是原文（见 markdown.dart 的三条纪律）。
-          MarkdownText(
-            item.text,
-            base: TextStyle(
-              fontSize: 14.5,
-              height: 1.65,
-              // 暗主题下气泡底是透明的，字走正常前景（主题的白）；亮主题＝原来的 onPrimary
-              color: isMe ? scheme.pairOn : scheme.onSurface,
+          if (item.attachments.isNotEmpty) ...[
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final name in item.attachments)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: isMe
+                          ? scheme.pairOn.withValues(alpha: 0.14)
+                          : scheme.surfaceContainer,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.attach_file_rounded,
+                          size: 12,
+                          color: isMe ? scheme.pairOn : scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          name,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: isMe ? scheme.pairOn : scheme.onSurface,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
             ),
-          ),
+            if (item.text.isNotEmpty) const SizedBox(height: 6),
+          ],
+          if (item.text.isNotEmpty)
+            MarkdownText(
+              item.text,
+              base: TextStyle(
+                fontSize: 14.5,
+                height: 1.65,
+                // 暗主题下气泡底是透明的，字走正常前景（主题的白）；亮主题＝原来的 onPrimary
+                color: isMe ? scheme.pairOn : scheme.onSurface,
+              ),
+            ),
         ],
       ),
     );
@@ -2755,20 +3754,14 @@ class _ToolBlock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final s = IrmiaStrings.of(context);
     final status = _toolStatus(item.toolStatus, scheme, s);
     final name = item.toolName ?? 'tool';
     // speak / report 是她**说话**的出口：标签形态，与别的工具分开
     final isSpeech = name == 'speak' || name == 'report';
-    // **这一版只改这一格**：卡头上的名字。MCP 调用写成 `<mcp>/<server>/<tool>`
-    // （见 [_mcpToolLabel]），别的工具与改之前逐字相同。
-    // 版式、字号、参数行、展开方式一概没动——用户看过之后的口径是
-    // 「不能复用原来 mcp 的卡片吗？就只改个显示的名字而已」。
     final label = isSpeech ? '<$name>' : _mcpToolLabel(name, item.toolArgs);
     final args = (item.toolArgs ?? '').trim();
-    // 入口（`_consume`）已经剥过一次；这里再剥一次是**兜底**：`toolResult` 也可能由
-    // 别处写进来（`_findToolBlock` 那条往上翻的回填路），漏一处就会在界面上重新露出颜色码。
-    // 对已经干净的正文它是一个恒等变换（正则都不匹配），代价可以忽略。
     final result = sanitizeToolOutput(item.toolResult ?? '').trim();
     final folding = result.length > 180 || result.contains('\n');
 
@@ -2784,13 +3777,13 @@ class _ToolBlock extends StatelessWidget {
       child: Container(
         constraints: const BoxConstraints(maxWidth: 600),
         decoration: BoxDecoration(
-          color: scheme.surface,
-          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-          border: Border.all(color: scheme.outlineVariant),
-          boxShadow: IrmiaTheme.hairline,
+          color: mood.card,
+          borderRadius: BorderRadius.circular(MoodPalette.radius),
+          border: Border.all(color: mood.edge),
+          boxShadow: mood.cardShadow,
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+          borderRadius: BorderRadius.circular(MoodPalette.radius),
           child: IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2951,15 +3944,10 @@ class _ChannelBlock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final s = IrmiaStrings.of(context);
-    // 识别不出的 chatType 不猜（可能是平台新加的会话类型），退回通道名——通道名恒有。
-    // `mentionsMe` 参与判词：群里**没 @ 但喊了她的名字**也叫提及（关键词），而它的事件
-    // chatType 是普通的 `group`——只看 chatType 的话，这张卡会写成「群聊消息」，
-    // 看起来就像"群里的普通消息直接进了对话流"（用户 2026-10-02 正是这么问的）。
     final category = _chatTypeLabel(item.chatType, mentionsMe: item.mentionsMe, s: s)
       ?? _channelFallbackLabel(item.channel, s);
-    // 色条说的是"这条冲谁来"：@ 她 / 喊她的名字 / 单聊是**点名找她**（主色），群里的背景音用灰。
-    // 工具块那条色条说的是状态（跑/成/挂）——同一种形状，两种含义，位置与粗细一致。
     final directed = item.chatType == 'c2c' || item.chatType == 'group-at' || item.mentionsMe;
     final bar = directed ? scheme.primary : IrmiaTheme.sleep;
     final text = item.text.trim();
@@ -2980,13 +3968,13 @@ class _ChannelBlock extends StatelessWidget {
         // 短句也占满一列宽，右边那一列才齐——这正是用户 ⑬ 补记要的"一样长"。
         width: _kSideCardWidth,
         decoration: BoxDecoration(
-          color: scheme.surface,
-          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-          border: Border.all(color: scheme.outlineVariant),
-          boxShadow: IrmiaTheme.hairline,
+          color: mood.card,
+          borderRadius: BorderRadius.circular(MoodPalette.radius),
+          border: Border.all(color: mood.edge),
+          boxShadow: mood.cardShadow,
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+          borderRadius: BorderRadius.circular(MoodPalette.radius),
           child: IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3151,6 +4139,7 @@ class _NoticeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final detail = (item.detail ?? '').trim();
     // **回退**：注入预警那根字曾经被换成主题的 error token，用户没要这一处——
     // 回到原来那个写死的危险色 `IrmiaTheme.danger`（#E03131）。
@@ -3160,19 +4149,17 @@ class _NoticeCard extends StatelessWidget {
       // 提醒那一条按 notice-card 找、注入预警按 injection-card 找——合并组件不该顺手把
       // 别人的定位件拆掉。
       key: ValueKey(cardKey),
-      // 不再是一行小灰字（用户 ⑬："有点小且单薄，放点人类可能希望关注的信息"）：
-      // 卡片 + 徽章 + 第二行细节，与通道卡片同一族的体量。
       // 宽度与通道卡**同一个常数**（用户 ⑮："应该和这个一样长"——右边那一列要齐）。
       width: _kSideCardWidth,
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 9),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
         // 注入预警的描边也用危险色（淡一档）：一眼看得出这张卡不一样，而不必读字
         border: Border.all(
-          color: _isInjection ? tone.withValues(alpha: 0.45) : scheme.outlineVariant,
+          color: _isInjection ? tone.withValues(alpha: 0.45) : mood.edge,
         ),
-        boxShadow: IrmiaTheme.hairline,
+        boxShadow: mood.cardShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3305,6 +4292,7 @@ class _MentionNoticeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final s = IrmiaStrings.of(context);
     final talking = (topic ?? '').trim();
     return Container(
@@ -3312,11 +4300,11 @@ class _MentionNoticeCard extends StatelessWidget {
       width: _kSideCardWidth,
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 9),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
         // 与「框架提醒」同一族，但描边用主色淡一档：这是"叫她了"，不是背景音
         border: Border.all(color: scheme.primary.withValues(alpha: 0.35)),
-        boxShadow: IrmiaTheme.hairline,
+        boxShadow: mood.cardShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

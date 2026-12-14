@@ -392,27 +392,28 @@ describe('回归钉（v64 版）：**写**类调用点一条都不许被打开�
     // ① 越界：完全信任后放行（这是被测的那一条被跳过）
     const outsideFile = join(outside, 'x.txt');
     await writeFile(outsideFile, 'x', 'utf8');
-    const allowed = await resolveInsideRoot(root, outsideFile, { boundaryRoot: null });
+    const allowed = await resolveInsideRoot(root, outsideFile, { access: 'write', boundaryRoot: null });
     assert.equal(allowed.ok, true, JSON.stringify(allowed));
     assert.equal(allowed.ok ? allowed.existed : false, true, '存在性判定照旧（stat 那一步没被跳过）');
     assert.equal(allowed.ok ? allowed.path : '', await realpath(outsideFile));
 
     // ② 保留设备名：照旧拒绝
-    const device = await resolveInsideRoot(root, 'NUL', { boundaryRoot: null });
+    const device = await resolveInsideRoot(root, 'NUL', { access: 'write', boundaryRoot: null });
     assert.equal(device.ok, false);
     assert.match(device.ok ? '' : device.reason, /保留设备名/u);
 
     // ③ NUL 字节：照旧拒绝
-    const nul = await resolveInsideRoot(root, 'a\0b', { boundaryRoot: null });
+    const nul = await resolveInsideRoot(root, 'a\0b', { access: 'write', boundaryRoot: null });
     assert.equal(nul.ok, false);
 
     // ④ 目标类型与存在性：照旧拒绝（这条同时证明 realpath/stat 那两步没被跳过）
-    const missing = await resolveInsideRoot(root, join(outside, 'nope.txt'), { boundaryRoot: null });
+    const missing = await resolveInsideRoot(root, join(outside, 'nope.txt'), { access: 'write', boundaryRoot: null });
     assert.equal(missing.ok, false);
     assert.equal(missing.ok ? '' : missing.code, FS_ERROR_CODES.NOT_FOUND);
 
     // ⑤ 相对路径的解析基准仍是工作根（不是 cwd、也不是边界）
     const relativeTarget = await resolveInsideRoot(root, 'inside-relative.txt', {
+      access: 'write',
       boundaryRoot: null,
       allowMissing: true,
     });

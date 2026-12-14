@@ -58,6 +58,7 @@ const PERSONA = {
   style: 'STYLE：短句，直给。',
   state: 'STATE：正在补 B2 的记忆注入。',
   personaHash: 'b2-persona-hash',
+  isSeed: false,
 };
 
 /** facts.md：三条有效条目（一条 pinned）+ 一条归档条目（**不该进索引**） */
@@ -763,6 +764,7 @@ describe('B2 重放：固定块只放索引，正文不经注入进上下文', (
       // 2026-10-04 起固定块里**没有**记忆正文那一段（只给索引）：memory 恒为 null，
       // 与运行期的 `turnBlockFacts` 同形（见 real-loop）。正文要她自己 safe_read。
       turnBlock: { state: PERSONA.state, relationship: null, memory: null },
+      channelRender: null,
     };
     const a: RenderedRequest = deriveRequest(base);
     const b: RenderedRequest = deriveRequest(base);

@@ -298,13 +298,40 @@ class IrmiaApi {
           {String? confirm, Duration? timeout}) =>
       _send('POST', path, body: body, confirm: confirm, timeout: timeout);
 
-  Future<dynamic> patch(String path, Map<String, dynamic> body,
+  Future<dynamic> patch(String path, Object? body,
           {String? confirm, Duration? timeout}) =>
       _send('PATCH', path, body: body, confirm: confirm, timeout: timeout);
 
   Future<dynamic> delete(String path,
-          {Map<String, dynamic>? body, String? confirm, Duration? timeout}) =>
+          {Object? body, String? confirm, Duration? timeout}) =>
       _send('DELETE', path, body: body, confirm: confirm, timeout: timeout);
+
+  /// 上传聊天媒体附件（`POST /api/media/upload`，JSON base64 形态）。
+  ///
+  /// 走 [_send] 统一出口：复用请求代际 `_generation` 校验、Bearer 鉴权头、401 自愈、
+  /// 在飞清单登记与总时限控制。返回服务端落盘后的 `attachment` 对象。
+  Future<Map<String, dynamic>> uploadMedia({
+    required String filename,
+    required List<int> bytes,
+    String? contentType,
+    Duration? timeout,
+  }) async {
+    final payload = <String, dynamic>{
+      'filename': filename,
+      if (contentType != null && contentType.trim().isNotEmpty)
+        'contentType': contentType.trim(),
+      'dataBase64': base64Encode(bytes),
+    };
+    final res = await _send(
+      'POST',
+      '/api/media/upload',
+      body: payload,
+      timeout: timeout,
+    );
+    if (res is Map<String, dynamic>) return res;
+    if (res is Map) return res.cast<String, dynamic>();
+    throw const ApiError(500, 'Invalid upload response');
+  }
 
   /// 资源 PUT：只给「写一份配置资源」用（协议端的 `PUT /api/protocol-side/config`）。
   ///
@@ -364,7 +391,7 @@ class IrmiaApi {
   Future<dynamic> _send(
     String method,
     String path, {
-    Map<String, dynamic>? body,
+    Object? body,
     String? confirm,
     bool allowRetry = true,
     Duration? timeout,
@@ -426,7 +453,7 @@ class IrmiaApi {
     String method,
     String path,
     _ApiRequestContext context, {
-    Map<String, dynamic>? body,
+    Object? body,
     String? confirm,
     bool allowRetry = true,
     bool alreadyRetried = false,
@@ -626,6 +653,19 @@ class IrmiaApi {
           }
           return;
         }
+        if (res.statusCode != 200) {
+          String text = '';
+          try {
+            text = await res.transform(utf8.decoder).join();
+          } catch (_) {
+            // 读不出来就按裸状态码构造 ApiError
+          }
+          _checkContext(context);
+          if (res.statusCode >= 400) {
+            _decode(res.statusCode, text);
+          }
+          throw ApiError(res.statusCode, 'HTTP ${res.statusCode}');
+        }
         if (guiLog.attached) {
           guiLog.write('[sse] open lastEventId=${lastEventId ?? '-'}');
         }
@@ -639,7 +679,7 @@ class IrmiaApi {
             if (idx < 0) break;
             final line = buffer.substring(0, idx).trimRight();
             buffer = buffer.substring(idx + 1);
-            if (!line.startsWith('data:')) continue; // event:/id:/retry:/`: hb` 行进 UI 不需要
+            if (!line.startsWith('data:')) continue; // event:/id:/retry:/`: hb` 行进 UI 不需要；无 id: 的临时帧（text/delta 等）天然透传
             final payload = line.substring(5).trim();
             if (payload.isEmpty) continue;
             try {
@@ -664,6 +704,8 @@ class IrmiaApi {
             await controller.close();
           }
         }
+      } finally {
+        client?.close(force: true);
       }
     }
 

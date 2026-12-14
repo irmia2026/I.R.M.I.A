@@ -26,6 +26,7 @@ import { createEnv, fsTools, resolveGuarded } from '../src/tools/fs/index.ts';
 import { comparisonKey, expandAliases, pathAliasesFor } from '../src/tools/fs/index.ts';
 import { DepsManager, type DepName } from '../src/deps/manager.ts';
 import { FS_ERROR_CODES } from '../src/tools/fs/types.ts';
+import type { ToolContext, ToolDefinition } from '../src/tools/types.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { tempDir } from './helpers/temp-dirs.ts';
 
@@ -168,18 +169,18 @@ test('出站类按"写"处理（v64）：send_media 在 full 档能发工作区�
   await writeFile(file, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
   const sent: Array<{ sid: string; bytes: number }> = [];
-  const timers = new TimerStore({ dir: join(root, 'timers.json'), fire: () => {} });
+  const timers = new TimerStore(join(root, 'timers.json'));
   const tools = createAdminTools({
     timers,
-    emit: (() => {}) as never,
+    emit: () => {},
     replyTargetOf: () => ({ url: 'qq:c2c:TEST', idempotencyKey: 'k1' }),
     mediaPoster: {
       post: async (target, media) => {
         sent.push({ sid: target.url, bytes: media.data?.byteLength ?? 0 });
-        return { ok: true };
+        return { ok: true, status: 200 };
       },
     },
-  } as never);
+  });
   const ctx = (boundaryRoot?: string | null): ToolContext => ({
     callId: 'c1', turn: 1, step: 1, signal: new AbortController().signal,
     workspaceRoot: root,
@@ -207,7 +208,7 @@ test('出站类按"写"处理（v64）：send_media 在 full 档能发工作区�
 });
 
 test('不困惑（反面锁）：工具描述与参数说明里**不许出现**「工作根 / 工作区」', async () => {
-  const timers = new TimerStore({ dir: 'data', fire: () => {} });
+  const timers = new TimerStore(null);
   const { registry } = await buildCatalogRegistry({
     dataDir: 'data',
     timers,

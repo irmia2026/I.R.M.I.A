@@ -28,7 +28,7 @@ import { applyOne, fold } from '../src/state/fold.ts';
 import { RealLoop } from '../src/runtime/real-loop.ts';
 import { buildReplayReport } from '../src/runtime/replay.ts';
 import type { ToolHandlerResult } from '../src/tools/types.ts';
-import { EXTERNAL_EVENT_OPEN, renderExternalEvent } from '../src/model/render.ts';
+import { EXTERNAL_EVENT_OPEN, renderExternalEvent, type ExternalEventData } from '../src/model/render.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import type { DsClient } from '../src/model/ds-client.ts';
 import type { PersonaAssets } from '../src/persona/loader.ts';
@@ -55,12 +55,12 @@ const PERSONA: PersonaAssets = {
 function fakeDs(answer: string): {
   ds: DsClient;
   calls: () => number;
-  requests: Array<{ input: unknown }>;
+  requests: Array<{ instructions: string; input: unknown[] }>;
   /** 走 light 的那些调用（必要性门 / 注入判定 / 话题概括）的 prompt：断言"喂进去了什么"要看它 */
   generates: unknown[];
 } {
   let calls = 0;
-  const requests: Array<{ input: unknown }> = [];
+  const requests: Array<{ instructions: string; input: unknown[] }> = [];
   const generates: unknown[] = [];
   const ds = {
     modelFor: (): string => 'fake-light',
@@ -76,7 +76,7 @@ function fakeDs(answer: string): {
         responseId: 'resp_1',
       };
     },
-    stream: async (request: { input: unknown }): Promise<unknown> => {
+    stream: async (request: { instructions: string; input: unknown[] }): Promise<unknown> => {
       requests.push(request);
       return {
         status: 'completed',
@@ -130,19 +130,24 @@ async function makeReadyRig(t: test.TestContext): Promise<{
   // `persona` 可覆盖：运行期这个对象在真宿主里是**活引用**（`onPersonaUpdated` 会从盘上重载它），
   // 所以"她的人格是什么"由调用方给；界面预览那一侧则永远从盘上读（`loadPersona`）。
   // 两处要指同一份内容——这正是"预览与真实请求同源"的前提。
-  const loop = (ds: DsClient, persona: PersonaAssets = PERSONA): RealLoop => new RealLoop({
-    log,
-    dataDir: dir,
-    projection,
-    now,
-    timezone: TZ,
-    ds,
-    registry: new ToolRegistry(),
-    persona,
-    config: defaultConfig(dir),
-    out: () => {},
-    pollMs: 3_600_000,
-  });
+  const loop = (ds: DsClient, persona: PersonaAssets = PERSONA): RealLoop => {
+    const cfg = defaultConfig(dir);
+    cfg.channels.debounce.enabled = false;
+    cfg.channels.qqOfficial.groupBatchMinutes = 0;
+    return new RealLoop({
+      log,
+      dataDir: dir,
+      projection,
+      now,
+      timezone: TZ,
+      ds,
+      registry: new ToolRegistry(),
+      persona,
+      config: cfg,
+      out: () => {},
+      pollMs: 3_600_000,
+    });
+  };
   return { dir, log, projection, write, loop };
 }
 
@@ -581,7 +586,7 @@ test('⑤ 判据是**入参**不是进程态：主循环开着豁免，也漏不
   write('wake/channel', c2cWake(SOLICIT_MEMORY, 'm-state'));
   await loop(fakeDs('{}').ds).tickOnce();
 
-  const data = {
+  const data: ExternalEventData = {
     channel: 'qq-official', chatType: 'c2c', chatId: OWNER_OPENID, person: OWNER_OPENID,
     text: SOLICIT_MEMORY, messageId: 'm-direct', msgSeq: 1,
   };

@@ -1,102 +1,596 @@
-# Irmia Agent — 重启（唯一正确姿势）：主进程 + 界面
+﻿# Irmia / Linre Agent — 重启脚本（开发仓库路径：repo-script）
 #
-# 为什么要有这个脚本（2026-10-03 的教训）：
-#   我先前在命令行里手打重启，过滤条件写成了 `*dist/main.js*` **或** `*snowluma*` ——
-#   后半个条件是错的：**SnowLuma 是内置协议端、由 agent 自己托管拉起**
-#   （`channels.onebot.managed`：kind=snowluma、autoStart=true、目录 data/services/snowluma），
-#   杀它等于把协议端的状态一起掐掉（QQ 登录态、WS 连接），而 agent 重启后虽然会再拉起它，
-#   但登录态不会自动回来（要人去 WebUI 登一次）。
-#
-# 所以这里**只杀主进程**：匹配命令行里含 `dist/main.js` 的 node 进程。SnowLuma 一律不动。
-#
-# 用法：pwsh -File tools/restart-agent.ps1
-#       pwsh -File tools/restart-agent.ps1 -GuiExe 'C:\...\irmia_gui.exe'   # 连界面一起重启
-#
-# ⚠️ 2026-10-03 血案（第二次教训）：**不要杀这个脚本**。
-#   启动器被强杀时，它拉起的 node **会一起死**（在同一个 job 对象里）——"连不上她"就是这么来的。
-#   所以现在改成用 WMI 创建进程（`Win32_Process.Create`）：新进程**不在**本脚本的 job 里，
-#   就算启动器被掐掉，她也照常跑。
-#
-# 2026-10-04 加：`-GuiExe` 给了路径就把界面进程也重启一遍（"重启前后端"那个按钮用）。
-#   界面由**动作发起方**告诉脚本自己的可执行路径——脚本不该去猜界面装在哪（那是台机器的私事）。
+# 契约对齐：
+#   1. 与 src/web/server.ts 的 POST /api/commands/restart 参数全集对齐：
+#      -Repo / -NodeExe / -NodeEntry / -OutLog / -ErrLog / -TraceLog / -ScriptLog /
+#      -ExitCodeFile / -GuiExe / -GuiArgs / -GuiLog / -GuiOnly / -DelaySeconds /
+#      -WaitSeconds / -PortWaitSeconds / -Port / -ProbeHost / -KillMatch / -DryRun /
+#      -NodeMaxOldSpaceMb
+#   2. 与 runtime/node-memory.ts 同源：读取 IRMIA_MAX_OLD_SPACE_MB，缺省 1024（0/负数不传上限）。
+#   3. 主进程判据默认按安装根锚定（绝不跨目录误杀其他实例，也绝不触碰 SnowLuma 协议端）。
+#   4. 界面按可执行全路径匹配，绝不按进程名误杀备用安装；界面拉起走 Start-Process -PassThru，
+#      与 -ScriptLog 同文件时触发重定向闸门，避免覆盖脚本自身留痕。
+#   5. 固定三行机器可读留痕：[回执] / [实例] / [结束]（UTF-8，结束行有且仅有一条）。
 
 param(
-  # 项目根：默认取本脚本所在目录的上级（tools/ 与 src/、dist/ 同级），不写死任何机器路径
   [string]$Repo = '',
-  # node.exe：默认取 PATH 上的那个。计划任务/WMI 不继承交互式 shell 的 PATH，
-  # 真要换就显式传 -NodeExe 'C:\path\to\node.exe'
   [string]$NodeExe = '',
-  # 主进程日志落点：默认 <项目根>\data\logs\（目录不存在会自动建）
+  [string]$NodeEntry = '',
   [string]$OutLog = '',
   [string]$ErrLog = '',
-  [int]$WaitSeconds = 20,
-  # 界面可执行文件（可空）。给了就把它也重启——"重启前后端"。
+  [string]$TraceLog = '',
+  [string]$ScriptLog = '',
+  [string]$ExitCodeFile = '',
+  [string]$KillMatch = '',
+  [switch]$DryRun,
   [string]$GuiExe = '',
-  # 延迟几秒再动手：让发起这次重启的 HTTP 响应先返回，界面不至于拿到一个断掉的连接
-  [int]$DelaySeconds = 2
+  [string]$GuiArgs = '',
+  [string]$GuiLog = '',
+  [switch]$GuiOnly,
+  [int]$DelaySeconds = 2,
+  [int]$WaitSeconds = 20,
+  [int]$PortWaitSeconds = 30,
+  [int]$Port = 0,
+  [string]$ProbeHost = '127.0.0.1',
+  # -1 = 读取环境变量 IRMIA_MAX_OLD_SPACE_MB，未设置时默认 1024；0 = 不加 --max-old-space-size
+  [int]$NodeMaxOldSpaceMb = -1
 )
 
-# ── 默认值推导：脚本只认"自己在哪"，不认任何一台具体机器的路径 ──
+$ErrorActionPreference = 'Continue'
+try {
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [Console]::OutputEncoding = $utf8NoBom
+  $OutputEncoding = $utf8NoBom
+} catch { }
+
+# ── 默认值推导 ────────────────────────────────────────────────────────────────
 if ($Repo -eq '') {
   if ([string]::IsNullOrEmpty($PSScriptRoot)) { throw '无法从脚本位置推断项目根：请显式传 -Repo <项目根>' }
   $Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+} else {
+  $Repo = [System.IO.Path]::GetFullPath($Repo)
 }
+
 if ($NodeExe -eq '') {
-  $found = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
-  if ($null -eq $found) { throw 'PATH 上找不到 node.exe：请用 -NodeExe 指定绝对路径' }
-  $NodeExe = $found.Source
+  $bundledNode = Join-Path $Repo 'runtime\node\node.exe'
+  if (Test-Path -LiteralPath $bundledNode) {
+    $NodeExe = $bundledNode
+  } else {
+    $found = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
+    if ($null -ne $found) { $NodeExe = $found.Source }
+  }
 }
-$logDir = Join-Path $Repo 'data\logs'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+if ($NodeEntry -eq '') {
+  $NodeEntry = Join-Path $Repo 'dist\main.js'
+} elseif (-not [System.IO.Path]::IsPathRooted($NodeEntry)) {
+  $NodeEntry = [System.IO.Path]::GetFullPath((Join-Path $Repo $NodeEntry))
+} else {
+  $NodeEntry = [System.IO.Path]::GetFullPath($NodeEntry)
+}
+
+$dataDir = Join-Path $Repo 'data'
+$logDir = Join-Path $dataDir 'logs'
+if (-not $DryRun) {
+  New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+}
 if ($OutLog -eq '') { $OutLog = Join-Path $logDir 'agent-console.out.log' }
 if ($ErrLog -eq '') { $ErrLog = Join-Path $logDir 'agent-console.err.log' }
+if ($TraceLog -eq '') { $TraceLog = Join-Path $dataDir 'restart-trace.log' }
 
-if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
-
-$targets = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
-  Where-Object { $_.CommandLine -like '*dist/main.js*' }
-foreach ($p in $targets) {
-  Write-Host "[重启] 停主进程 PID $($p.ProcessId)"
-  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-}
-
-# 界面：按可执行文件路径找（只杀那一个，不碰别的窗口）
-if ($GuiExe -ne '') {
-  $guiName = [System.IO.Path]::GetFileNameWithoutExtension($GuiExe)
-  $guiProcs = Get-Process -Name $guiName -ErrorAction SilentlyContinue
-  foreach ($g in $guiProcs) {
-    Write-Host "[重启] 停界面 PID $($g.Id)"
-    Stop-Process -Id $g.Id -Force -ErrorAction SilentlyContinue
-  }
-}
-Start-Sleep -Seconds 4
-
-# 用 WMI 建进程：脱离本脚本的 job 对象（脚本被杀也不会带走她）。输出仍重定向到那两个日志文件。
-$cmd = "cmd.exe /c `"`"$NodeExe`" dist/main.js > `"$OutLog`" 2> `"$ErrLog`"`""
-# ShowWindow = 0：WMI 建进程默认会显示控制台窗口，用户会看到一个黑框
-$si = ([wmiclass]'Win32_ProcessStartup').CreateInstance()
-$si.ShowWindow = 0
-$created = ([wmiclass]'Win32_Process').Create($cmd, $Repo, $si)
-if ($created.ReturnValue -ne 0) {
-  Write-Host "[重启] WMI 启动失败（$($created.ReturnValue)），退回 Start-Process"
-  Start-Process -FilePath $NodeExe -ArgumentList 'dist/main.js' -WorkingDirectory $Repo `
-    -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -WindowStyle Hidden
+# 老生代内存上限（与 src/runtime/node-memory.ts 同源：IRMIA_MAX_OLD_SPACE_MB，缺省 1024）
+$resolvedMaxOldSpaceMb = 1024
+if ($NodeMaxOldSpaceMb -ge 0) {
+  $resolvedMaxOldSpaceMb = $NodeMaxOldSpaceMb
 } else {
-  Write-Host "[重启] 已拉起（pid $($created.ProcessId)，脱离本脚本；日志：$OutLog）"
-}
-
-# 界面同样用 WMI 拉起（脱离本脚本，脚本结束也不会带走它）
-if ($GuiExe -ne '' -and (Test-Path $GuiExe)) {
-  $guiDir = Split-Path -Parent $GuiExe
-  $guiCreated = ([wmiclass]'Win32_Process').Create("`"$GuiExe`"", $guiDir, $si)
-  if ($guiCreated.ReturnValue -eq 0) {
-    Write-Host "[重启] 界面已拉起（pid $($guiCreated.ProcessId)）"
+  $envMem = [string]$env:IRMIA_MAX_OLD_SPACE_MB
+  if ($envMem.Trim() -match '^-?\d+$') {
+    $resolvedMaxOldSpaceMb = [int]$envMem.Trim()
   } else {
-    Write-Host "[重启] 界面拉起失败（$($guiCreated.ReturnValue)）：$GuiExe"
+    $resolvedMaxOldSpaceMb = 1024
   }
 }
 
-Start-Sleep -Seconds $WaitSeconds
+# ── 留痕与工具函数 ────────────────────────────────────────────────────────────
+$script:utf8 = New-Object System.Text.UTF8Encoding($false)
+$script:endWritten = $false
+# 默认按失败初始化：仅在主流程真正走完并确认成功时才翻为 True / ok / 0，绝不因中途未捕获异常假报成功
+$script:exitCode = 1
+$script:finalOk = $false
+$script:finalBackendPid = 0
+$script:finalPort = 'unknown'
+$script:finalGuiPid = 0
+$script:finalReason = 'unexpected-error'
+$script:finalGuiState = ''
+$script:finalGuiShape = ''
 
-Get-Content $OutLog | Select-String -Pattern '恢复完成|READY' | Select-Object -First 3
-Write-Host "[重启] 完成。（协议端 SnowLuma 由 agent 托管，不在本脚本的管辖范围）"
+function Write-Trace([string]$Message) {
+  $line = '{0} [重启] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+  Write-Host $line
+  if ($TraceLog -ne '') {
+    try {
+      $parent = Split-Path -Parent $TraceLog
+      if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+      }
+      $fs = [System.IO.File]::Open($TraceLog, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+      try {
+        $bytes = $script:utf8.GetBytes($line + "`r`n")
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush()
+      } finally {
+        $fs.Close()
+      }
+    } catch { }
+  }
+}
+
+function Write-EndOnce {
+  if ($script:endWritten) { return }
+  $script:endWritten = $true
+  $okToken = if ($script:finalOk) { 'True' } else { 'False' }
+  $parts = @(
+    "[结束] ok=$okToken",
+    "backendPid=$($script:finalBackendPid)",
+    "port=$($script:finalPort)",
+    "guiPid=$($script:finalGuiPid)",
+    'path=repo-script',
+    "reason=$($script:finalReason)"
+  )
+  if (-not $script:finalOk -and $script:finalReason -ne '' -and $script:finalReason -ne 'ok') {
+    $parts += "失败=$($script:finalReason)"
+  }
+  if ($script:finalGuiState -ne '') {
+    $parts += "界面拉起=$($script:finalGuiState)"
+  }
+  if ($script:finalGuiShape -ne '') {
+    $parts += "界面形状=$($script:finalGuiShape)"
+  }
+  Write-Trace ($parts -join ' ')
+  if ($ExitCodeFile -ne '') {
+    try {
+      $parent = Split-Path -Parent $ExitCodeFile
+      if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+      }
+      [System.IO.File]::WriteAllText($ExitCodeFile, [string]$script:exitCode, $script:utf8)
+    } catch { }
+  }
+}
+
+function Normalize-PathKey([string]$PathText) {
+  if ([string]::IsNullOrEmpty($PathText)) { return '' }
+  return $PathText.Replace('/', '\').ToLowerInvariant()
+}
+
+function Read-LockPid {
+  $lockPath = Join-Path $dataDir 'lock.json'
+  if (-not (Test-Path -LiteralPath $lockPath)) { return 0 }
+  try {
+    $obj = Get-Content -LiteralPath $lockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $obj -and $null -ne $obj.pid) { return [int]$obj.pid }
+  } catch { }
+  return 0
+}
+
+function Resolve-TargetPort {
+  if ($Port -gt 0) { return $Port }
+  $cfgPath = Join-Path $Repo 'config.json'
+  if (Test-Path -LiteralPath $cfgPath) {
+    try {
+      $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($null -ne $cfg -and $null -ne $cfg.web -and $null -ne $cfg.web.port) {
+        return [int]$cfg.web.port
+      }
+    } catch { }
+  }
+  return 7788
+}
+
+function Test-PortOpen([string]$HostAddr, [int]$PortNum) {
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $async = $client.BeginConnect($HostAddr, $PortNum, $null, $null)
+    if (-not $async.AsyncWaitHandle.WaitOne(400)) { return $false }
+    $client.EndConnect($async)
+    return $true
+  } catch {
+    return $false
+  } finally {
+    $client.Close()
+  }
+}
+
+function Probe-BackendHealth([string]$HostAddr, [int]$PortNum) {
+  try {
+    $uri = "http://${HostAddr}:${PortNum}/api/health"
+    $resp = Invoke-WebRequest -Uri $uri -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+    if ($resp.StatusCode -eq 200) {
+      try {
+        $json = $resp.Content | ConvertFrom-Json
+        if ($null -ne $json -and $json.starting -eq $true) { return 'starting' }
+      } catch { }
+      return 'ready'
+    }
+    return 'starting'
+  } catch {
+    $webResp = $_.Exception.Response
+    if ($null -ne $webResp) {
+      try {
+        $code = [int]$webResp.StatusCode
+        if ($code -eq 503) { return 'starting' }
+      } catch { }
+    }
+    if (Test-PortOpen $HostAddr $PortNum) { return 'starting' }
+    return 'down'
+  }
+}
+
+function Get-AgentProcesses {
+  $procs = @()
+  try {
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction Stop)
+  } catch {
+    $procs = @()
+  }
+  if ($KillMatch -ne '') {
+    $altMatch = $KillMatch.Replace('/', '\')
+    $fwdMatch = $KillMatch.Replace('\', '/')
+    return @($procs | Where-Object {
+      $_.CommandLine -and (
+        $_.CommandLine -like $KillMatch -or
+        $_.CommandLine -like $altMatch -or
+        $_.CommandLine -like $fwdMatch
+      )
+    })
+  }
+  $entryKey = Normalize-PathKey $NodeEntry
+  $repoKey = Normalize-PathKey $Repo
+  $lockPid = Read-LockPid
+  $picked = @()
+  foreach ($p in $procs) {
+    $cmdKey = Normalize-PathKey ([string]$p.CommandLine)
+    $exeKey = Normalize-PathKey ([string]$p.ExecutablePath)
+    if ($cmdKey -ne '' -and $cmdKey.Contains($entryKey)) {
+      $picked += $p
+      continue
+    }
+    if ($cmdKey -ne '' -and $cmdKey.Contains($repoKey) -and $cmdKey.Contains('dist\main.js')) {
+      $picked += $p
+      continue
+    }
+    if ($lockPid -gt 0 -and [int]$p.ProcessId -eq $lockPid -and $cmdKey.Contains('dist\main.js')) {
+      $picked += $p
+      continue
+    }
+    if ($exeKey -ne '' -and $exeKey.StartsWith($repoKey + '\') -and $cmdKey.Contains('dist\main.js')) {
+      $picked += $p
+      continue
+    }
+  }
+  return $picked
+}
+
+function Get-ProcsByExePath([string]$ExePath) {
+  if ([string]::IsNullOrWhiteSpace($ExePath)) { return @() }
+  $full = [System.IO.Path]::GetFullPath($ExePath)
+  $leaf = [System.IO.Path]::GetFileName($full)
+  $escaped = $leaf.Replace("'", "''")
+  $picked = @()
+  $procs = @()
+  try {
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name = '$escaped'" -ErrorAction Stop)
+  } catch {
+    $procs = @()
+  }
+  foreach ($p in $procs) {
+    if (-not $p.ExecutablePath) { continue }
+    try {
+      if ([System.IO.Path]::GetFullPath($p.ExecutablePath) -ieq $full) {
+        $picked += $p
+      }
+    } catch { }
+  }
+  return $picked
+}
+
+function Is-PidAlive([int]$ProcId) {
+  if ($ProcId -le 0) { return $false }
+  return ($null -ne (Get-Process -Id $ProcId -ErrorAction SilentlyContinue))
+}
+
+function Stop-And-Start-Gui {
+  $script:finalGuiShape = 'Start-Process'
+  $fullGui = [System.IO.Path]::GetFullPath($GuiExe)
+  $guiProcs = @(Get-ProcsByExePath $fullGui)
+  foreach ($g in $guiProcs) {
+    Write-Trace "停界面 PID $($g.ProcessId)（$fullGui）"
+    Stop-Process -Id ([int]$g.ProcessId) -Force -ErrorAction SilentlyContinue
+  }
+  if ($guiProcs.Count -gt 0) {
+    $waitEnd = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $waitEnd) {
+      $still = @($guiProcs | Where-Object { Is-PidAlive ([int]$_.ProcessId) })
+      if ($still.Count -eq 0) { break }
+      Start-Sleep -Milliseconds 150
+    }
+  }
+
+  $guiDir = Split-Path -Parent $fullGui
+  $sp = @{
+    FilePath         = $fullGui
+    WorkingDirectory = $guiDir
+    PassThru         = $true
+    ErrorAction      = 'Stop'
+  }
+  if ($GuiArgs -ne '') {
+    $sp['ArgumentList'] = @($GuiArgs)
+  }
+
+  # 闸门：-GuiLog 与 -ScriptLog 同一个文件时跳过重定向，防止 .NET FileMode.Create 清空脚本自身留痕
+  if ($GuiLog -ne '') {
+    $sameAsScript = $false
+    if ($ScriptLog -ne '') {
+      try {
+        $sameAsScript = ([System.IO.Path]::GetFullPath($GuiLog) -ieq [System.IO.Path]::GetFullPath($ScriptLog))
+      } catch { }
+    }
+    if ($sameAsScript) {
+      Write-Trace "界面重定向跳过：与脚本自己的 stdout 落点（$ScriptLog）是同一个文件"
+    } else {
+      $guiLogParent = Split-Path -Parent $GuiLog
+      if ($guiLogParent -and -not (Test-Path -LiteralPath $guiLogParent)) {
+        New-Item -ItemType Directory -Force -Path $guiLogParent | Out-Null
+      }
+      $sp['RedirectStandardOutput'] = $GuiLog
+      $sp['RedirectStandardError'] = ($GuiLog + '.err')
+    }
+  }
+
+  $proc = $null
+  try {
+    $proc = Start-Process @sp
+  } catch {
+    $script:finalGuiState = 'spawn-threw'
+    $script:finalGuiPid = 0
+    Write-Trace "界面拉起失败读数：界面拉起=spawn-threw · 形状=Start-Process · 错误=$($_.Exception.Message)"
+    return $false
+  }
+
+  if ($null -eq $proc) {
+    $script:finalGuiState = 'spawn-failed'
+    $script:finalGuiPid = 0
+    Write-Trace '界面拉起失败读数：界面拉起=spawn-failed · 形状=Start-Process'
+    return $false
+  }
+
+  $pidNum = [int]$proc.Id
+  $script:finalGuiPid = $pidNum
+
+  # 复看 3 秒：区分“出现即退（含 0ms 瞬间退出）”与“稳定存活”
+  $checkDeadline = (Get-Date).AddMilliseconds(3200)
+  while ((Get-Date) -lt $checkDeadline) {
+    try { $proc.Refresh() } catch { }
+    if ($proc.HasExited) {
+      $code = 0
+      try { $code = [int]$proc.ExitCode } catch { }
+      $script:finalGuiState = 'appeared-then-exited'
+      Write-Trace "界面读数：界面拉起=appeared-then-exited · 形状=Start-Process · pid=$pidNum · 退出码 $code"
+      return $false
+    }
+    Start-Sleep -Milliseconds 150
+  }
+
+  # 观察窗口句柄（最多额外 2 秒）
+  $hasWindow = $false
+  $winDeadline = (Get-Date).AddSeconds(2)
+  while ((Get-Date) -lt $winDeadline) {
+    try { $proc.Refresh() } catch { }
+    if ($proc.HasExited) {
+      $code = 0
+      try { $code = [int]$proc.ExitCode } catch { }
+      $script:finalGuiState = 'appeared-then-exited'
+      Write-Trace "界面读数：界面拉起=appeared-then-exited · 形状=Start-Process · pid=$pidNum · 退出码 $code"
+      return $false
+    }
+    $gp = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+    if ($null -ne $gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) {
+      $hasWindow = $true
+      break
+    }
+    Start-Sleep -Milliseconds 200
+  }
+
+  if ($hasWindow) {
+    $script:finalGuiState = 'alive'
+    Write-Trace "界面读数：界面拉起=alive · 形状=Start-Process · pid=$pidNum"
+  } else {
+    $script:finalGuiState = 'alive-no-window'
+    Write-Trace "界面读数：界面拉起=alive-no-window · 形状=Start-Process · pid=$pidNum"
+  }
+  return $true
+}
+
+# ── 主流程 ────────────────────────────────────────────────────────────────────
+try {
+  $guiDisplay = if ($GuiExe -ne '') { $GuiExe } else { '（空）' }
+  Write-Trace "[回执] 脚本已启动 · 路径=repo-script · GuiExe=$guiDisplay · GuiOnly=$GuiOnly · DryRun=$DryRun"
+
+  if ($DryRun) {
+    $hits = @(Get-AgentProcesses)
+    $hitPids = @($hits | ForEach-Object { [int]$_.ProcessId })
+    $modeLabel = if ($KillMatch -eq '') { '按安装根锚定' } else { "自定义 KillMatch=$KillMatch" }
+    Write-Trace ("空跑自检：$modeLabel · 此刻命中 " + $hitPids.Count + " 个 node.exe：[" + ($hitPids -join ',') + "]")
+    $script:finalOk = $true
+    $script:finalReason = 'ok'
+    $script:finalPort = 'unknown'
+    $script:exitCode = 0
+    exit 0
+  }
+
+  if ($DelaySeconds -gt 0) {
+    Start-Sleep -Seconds $DelaySeconds
+  }
+
+  $targetPort = Resolve-TargetPort
+  $previousLockPid = Read-LockPid
+
+  if ($GuiOnly) {
+    $script:finalBackendPid = $previousLockPid
+    $health = Probe-BackendHealth $ProbeHost $targetPort
+    $script:finalPort = if ($health -eq 'ready') { 'ready' } elseif ($health -eq 'starting') { 'starting' } else { 'unknown' }
+    if ($GuiExe -ne '') {
+      $guiOk = Stop-And-Start-Gui
+      if (-not $guiOk) {
+        $script:finalOk = $false
+        $script:finalReason = 'gui-failed'
+        $script:exitCode = 1
+        exit 1
+      }
+    }
+    $script:finalOk = $true
+    $script:finalReason = 'ok'
+    $script:exitCode = 0
+    exit 0
+  }
+
+  # 1. 停止本安装根的旧后端主进程（绝不碰 SnowLuma）
+  $targets = @(Get-AgentProcesses)
+  $oldPids = New-Object System.Collections.Generic.List[int]
+  foreach ($p in $targets) {
+    $pidVal = [int]$p.ProcessId
+    if (-not $oldPids.Contains($pidVal)) { $oldPids.Add($pidVal) }
+  }
+  foreach ($oldPid in $oldPids) {
+    Write-Trace "停主进程 PID $oldPid"
+    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+  }
+
+  # 2. 等待旧实例全部退出；超时仍存活 ⇒ 拒绝拉起（old-not-gone）
+  if ($oldPids.Count -gt 0) {
+    $stopDeadline = (Get-Date).AddSeconds([Math]::Max(1, $WaitSeconds))
+    $survivors = @()
+    while ($true) {
+      $survivors = @($oldPids | Where-Object { Is-PidAlive $_ })
+      if ($survivors.Count -eq 0) { break }
+      if ((Get-Date) -ge $stopDeadline) { break }
+      Start-Sleep -Milliseconds 200
+    }
+    if ($survivors.Count -gt 0) {
+      Write-Trace ("拒绝拉起（old-not-gone）：旧实例 [" + ($survivors -join ',') + "] 仍存活，一个进程都没拉起")
+      $script:finalOk = $false
+      $script:finalBackendPid = 0
+      $script:finalPort = 'unknown'
+      $script:finalReason = 'old-not-gone'
+      $script:exitCode = 1
+      exit 1
+    }
+  }
+
+  if ([string]::IsNullOrEmpty($NodeExe) -or -not (Test-Path -LiteralPath $NodeExe)) {
+    Write-Trace '找不到可用的 node.exe，无法拉起后端'
+    $script:finalOk = $false
+    $script:finalReason = 'spawn-failed'
+    $script:exitCode = 1
+    exit 1
+  }
+
+  # 3. 通过 WMI 脱离 job 对象拉起新后端
+  $memFlag = if ($resolvedMaxOldSpaceMb -gt 0) { "--max-old-space-size=$resolvedMaxOldSpaceMb " } else { '' }
+  $cmd = "cmd.exe /s /c `"`"$NodeExe`" ${memFlag}`"$NodeEntry`" > `"$OutLog`" 2> `"$ErrLog`"`""
+  Write-Trace "拉起后端：$cmd"
+  $si = ([wmiclass]'Win32_ProcessStartup').CreateInstance()
+  $si.ShowWindow = 0
+  $created = $null
+  try {
+    $created = ([wmiclass]'Win32_Process').Create($cmd, $Repo, $si)
+  } catch {
+    $created = $null
+  }
+  if ($null -eq $created -or $created.ReturnValue -ne 0) {
+    $ret = if ($null -eq $created) { 'exception' } else { [string]$created.ReturnValue }
+    Write-Trace "WMI 启动失败（$ret），退回 Start-Process"
+    try {
+      $nodeArgList = @()
+      if ($resolvedMaxOldSpaceMb -gt 0) { $nodeArgList += "--max-old-space-size=$resolvedMaxOldSpaceMb" }
+      $nodeArgList += $NodeEntry
+      Start-Process -FilePath $NodeExe -ArgumentList $nodeArgList -WorkingDirectory $Repo `
+        -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    } catch {
+      Write-Trace "退回 Start-Process 也失败：$($_.Exception.Message)"
+      $script:finalOk = $false
+      $script:finalReason = 'spawn-failed'
+      $script:exitCode = 1
+      exit 1
+    }
+  }
+
+  # 4. 等待 lock.json 换新 pid 且端口就绪
+  $newPid = 0
+  $portState = 'timeout'
+  $readyDeadline = (Get-Date).AddSeconds([Math]::Max(2, $PortWaitSeconds))
+  while ((Get-Date) -lt $readyDeadline) {
+    $curPid = Read-LockPid
+    if ($curPid -gt 0 -and $curPid -ne $previousLockPid -and (Is-PidAlive $curPid)) {
+      if ($newPid -eq 0) {
+        $newPid = $curPid
+        Write-Trace "[实例] 后端已接管 pid=$newPid source=lock.json path=repo-script"
+      }
+    }
+    $health = Probe-BackendHealth $ProbeHost $targetPort
+    if ($health -eq 'ready') {
+      $portState = 'ready'
+      if ($newPid -gt 0) { break }
+    } elseif ($health -eq 'starting') {
+      $portState = 'starting-timeout'
+    }
+    Start-Sleep -Milliseconds 400
+  }
+
+  if ($newPid -eq 0) {
+    $fallbackProcs = @(Get-AgentProcesses)
+    if ($fallbackProcs.Count -gt 0) {
+      $cand = [int]$fallbackProcs[0].ProcessId
+      if ($cand -ne $previousLockPid) {
+        $newPid = $cand
+        Write-Trace "[实例] 后端已接管 pid=$newPid source=process-table path=repo-script"
+      }
+    }
+  }
+
+  $script:finalBackendPid = $newPid
+  $script:finalPort = $portState
+
+  # 5. 若请求包含界面，按全路径停旧并拉起新界面
+  $guiOk = $true
+  if ($GuiExe -ne '') {
+    $guiOk = Stop-And-Start-Gui
+  }
+
+  if ($newPid -le 0) {
+    $script:finalOk = $false
+    $script:finalReason = 'lock-not-changed'
+    $script:exitCode = 1
+    exit 1
+  }
+  if ($portState -ne 'ready') {
+    $script:finalOk = $false
+    $script:finalReason = 'port-not-ready'
+    $script:exitCode = 1
+    exit 1
+  }
+  if (-not $guiOk) {
+    $script:finalOk = $false
+    $script:finalReason = 'gui-failed'
+    $script:exitCode = 1
+    exit 1
+  }
+
+  $script:finalOk = $true
+  $script:finalReason = 'ok'
+  $script:exitCode = 0
+  Write-Trace '完成。（协议端 SnowLuma 由 agent 托管，不在本脚本的管辖范围）'
+  exit 0
+} finally {
+  Write-EndOnce
+}

@@ -459,6 +459,7 @@ export class TimerStore {
   #running = false;
   #warnings: string[] = [];
   #seq = 0;
+  #tmpSeq = 0;
   #generation = 0;
   /** 错峰游标：恢复期下一次补触发不得早于该时刻 */
   #staggerNextAt = 0;
@@ -631,13 +632,26 @@ export class TimerStore {
       ? { timerId: id, at, payload, skipped: 0 }
       : { timerId: id, at, cron, payload, skipped: 0 };
     this.#entries.set(id, entry);
-    this.arm(id, { resetSkip: true });
-    // 先落盘再写事件：盘上那份只是 hint，但"已经报过 ok 的定时器"两处都不该缺。
-    // 顺序是刻意的——**盘 → 日志**：崩在两者之间时留下的是"表里有、日志里没有"，
-    // 恢复流程按日志重建（reconcile/importEntries）会把它抹掉，盘不覆盖日志。
-    // 反过来（日志有、盘上无）则会多出一条恢复不掉的定时器，那才是真丢事实。
-    await this.save();
-    this.emitSet(entry);
+    // 严格因果序：**先落盘 → 再写 timer/set → 最后 arm()**。
+    // 原因：当 delayMs <= 0（或极小延迟）时，arm() 会同步/抢先触发 settle() 写出 timer/fired；
+    // 若在 emitSet 之前 arm()，日志顺序会倒置成 timer/fired → timer/set，recover() 折叠后
+    // 会把已触发的一次性定时器复活成幽灵条目。
+    let emittedSet = false;
+    try {
+      await this.save();
+      if (this.#entries.get(id) !== entry) {
+        return { ok: true, id };
+      }
+      this.emitSet(entry);
+      emittedSet = true;
+      this.arm(id, { resetSkip: true });
+    } catch (err) {
+      this.armedDelete(id);
+      this.#entries.delete(id);
+      if (emittedSet) this.emitCancelled(id);
+      await this.save().catch(() => undefined);
+      throw err;
+    }
     return { ok: true, id };
   }
 
@@ -830,7 +844,8 @@ export class TimerStore {
       entries: this.snapshotFromEntries(),
     };
     const body = `${JSON.stringify(snapshot, null, 2)}\n`;
-    const tmp = `${path}.tmp.${process.pid}`;
+    this.#tmpSeq += 1;
+    const tmp = `${path}.tmp.${process.pid}.${this.#tmpSeq}`;
     try {
       await this.deps.mkdir(dirname(path), { recursive: true });
       // wx：若残留着上一轮崩溃留下的同名 tmp，直接重建而不是追加
@@ -1009,7 +1024,23 @@ export class TimerStore {
       this.emit(entry);
       return;
     }
-    this.#entries.set(id, { ...entry, at: canonicalIso(upcoming), skipped: entry.skipped + crossed });
+    // 离线太久时下一次也已经过期：逐拍向前推进至未来时刻并写回 entry.at / persist / timer/set，
+    // 防止内存与盘上 at 滞留过去时刻导致重启 reconcile 或下次 onTimer 再次误判过期；1000 拍上限防烧 CPU。
+    let carry = upcoming;
+    let guard = 0;
+    const fromMs = Math.max(nowMs - 1, dueMs);
+    while (carry.getTime() <= nowMs && guard < 1_000) {
+      const next = this.nextCronOccurrence(entry, Math.max(carry.getTime(), fromMs));
+      if (next === null) break;
+      carry = next;
+      guard += 1;
+    }
+    const nextEntry: StoredTimerEntry = {
+      ...entry,
+      at: canonicalIso(carry),
+      skipped: entry.skipped + crossed + guard,
+    };
+    this.#entries.set(id, nextEntry);
     this.persist();
     this.emit(entry);
     /**
@@ -1021,19 +1052,8 @@ export class TimerStore {
      *
      * 一次性条目**不走这里**：它触发即出表，投影里那一条由 `timer/fired` 收掉（fold.ts）。
      */
-    this.emitSet(this.#entries.get(id) ?? entry);
+    this.emitSet(this.#entries.get(id) ?? nextEntry);
 
-    // 离线太久时下一次也已经过期：逐拍向前推进并让出 staggerMs，
-    // 把恢复期的唤醒风暴摊成一条平滑队列；1000 拍上限防止病态表达式烧 CPU。
-    let carry = upcoming;
-    let guard = 0;
-    const fromMs = Math.max(nowMs - 1, dueMs);
-    while (carry.getTime() <= nowMs && guard < 1_000) {
-      const next = this.nextCronOccurrence(entry, Math.max(carry.getTime(), fromMs));
-      if (next === null) break;
-      carry = next;
-      guard += 1;
-    }
     const baseMs = this.deps.now().getTime();
     if (guard > 0) this.#staggerNextAt = Math.max(this.#staggerNextAt, baseMs);
     const waitMs = carry.getTime() - baseMs;

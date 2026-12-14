@@ -27,7 +27,7 @@ import test, { type TestContext } from 'node:test';
 import type {
   AppEvent, AssistantMessage, InputRequeued, Projection, ToolCall, ToolResult, ToolZombie, TurnEnd,
 } from '../src/log/types.ts';
-import { render, type InputItem } from '../src/model/render.ts';
+import { inputContentText, render, type InputItem } from '../src/model/render.ts';
 import type { EventLog } from '../src/log/event-log.ts';
 import { applyOne } from '../src/state/fold.ts';
 import { EVENT_LOG_DIR_NAME, recover } from '../src/runtime/recover.ts';
@@ -399,7 +399,7 @@ test('T9 流式输出中途 SIGKILL：历史里保留已推送的部分，且只
     '丢的账要写得出来（字数逐字对得上）',
   );
   assert.equal(
-    rendered.input.filter(item => item.type === 'message' && item.content.includes(pushedText)).length, 0,
+    rendered.input.filter(item => item.type === 'message' && inputContentText(item.content).includes(pushedText)).length, 0,
     '已推送部分要么一次、要么零次——绝不能出现两次（重复发言的根因就在这里）',
   );
 

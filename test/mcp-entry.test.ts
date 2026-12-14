@@ -142,13 +142,15 @@ async function createHarness(t: TestContext, options: HarnessOptions = {}): Prom
     ...FAST_SHUTDOWN,
   });
 
+  const destructivePolicy = options.destructiveEnabled ?? true;
   const catalog = await buildCatalogRegistry({
     dataDir,
-    timers: new TimerStore({ dir: dataDir, fire: () => {} }),
+    timers: new TimerStore(join(dataDir, 'timers.json')),
     emit: () => {},
-    destructiveEnabled: options.destructiveEnabled ?? true,
+    destructiveEnabled: destructivePolicy === true
+      || (Array.isArray(destructivePolicy) && destructivePolicy.length > 0),
     mcpClient: pool,
-    mcpDestructiveEnabled: () => options.destructiveEnabled ?? true,
+    mcpDestructiveEnabled: () => destructivePolicy,
     // 申请单目录那一格的三态（见 `HarnessOptions.noGrantsDir`）：不传 = 缺省 `<dataDir>/grants`
     ...(options.noGrantsDir === true ? { mcpGrantsDir: null } : {}),
     blobOffload: {
@@ -198,7 +200,7 @@ async function offlineNames(mcpClient?: ToolCatalogOptions['mcpClient']): Promis
   try {
     const { registry } = await buildCatalogRegistry({
       dataDir,
-      timers: new TimerStore({ dir: dataDir, fire: () => {} }),
+      timers: new TimerStore(join(dataDir, 'timers.json')),
       emit: () => {},
       destructiveEnabled: true,
       ...(mcpClient === undefined ? {} : { mcpClient }),
@@ -530,13 +532,16 @@ test('④ 大结果走外置：清单超阈值 ⇒ 回执只剩预览 + blob 指
   }));
   const catalog = await buildCatalogRegistry({
     dataDir,
-    timers: new TimerStore({ dir: dataDir, fire: () => {} }),
+    timers: new TimerStore(join(dataDir, 'timers.json')),
     emit: () => {},
     destructiveEnabled: true,
     mcpClient: {
       status: () => [{
         name: 'big', disabled: false, running: false, pid: null, ready: false, protocolVersion: null,
         tools: [], inFlight: 0, listCount: 0, protocolErrors: 0, starts: 0, lastUsedAtMs: null,
+        lastStartMs: null, rssMb: null, rssSource: 'unavailable', rssProcesses: null,
+        inFlightPeak: 0, lastReclaimedAtMs: null, lastStopReason: null,
+        consecutiveFailures: 0, backoffUntilMs: null,
       }],
       listTools: async () => tools,
       callTool: async () => ({ content: '' }),

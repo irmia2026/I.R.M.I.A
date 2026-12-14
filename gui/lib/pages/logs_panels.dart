@@ -75,14 +75,10 @@ extension _LogsPanels on _LogsPageState {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Text(budgetRange == 'today' ? '24 小时' : '近 7 天',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(width: 8),
-                  Text('缓存命中率 ${hitRate == null ? '—' : '${(hitRate * 100).round()}%'}',
-                      style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
-                ],
+              MoodPanelTop(
+                icon: Icons.show_chart_rounded,
+                title: budgetRange == 'today' ? '24 小时' : '近 7 天',
+                caption: '缓存命中率 ${hitRate == null ? '—' : '${(hitRate * 100).round()}%'}',
               ),
               const SizedBox(height: 10),
               if (tokenSeries.length < 2)
@@ -107,12 +103,10 @@ extension _LogsPanels on _LogsPageState {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  const Text('最近 turn 明细', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                  const Spacer(),
-                  TextButton(onPressed: openTurnFromStats, child: const Text('打开事件')),
-                ],
+              MoodPanelTop(
+                icon: Icons.receipt_long_outlined,
+                title: '最近 turn 明细',
+                trailing: TextButton(onPressed: openTurnFromStats, child: const Text('打开事件')),
               ),
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 6),

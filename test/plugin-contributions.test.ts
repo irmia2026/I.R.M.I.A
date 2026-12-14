@@ -5,11 +5,12 @@ import test from 'node:test';
 
 import { HookRunner, type HookProcess, type HookTask } from '../src/hook/hooks.ts';
 import { composePluginHooks, composePluginMcp, composePluginSkillRoots } from '../src/plugin/contributions.ts';
+import type { PluginManifestV1 } from '../src/plugin/manifest.ts';
 import type { PluginPackage } from '../src/plugin/package-store.ts';
 import { SkillManager } from '../src/skill/skills.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
-function plugin(id = 'demo') {
+function plugin(id = 'demo'): { root: string; package: Omit<PluginPackage, 'manifest'> & { manifest: PluginManifestV1 } } {
   const root = tempDirSync(`irmia-${id}-`);
   writeFileSync(join(root, 'plugin.json'), '{}');
   return {

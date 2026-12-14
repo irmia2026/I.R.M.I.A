@@ -262,7 +262,8 @@ test('官 Bot：回声的 openid 是**运行期学到**的，学到之后它不�
   // ① 判据拦得住（**运行期学到的**那个 openid）
   assert.equal(channelGate(echo, self), true, '这就是那条回声：认出是自己发的 ⇒ 宿主那一层整条丢掉');
   // ② 就算它走到了"注册群成员"那一层（历史事件重折那条路），第二道防线也拦得住
-  assert.equal(groupMemberGate({ ...echo, chatType: 'group-at', mentionsMe: true }, self), true,
+  const echoGroupAt: WakeChannel['data'] = { ...echo, chatType: 'group-at', mentionsMe: true };
+  assert.equal(groupMemberGate(echoGroupAt, self), true,
     '第二道防线读的是**同一个**判据对象');
 
   // ③ 不计未读：回声根本没落库 ⇒ 会话簿里没有这个会话、更谈不上未读
@@ -343,7 +344,8 @@ test('OneBot：self_id 是**首条事件**教的（不是启动时就知道）�
     text: '那条重复的撤了', messageId: '555002', msgSeq: 12,
   };
   assert.equal(channelGate(echo, self), true, 'OneBot 侧：认出是自己发的 ⇒ 不落库（哪怕协议端哪天开始上报）');
-  assert.equal(groupMemberGate({ ...echo, chatType: 'group-at', mentionsMe: true }, self), true,
+  const obEchoGroupAt: WakeChannel['data'] = { ...echo, chatType: 'group-at', mentionsMe: true };
+  assert.equal(groupMemberGate(obEchoGroupAt, self), true,
     'OneBot 侧：也不会被注册成群友');
   // 群里**别人**的话照旧放行（不许因为认自己而误伤别人）
   assert.equal(channelGate({ ...echo, person: '1234567892' }, self), false, '别人的话一个字都不许拦');
@@ -375,9 +377,10 @@ test('官 Bot：`GET /users/@me` 探针（既有握手）取到就记、取不�
   const http: HttpJsonFn = async (request) => {
     calls.push({ url: request.url, method: request.method });
     if (request.url.endsWith('/users/@me')) {
-      return { status: 200, body: { id: '00000000000000000000000000000003', username: '伊尔弥亚2号' } };
+      const payload = { id: '00000000000000000000000000000003', username: '伊尔弥亚2号' };
+      return { status: 200, text: JSON.stringify(payload), body: payload };
     }
-    return { status: 200, body: {} };
+    return { status: 200, text: '{}', body: {} };
   };
   const info = await fetchBotLoginInfo({ apiBase: 'https://api.bot.qq.com', token: async () => 'T', http });
   assert.deepEqual(info, { openid: '00000000000000000000000000000003', username: '伊尔弥亚2号' });
@@ -386,7 +389,7 @@ test('官 Bot：`GET /users/@me` 探针（既有握手）取到就记、取不�
   // 取不到（平台没给 id）⇒ **null**，绝不猜一个
   const empty = await fetchBotLoginInfo({
     apiBase: 'https://api.bot.qq.com', token: async () => 'T',
-    http: async () => ({ status: 200, body: {} }),
+    http: async () => ({ status: 200, text: '{}', body: {} }),
   });
   assert.equal(empty, null, '取不到就是取不到——猜一个的后果是把别人的话当成自己的丢掉');
   // 抛了也不许把启动带崩
@@ -410,10 +413,11 @@ test('两侧对照：官 Bot ↔ OneBot（同一场景各一次，结论必须�
     channel: 'qq-official', chatType: 'group', person: '00000000000000000000000000000003',
     chatId: GROUP_OPENID, text: '退群不可逆', messageId: 'e1', msgSeq: 1,
   };
+  const qqEchoGroupAt: WakeChannel['data'] = { ...qqEcho, chatType: 'group-at', mentionsMe: true };
   rows.push({
     side: 'qq-official',
     echoBlocked: channelGate(qqEcho, qqSelf),
-    memberBlocked: groupMemberGate({ ...qqEcho, chatType: 'group-at', mentionsMe: true }, qqSelf),
+    memberBlocked: groupMemberGate(qqEchoGroupAt, qqSelf),
     visibleAsMe: true, // 见 ②（（我）那一行的正面用例）
   });
 
@@ -424,10 +428,11 @@ test('两侧对照：官 Bot ↔ OneBot（同一场景各一次，结论必须�
     channel: 'onebot', chatType: 'group', person: '1234567891',
     chatId: '123456782', text: '退群不可逆', messageId: 'e2', msgSeq: 2,
   };
+  const obEchoGroupAt: WakeChannel['data'] = { ...obEcho, chatType: 'group-at', mentionsMe: true };
   rows.push({
     side: 'onebot',
     echoBlocked: channelGate(obEcho, obSelf),
-    memberBlocked: groupMemberGate({ ...obEcho, chatType: 'group-at', mentionsMe: true }, obSelf),
+    memberBlocked: groupMemberGate(obEchoGroupAt, obSelf),
     visibleAsMe: true,
   });
 

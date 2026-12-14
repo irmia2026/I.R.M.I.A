@@ -29,7 +29,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { heartbeatData, makeRealWakeRig } from './fixtures/real-wake-rig.ts';
-import { NOW_LAYER_BANNER, type RenderInput, type RenderPersona, render } from '../src/model/render.ts';
+import type { DsInputItem, DsRequest } from '../src/model/ds-client.ts';
+import { NOW_LAYER_BANNER, type InputItem, type RenderInput, type RenderPersona, render } from '../src/model/render.ts';
 import { SELF_BRIEF } from '../src/model/self-brief.ts';
 import {
   ASSET_NOTE_CHARS_MAX, assetsFile, clipAssetNote, commandOf, ensureAssetsSeed,
@@ -37,6 +38,7 @@ import {
   type AssetFactSource, type TaskAsset,
 } from '../src/persona/assets.ts';
 import { memoriesDir } from '../src/persona/memory-maintain.ts';
+import { contentText, dsInputItems, isDsMessageItem } from './helpers/render-assert.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 const NO_FACTS: AssetFactSource = { skills: undefined, mcp: undefined, probePath: undefined };
@@ -51,17 +53,18 @@ function writeAssets(rig: { dir: string }, content: string): string {
 }
 
 /** 从一段渲染出来的 input 里取此刻层那一段文本 */
-function nowLayerOfItems(items: ReadonlyArray<{ content?: unknown }> | undefined): string {
+function nowLayerOfItems(items: ReadonlyArray<InputItem | DsInputItem> | undefined): string {
   for (const item of items ?? []) {
-    if (typeof item.content === 'string' && item.content.includes(NOW_LAYER_BANNER)) return item.content;
+    if (!isDsMessageItem(item)) continue;
+    const text = contentText(item.content);
+    if (text.includes(NOW_LAYER_BANNER)) return text;
   }
   return '';
 }
 
 /** 从一次请求里取出此刻层那一段文本（按段头认层，不按索引——与 render 自己的做法一致） */
-function nowLayerOf(request: { input?: unknown }): string {
-  const items = Array.isArray(request.input) ? request.input : [];
-  return nowLayerOfItems(items as Array<{ content?: unknown }>);
+function nowLayerOf(request: DsRequest): string {
+  return nowLayerOfItems(dsInputItems(request.input));
 }
 
 /** 一份"要是那条机制还在，必然会被挑中"的清单：三件都写着 `已在 PATH`（探测都能找到） */

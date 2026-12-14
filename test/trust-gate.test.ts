@@ -35,9 +35,11 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import type { SideEffect } from '../src/log/types.ts';
 import { createAuthzGate, denyReasonFor } from '../src/runtime/authz.ts';
 import { EXTERNAL_TOOL_ALLOWLIST, modelVisibilityFor } from '../src/runtime/trust.ts';
 import { buildCatalogRegistry } from '../src/tools/catalog.ts';
+import type { PlanGateCall } from '../src/tools/executor.ts';
 import type { DsRequest } from '../src/model/ds-client.ts';
 import type { RealWakeRig } from './fixtures/real-wake-rig.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
@@ -104,7 +106,7 @@ test('① 生产口径的注册表：owner 档与 external 档的清单**逐字�
 
   const { registry } = await buildCatalogRegistry({
     dataDir,
-    timers: new TimerStore({ dir: dataDir, fire: () => {} }),
+    timers: new TimerStore(join(dataDir, 'timers.json')),
     emit: () => {},
     destructiveEnabled: true,
     // 生产口径的接线（`main.ts` 那两句原样）：**不给池 registry**，入口只接到这几个方法上。
@@ -148,7 +150,7 @@ test('② 真链路：群里有人 @ 她 ⇒ 那一轮的 `tools` 段与用户�
   // 两个台子**同一份配置**（destructive 全开）、同一批注册工具，唯一差别是"谁唤醒的"。
   const make = () => makeRealWakeRig({
     registerTools: RIG_TOOLS,
-    generate: [{ outputItems: [{ type: 'message', text: NO_RISK }] }],
+    generate: [{ outputItems: [{ type: 'message', id: 'msg_1', text: NO_RISK }] }],
     stream: [{ text: '', toolCalls: [] }],
     patchConfig: (config) => { config.tools.destructiveEnabled = true; },
   });
@@ -198,6 +200,15 @@ test('②b 真链路：用户那一轮**照旧读配置**——`destructiveEnabl
 
 // ──────────────────────── ③ 执行期那半边：该拒的仍然拒 ────────────────────────
 
+function gateCall(
+  tool: string,
+  turn = 1,
+  step = 1,
+  sideEffect: SideEffect = 'destructive',
+): PlanGateCall {
+  return { callId: `call_${tool}_${turn}_${step}`, tool, arguments: '{}', turn, step, sideEffect };
+}
+
 test('③ 执行期：客人 + 硬拒绝档 ⇒ 本机类工具在**调用那一刻**被拒（清单恒定不等于不拦）', () => {
   const denied: string[] = [];
   const hard = createAuthzGate({
@@ -207,7 +218,7 @@ test('③ 执行期：客人 + 硬拒绝档 ⇒ 本机类工具在**调用那一
   });
 
   for (const tool of ['pwsh', 'safe_write', 'timer', 'mcp']) {
-    const verdict = hard.intercept({ tool, turn: 1, step: 1, arguments: {} });
+    const verdict = hard.intercept(gateCall(tool));
     assert.ok(verdict !== null, `\`${tool}\` 是本机类（名单外一律算本机类）⇒ 硬拒绝档必须拒`);
     assert.equal(verdict.code, 'E_GROUP_SCENE', '拒绝码是既有的那个，没有新造');
     assert.equal(verdict.content, denyReasonFor(tool), '理由是人话、逐字用 authz 那一份');
@@ -216,25 +227,25 @@ test('③ 执行期：客人 + 硬拒绝档 ⇒ 本机类工具在**调用那一
 
   // 社交类在硬拒绝档下照样放行：群里有人跟她说话，她本来就该能回
   for (const tool of ['speak', 'report', 'read_channel', 'vision_read']) {
-    assert.equal(hard.intercept({ tool, turn: 1, step: 1, arguments: {} }), null,
+    assert.equal(hard.intercept(gateCall(tool, 1, 1, 'none')), null,
       `\`${tool}\` 是社交类 ⇒ 硬拒绝档也放行`);
   }
 
   // 用户档一律放行
   const ownerGate = createAuthzGate({ scenario: 'owner', hardRefusal: true });
-  assert.equal(ownerGate.intercept({ tool: 'pwsh', turn: 1, step: 1, arguments: {} }), null,
+  assert.equal(ownerGate.intercept(gateCall('pwsh')), null,
     '自己家里：本机类是本职');
 
   // **默认的就是软提醒那一档**（`config.ts` 的出厂默认 + `config.json` 现值都是 false）：
   // 客人 + 本机类**放行**，因为框架已经把风险讲清楚了，判断留给她。
   const soft = createAuthzGate({ scenario: 'guest', hardRefusal: false });
-  assert.equal(soft.intercept({ tool: 'pwsh', turn: 1, step: 1, arguments: {} }), null,
+  assert.equal(soft.intercept(gateCall('pwsh')), null,
     '软提醒档（默认）：`decideAuthz` 对客人一律放行——拦人的是那句提醒与她自己的判断');
 });
 
 test('③b 执行期拒绝的理由归到用户头上（她要能拿去跟群里的人复述）', () => {
   const gate = createAuthzGate({ scenario: 'guest', hardRefusal: true });
-  const verdict = gate.intercept({ tool: 'safe_write', turn: 3, step: 2, arguments: {} });
+  const verdict = gate.intercept(gateCall('safe_write', 3, 2));
   assert.ok(verdict !== null);
   assert.ok(verdict.content?.includes('用户禁止过'),
     `拒绝理由必须写明"用户禁止过"（不是她的洁癖、也不是框架的脾气）：${verdict.content}`);

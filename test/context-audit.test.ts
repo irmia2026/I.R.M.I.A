@@ -675,8 +675,8 @@ describe('段级新旧对照：changed 与三态 side（BUG-1）', () => {
     const next = call({ ...base, instructions: { ...base.instructions, hash: 'p2' } }, 1, 0, 200);
     const found = detectCacheBreak(prev, next);
     assert.equal(found?.class, 'persona');
-    assert.equal(found?.diff?.[0].changed, true);
-    assert.equal(found?.diff?.[0].side, 'both');
+    assert.equal(found?.diff?.[0]?.changed, true);
+    assert.equal(found?.diff?.[0]?.side, 'both');
   });
 
   test('side 三态（段级）：这一段只在一边时是 prev-only / next-only；state 那一种被形状判据吃掉（照实记）', () => {
@@ -698,10 +698,10 @@ describe('段级新旧对照：changed 与三态 side（BUG-1）', () => {
       call({ ...base, state: { tokens: 90, hash: 'block-v2', items: 1 } }, 1, 0, 200),
     );
     assert.equal(both?.class, 'state');
-    assert.equal(both?.diff?.[0].side, 'both', '两边都发了块 ⇒ both');
-    assert.equal(both?.diff?.[0].changed, true);
-    assert.equal(both?.diff?.[0].prevHash, 'block-v1');
-    assert.equal(both?.diff?.[0].nextHash, 'block-v2');
+    assert.equal(both?.diff?.[0]?.side, 'both', '两边都发了块 ⇒ both');
+    assert.equal(both?.diff?.[0]?.changed, true);
+    assert.equal(both?.diff?.[0]?.prevHash, 'block-v1');
+    assert.equal(both?.diff?.[0]?.nextHash, 'block-v2');
   });
 
   test('side 三态（分节级）：分节事实只在一侧时是 prev-only / next-only，且哈希只出那一边', () => {
@@ -719,7 +719,7 @@ describe('段级新旧对照：changed 与三态 side（BUG-1）', () => {
 
     const prevOnly = detectCacheBreak(call(prevWith, 0, 100, 100), call(nextWithout, 1, 0, 200));
     assert.equal(prevOnly?.class, 'memory');
-    const gone = prevOnly?.diff?.[0].sections?.[0];
+    const gone = prevOnly?.diff?.[0]?.sections?.[0];
     assert.equal(gone?.name, 'mcp');
     assert.equal(gone?.side, 'prev-only', '这一节只在上一次的读数里');
     assert.equal(gone?.changed, true);
@@ -728,9 +728,9 @@ describe('段级新旧对照：changed 与三态 side（BUG-1）', () => {
 
     const nextOnly = detectCacheBreak(call(nextWithout, 0, 100, 100), call(prevWith, 1, 0, 200));
     assert.equal(nextOnly?.class, 'memory');
-    assert.equal(nextOnly?.diff?.[0].sections?.[0].side, 'next-only');
-    assert.equal(nextOnly?.diff?.[0].sections?.[0].changed, true);
-    assert.equal(nextOnly?.diff?.[0].sections?.[0].prevHash, undefined);
+    assert.equal(nextOnly?.diff?.[0]?.sections?.[0]?.side, 'next-only');
+    assert.equal(nextOnly?.diff?.[0]?.sections?.[0]?.changed, true);
+    assert.equal(nextOnly?.diff?.[0]?.sections?.[0]?.prevHash, undefined);
   });
 
   test('memory / history 的整段条目也带这两格（它们本来由 sections 带着，整段那一层同样要对上）', () => {

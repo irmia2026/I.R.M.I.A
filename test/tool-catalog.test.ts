@@ -93,7 +93,7 @@ import { TimerStore } from '../src/wake/timer-store.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 function catalog(destructiveEnabled = true): ReturnType<typeof buildCatalogRegistry> {
-  const timers = new TimerStore({ dir: 'data', fire: () => {} });
+  const timers = new TimerStore(null);
   return buildCatalogRegistry({ dataDir: 'data', timers, emit: () => {}, destructiveEnabled });
 }
 
@@ -179,8 +179,7 @@ test('工具清单：run_command / notify 不许回来；ask_human **入口已�
   //    （`createAdminTools(...).byName('ask_human')`），所以那些用例**一条都没改**。
   const { createAdminTools } = await import('../src/tools/admin.ts');
   const admin = createAdminTools({
-    dataDir: 'data',
-    timers: new TimerStore({ dir: 'data', fire: () => {} }),
+    timers: new TimerStore(null),
     emit: () => {},
   });
   assert.equal(

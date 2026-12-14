@@ -284,6 +284,21 @@
       "密钥不落配置文件：只写环境变量名，值放进程环境里（或界面里填，进 data/.keys.json）。"
     ],
     "mentionKeywords": [],
+    "debounce": {
+      "$comment": [
+        "入站防抖合批：短滑窗等待连发消息合并成一轮 turn。不填或部分缺省时逐字段补默认。",
+        "baseMs / extendMs / maxQuietMs / maxWaitMs：滑窗参数（毫秒）；guiBaseMs=0 表示 GUI 消息立放。",
+        "可选 groupBaseMs / groupExtendMs / groupMaxQuietMs / groupMaxWaitMs 单独覆写群聊滑窗。",
+        "excludeSids：跳过防抖的会话 sid 列表（三段式，如 onebot:c2c:12345）。"
+      ],
+      "enabled": true,
+      "baseMs": 2500,
+      "extendMs": 1000,
+      "maxQuietMs": 6000,
+      "maxWaitMs": 15000,
+      "guiBaseMs": 0,
+      "excludeSids": []
+    },
     "qqOfficial": {
       "$comment": [
         "QQ 官方 Bot API：需要 AppID 与 AppSecret 两把密钥，在 GUI「消息适配器 → QQ 官方」里填。",

@@ -39,15 +39,18 @@ import 'i18n/strings_scope.dart';
 import 'instances.dart';
 import 'mention_prompt.dart';
 import 'onboarding.dart';
-import 'pages/channels_page.dart';import 'pages/chat_page.dart';
+import 'pages/channels_page.dart';
+import 'pages/chat_page.dart';
 import 'pages/extensions_page.dart';
 import 'pages/logs_page.dart';
 import 'pages/memory_page.dart';
+import 'pages/mood_page.dart';
 import 'pages/plugin_view.dart';
 import 'pages/overview_page.dart';
 import 'pages/persona_page.dart';
 import 'pages/schedule_page.dart';
 import 'pages/settings_page.dart';
+import 'pages/subagents_page.dart';
 import 'password_prompt.dart';
 // 重启那条路：首页那颗按钮与托盘那一项**共用这一个函数**（三态判据只有一份）
 import 'restart_action.dart';
@@ -238,13 +241,7 @@ class PageEntry {
 /// 默认落点：运行情况（壳的常驻首页）
 const defaultPageId = 'overview';
 
-/// 一级入口：只放高频功能。
-///
-/// ⚠ 条数与判据的变更史（值得留着，免得下一个人照着旧规矩把「日程」挪走）：
-/// `docs/gui-design.md` §3 原来钉的是"**保持五项**"，而用户 2026-10 明确要一页「日程」
-/// （设计稿 `Agent 近期安排 · 周历与清单.html`）——**那条判据被推翻了**，现在是六项。
-/// 被推翻的只是"五项"这个数；"一级只放高频功能、低频进「更多」"这条仍然有效
-/// （所以记忆/日志/设置还在二级）。
+/// 一级入口：高频功能（7 项）。
 final navPages = <PageEntry>[
   PageEntry(
     id: 'overview',
@@ -268,18 +265,18 @@ final navPages = <PageEntry>[
     builder: (state) => SchedulePage(state: state),
   ),
   PageEntry(
+    id: 'mood',
+    label: '情绪',
+    icon: Icons.mood_outlined,
+    solidIcon: Icons.mood_rounded,
+    builder: (state) => MoodPage(state: state),
+  ),
+  PageEntry(
     id: 'persona',
-    label: '人格配置',
+    label: '人格',
     icon: Icons.person_outline_rounded,
     solidIcon: Icons.person_rounded,
     builder: (state) => PersonaPage(state: state),
-  ),
-  PageEntry(
-    id: 'channels',
-    label: '消息适配器',
-    icon: Icons.swap_horiz_rounded,
-    solidIcon: Icons.swap_horiz_rounded,
-    builder: (state) => ChannelsPage(state: state),
   ),
   PageEntry(
     id: 'extensions',
@@ -288,35 +285,23 @@ final navPages = <PageEntry>[
     solidIcon: Icons.extension_rounded,
     builder: (state) => ExtensionsPage(state: state),
   ),
+  PageEntry(
+    id: 'channels',
+    label: '消息适配器',
+    icon: Icons.swap_horiz_rounded,
+    solidIcon: Icons.swap_horiz_rounded,
+    builder: (state) => ChannelsPage(state: state),
+  ),
 ];
 
-/// 二级入口：低频功能，收进底部「更多」折叠组，不占一级位置
+/// 二级入口：低频功能，收进底部「更多」折叠组，不占一级位置（5 项）。
 final morePages = <PageEntry>[
   PageEntry(
-    id: 'mood',
-    label: '情绪',
-    icon: Icons.mood_outlined,
-    solidIcon: Icons.mood_rounded,
-    builder: (state) => PluginViewPage(
-      state: state,
-      pluginId: 'linre-affect',
-      viewId: 'mood',
-      title: '情绪',
-      subtitle: '此刻的状态；由 linre-affect 插件提供',
-    ),
-  ),
-  PageEntry(
-    id: 'stickers',
-    label: '表情包',
-    icon: Icons.emoji_emotions_outlined,
-    solidIcon: Icons.emoji_emotions_rounded,
-    builder: (state) => PluginViewPage(
-      state: state,
-      pluginId: 'linre-stickers',
-      viewId: 'stickers',
-      title: '表情包',
-      subtitle: '可配图目录；由 linre-stickers 插件提供',
-    ),
+    id: 'subagents',
+    label: '子代理',
+    icon: Icons.hub_outlined,
+    solidIcon: Icons.hub_rounded,
+    builder: (state) => SubagentsPage(state: state),
   ),
   PageEntry(
     id: 'plugin-views',
@@ -369,14 +354,28 @@ class _IrmiaAppState extends State<IrmiaApp> {
   /// `ScaffoldMessenger` 与 `Theme` 之下，`IrmiaToast.show` 拿它就能画出与页里一模一样的那条。
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
 
-  /// 语言 + 文案覆盖层：**哪一边变了都重建 `MaterialApp`**（都不重启界面）。
+  /// 缓存明暗两套主题：避免 `MaterialApp` 重建时反复构造整套 `ThemeData`。
+  late final ThemeData _lightTheme = IrmiaTheme.light();
+  late final ThemeData _darkTheme = IrmiaTheme.dark();
+
+  /// 独立外观快照（主题模式 + 窗口标题）：仅当这两项真正变化时才触发 `MaterialApp` 重建，
+  /// 状态轮询/事件推进不再震荡整棵应用树（PR #5 根部降载）。
+  late final ValueNotifier<({ThemeMode mode, String title})> _appearance;
+
+  /// 语言 + 文案覆盖层 + 外观快照：**哪一边变了都重建 `MaterialApp`**（都不重启界面）。
   ///
-  /// 合成一条 listene 而不是套两层 builder：两者的动作完全一样（换一整棵树、保状态），
-  /// 分开监听只多一层缩进。`late final` 保证只订阅一次（build 里造新的会反复订阅/退订）。
+  /// 合成一条 listenable 而不是套多层 builder：`late final` 保证只订阅一次。
   late final Listenable _stringsSources = Listenable.merge(<Listenable>[
     effectiveLanguage,
     stringsOverrideState,
+    _appearance,
   ]);
+
+  /// 将 `AppState` 监听下沉到 `MaterialApp.home`：切页、思考态、角标等刷新只重建壳内子树。
+  late final Widget _home = ListenableBuilder(
+    listenable: state,
+    builder: _buildHome,
+  );
 
   @override
   void initState() {
@@ -462,6 +461,11 @@ class _IrmiaAppState extends State<IrmiaApp> {
       // 托盘提示里是**她的名字**（读不到时由 her_name.dart 决定显示什么）
       displayName: state.herDisplayName,
     ));
+    _appearance = ValueNotifier<({ThemeMode mode, String title})>((
+      mode: state.themeMode,
+      title: herNameOrFallback(state.herName),
+    ));
+    state.addListener(_syncAppearance);
     // 名字是异步读来的（`persona/IDENTITY.md`），读到之后托盘提示也跟着换一次；
     // 每次轮询都会调到这里，而 setDisplayName 在值没变时直接返回（不做无用的系统调用）
     state.addListener(_syncTrayName);
@@ -475,6 +479,15 @@ class _IrmiaAppState extends State<IrmiaApp> {
     // 文案覆盖层同理：设置页点「重新载入文案」之后托盘那五项也要换成新的字
     // （它是原生菜单，不会跟着 IrmiaStrings 重建）
     stringsOverrideState.addListener(_syncTrayLanguage);
+  }
+
+  /// 同步 `MaterialApp` 关心的外观字段（主题模式 / 窗口标题），值未变时不通知。
+  void _syncAppearance() {
+    final next = (
+      mode: state.themeMode,
+      title: herNameOrFallback(state.herName),
+    );
+    if (_appearance.value != next) _appearance.value = next;
   }
 
   /// 状态一变就把她的名字同步给托盘（真正的判断在 [IrmiaTray.setDisplayName] 里）
@@ -510,9 +523,11 @@ class _IrmiaAppState extends State<IrmiaApp> {
   void dispose() {
     effectiveLanguage.removeListener(_syncTrayLanguage);
     stringsOverrideState.removeListener(_syncTrayLanguage);
+    state.removeListener(_syncAppearance);
     state.removeListener(_syncTrayName);
     state.removeListener(_syncTrayPending);
     state.removeListener(_syncTrayUpdate);
+    _appearance.dispose();
     state.dispose();
     super.dispose();
   }
@@ -610,96 +625,78 @@ class _IrmiaAppState extends State<IrmiaApp> {
     guiLog.detach();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: state,
-      builder: (context, _) {
-        // 语言一变就重建 `MaterialApp`（**不重启**）：locale、Material 自带文案、
-        // 以及 [IrmiaStrings] 那一层的内容一起换。`ValueListenableBuilder` 在值没变时
-        // 不重建——"选一个已经选中的语言"不会白重建一整棵树。
-        //
-        // 2026-10-21 起这个 listene 换成"语言 **或** 文案覆盖层"（[Listenable.merge]）：
-        // 设置页那颗「重新载入文案」改的是 [stringsOverrideState]，语言一个字都没动，
-        // 但屏幕上的字必须跟着换——只监听语言的话按下去什么都不会发生。
-        return ListenableBuilder(
-          listenable: _stringsSources,
-          builder: (context, __) {
-            final language = effectiveLanguage.value;
-            final strings = resolveStrings(language);
-            return MaterialApp(
-              // 托盘的 toast 落点（见 [_navigatorKey]）：托盘回调没有 context，用它取一条
-              navigatorKey: _navigatorKey,
-              // 窗口标题 = **她的名字**（读不到时回退成产品名，见 her_name.dart 的口径）。
-              // 产品名 `Irmia Agent Framework` 是另一件事：它在自绘标题栏与 C++ runner 里，
-              // 与她叫什么无关，所以这里不跟它走。
-              //
-              // 实测（2026-10-03，release 版跑起来用 GetWindowText 读原生标题）：Windows 上这一行
-              // **到不了原生窗口标题**——标题是 main.dart 的 `WindowOptions(title: …)`（产品名）
-              // 定的，一直显示 `Irmia Agent Framework`。所以改这里不会动到产品名，也不会像按下
-              // 开关那样换掉标题；它是"这个应用对外自称什么"的声明位（别的平台/无障碍会读它），
-              // 放着与她的名字一致是对的，但不能拿它当"窗口标题跟配置走"的证据。
-              title: herNameOrFallback(state.herName),
-              debugShowCheckedModeBanner: false,
-              theme: IrmiaTheme.light(),
-              darkTheme: IrmiaTheme.dark(),
-              themeMode: state.themeMode,
-              // ── i18n 的两条线（分工见 i18n/app_strings.dart 顶部）──
-              //   · locale + 三个 delegate —— 管 **Material 自己那层文案**（文本框的
-              //     剪切/复制/粘贴菜单、滚动条与对话框的无障碍标签、数字日期格式）。
-              //     不装它，中文界面里那排菜单永远是英文（现状，2026-10-17 盘点）。
-              //   · [IrmiaStrings]（在 builder 里）—— 管**我们自己的文案**，
-              //     页面用 `IrmiaStrings.of(context)` 取。
-              locale: strings.locale,
-              localizationsDelegates: const [
-                GlobalMaterialLocalizations.delegate,
-                GlobalWidgetsLocalizations.delegate,
-                GlobalCupertinoLocalizations.delegate,
-              ],
-              supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
-              // 自绘标题栏画在所有页面之上（含那道门）：窗口已经没有系统标题栏，
-              // 这条既是标题也是唯一的拖动区（docs/gui-revision.md ①）。
-              builder: (context, child) => IrmiaStrings(
-                strings: strings,
-                child: Column(
-                  children: [
-                    const IrmiaTitleBar(),
-                    Expanded(child: child ?? const SizedBox.shrink()),
-                  ],
+  Widget _buildHome(BuildContext context, Widget? _) {
+    // 门与壳的切换只看 `ready`：它由 bootstrap/登录/设密码/401 自愈四处共同维护，
+    // 不在 build 里再算一遍判据（两处判据必然漂移，而漂移的表现就是"白屏"）。
+    return state.ready
+        // 五层宿主包住整壳，从外到内：
+        //   · OnboardingHost —— 首次启动引导（一次性的，判据见 onboarding.dart）；
+        //   · PasswordPromptHost —— 「该设密码了」的首次提示；
+        //   · MentionPromptHost —— 「她怎么被称呼」的首次提示；
+        //   · AskCardHost —— 她此刻在问的那张卡（每次都来）；
+        //   · GrantInboxHost —— 右下角那摞待批卡（每次都来，但它**不抢焦点**）。
+        ? OnboardingHost(
+            state: state,
+            child: PasswordPromptHost(
+              state: state,
+              child: MentionPromptHost(
+                state: state,
+                child: AskCardHost(
+                  state: state,
+                  child: GrantInboxHost(state: state, child: HomeShell(state: state)),
                 ),
               ),
-              // 门与壳的切换只看 `ready`：它由 bootstrap/登录/设密码/401 自愈四处共同维护，
-              // 不在 build 里再算一遍判据（两处判据必然漂移，而漂移的表现就是"白屏"）。
-              home: state.ready
-                  // 四层宿主包住整壳，从外到内：
-                  //   · OnboardingHost —— 首次启动引导（一次性的，判据见 onboarding.dart）；
-                  //   · PasswordPromptHost —— 「该设密码了」的首次提示（只对凭老凭据进门的人弹，
-                  //     见 password_prompt.dart：不弹的话那条老路会一直能用，密码就没人设了）；
-                  //   · MentionPromptHost —— 「她怎么被称呼」的首次提示；
-                  //   · AskCardHost —— 她此刻在问的那张卡（每次都来）；
-                  //   · GrantInboxHost —— 右下角那摞待批卡（每次都来，但它**不抢焦点**）。
-                  // 引导放最外层：它是"第一次用的人"最先该看到的东西，而它读的现状（人格种子、
-                  // 密钥、通道）全都要先有会话凭据——所以它也只能在那道门之后（见 onboarding.dart 顶部）。
-                  // 待批卡放在**最内层**（只包住壳）：它不该压住引导、设密码那些必须走完的流程，
-                  // 也不该压住她问的那张卡（AskCardHost 是模态，优先级更高）。
-                  ? OnboardingHost(
-                      state: state,
-                      child: PasswordPromptHost(
-                        state: state,
-                        child: MentionPromptHost(
-                          state: state,
-                          child: AskCardHost(
-                            state: state,
-                            child: GrantInboxHost(state: state, child: HomeShell(state: state)),
-                          ),
-                        ),
-                      ),
-                    )
-                  : AuthGate(state: state),
-            );
-          },
-        );
-      },
+            ),
+          )
+        : AuthGate(state: state);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // 窗口最小化或收进托盘时全局停帧（PR #5）：释放呼吸点、呼吸球与加载指示器的 Ticker 消耗。
+    return ValueListenableBuilder<WinVisibility>(
+      valueListenable: WinTrace.instance.visibilityChanges,
+      builder: (context, visibility, child) => TickerMode(
+        enabled: visibility == WinVisibility.visible,
+        child: child!,
+      ),
+      child: ListenableBuilder(
+        listenable: _stringsSources,
+        builder: (context, _) {
+          final language = effectiveLanguage.value;
+          final strings = resolveStrings(language);
+          final appearance = _appearance.value;
+          return MaterialApp(
+            // 托盘的 toast 落点（见 [_navigatorKey]）：托盘回调没有 context，用它取一条
+            navigatorKey: _navigatorKey,
+            title: appearance.title,
+            debugShowCheckedModeBanner: false,
+            theme: _lightTheme,
+            darkTheme: _darkTheme,
+            themeMode: appearance.mode,
+            // ── i18n 的两条线（分工见 i18n/app_strings.dart 顶部）──
+            locale: strings.locale,
+            localizationsDelegates: const [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
+            // 自绘标题栏画在所有页面之上（含那道门）：窗口已经没有系统标题栏，
+            // 这条既是标题也是唯一的拖动区（docs/gui-revision.md ①）。
+            builder: (context, child) => IrmiaStrings(
+              strings: strings,
+              child: Column(
+                children: [
+                  const IrmiaTitleBar(),
+                  Expanded(child: child ?? const SizedBox.shrink()),
+                ],
+              ),
+            ),
+            home: _home,
+          );
+        },
+      ),
     );
   }
 }
@@ -999,6 +996,80 @@ class AppState extends ChangeNotifier {
 
   /// 待批几张（0 = 左侧不显示角标、托盘不摆首项）
   int get pendingGrantCount => pendingGrants.length;
+
+  // ── 子代理角标 / 情绪版次 / 运行引擎只读状态（Phase 2）──
+
+  /// 后端是否启用了子代理功能（`GET /api/subagents` 的 `enabled`）。
+  bool subagentsEnabled = false;
+
+  /// 当前活跃子代理数（`queued / running / interrupted` 且未归档）：侧栏「子代理」角标读它。
+  int subagentActiveCount = 0;
+
+  bool _subagentBadgeReading = false;
+  bool _subagentBadgePending = false;
+
+  /// 情绪/心境变更版次：事件流收到 `affect/*` 或 `plugin/linre-affect/*` 时递增，
+  /// 供 `MoodPage` / `PersonaPage` 按需静默重读 `/api/affect`（不额外加轮询）。
+  int affectRevision = 0;
+
+  /// 当前运行引擎模式（`native` / `agy`，来自 `/api/stats/dashboard` 的 `engine.mode`）。
+  String _engineMode = 'native';
+  String get engineMode => _engineMode;
+
+  /// 当前运行引擎阶段（如 `idle` / `running` / `switching`，缺省 `null`）。
+  String? _enginePhase;
+  String? get enginePhase => _enginePhase;
+
+  /// 由子代理页或角标轮询回写子代理开关与活跃数；值未变时不通知。
+  void applySubagentOverview({required bool enabled, required int activeCount}) {
+    if (_disposed) return;
+    final nextCount = enabled && activeCount > 0 ? activeCount : 0;
+    if (subagentsEnabled == enabled && subagentActiveCount == nextCount) return;
+    subagentsEnabled = enabled;
+    subagentActiveCount = nextCount;
+    notifyListeners();
+  }
+
+  /// 刷新侧栏「子代理」活跃角标：并发合并、404 静默不挡门。
+  Future<void> refreshSubagentBadge() async {
+    if (_disposed || !ready) return;
+    if (_subagentBadgeReading) {
+      _subagentBadgePending = true;
+      return;
+    }
+    _subagentBadgeReading = true;
+    try {
+      final raw = await api.get('/api/subagents');
+      if (_disposed || !ready) return;
+      final map = raw is Map ? raw : const <String, dynamic>{};
+      final enabled = map['enabled'] == true;
+      final rows = map['items'];
+      var active = 0;
+      if (enabled && rows is List) {
+        for (final row in rows) {
+          if (row is! Map) continue;
+          if (row['archived'] == true) continue;
+          final status = row['status']?.toString();
+          if (status == 'queued' || status == 'running' || status == 'interrupted') {
+            active += 1;
+          }
+        }
+      }
+      applySubagentOverview(enabled: enabled, activeCount: active);
+    } on ApiError catch (err) {
+      if (err.status == 404) {
+        applySubagentOverview(enabled: false, activeCount: 0);
+      }
+    } catch (_) {
+      // 404 与偶发网络错误均静默，绝不挡住主壳或触发额外错误态
+    } finally {
+      _subagentBadgeReading = false;
+      if (!_disposed && ready && _subagentBadgePending) {
+        _subagentBadgePending = false;
+        unawaited(refreshSubagentBadge());
+      }
+    }
+  }
 
   // ── 更新检查（2026-10-22）──
 
@@ -2154,6 +2225,12 @@ class AppState extends ChangeNotifier {
     askTotal = 0;
     pendingGrants = const <Map<String, dynamic>>[];
     malformedGrants = const <Map<String, dynamic>>[];
+    subagentsEnabled = false;
+    subagentActiveCount = 0;
+    _subagentBadgePending = false;
+    affectRevision = 0;
+    _engineMode = 'native';
+    _enginePhase = null;
     updateInfo = null;
     herName = null;
     needsPasswordPrompt = false;
@@ -2666,6 +2743,8 @@ class AppState extends ChangeNotifier {
     // 之后由事件流那条 `update/checked` 驱动再读（见 [_onFeedEvent]）——不必另起轮询。
     unawaited(restoreUpdateDismissed());
     unawaited(refreshUpdate());
+    // 子代理活跃角标：进门读一次，之后由 `subagent/*` 事件驱动合并刷新（404 静默）
+    unawaited(refreshSubagentBadge());
   }
 
   /// 起那条读待批清单的轮询（重复调用无副作用：`start()` 自己判重）。
@@ -2820,13 +2899,26 @@ class AppState extends ChangeNotifier {
       final value = seq.toInt();
       if (_lastEventSeq == null || value > _lastEventSeq!) _lastEventSeq = value;
     }
+    final type = event['type']?.toString();
     // 服务端刚查过更新（12h 那一拍或设置页那颗按钮）：把现状读回来。
     // 它**不是** turn 信号——不参与"她在不在想"，也不该触发 dashboard 重读。
-    if (event['type']?.toString() == 'update/checked') {
+    if (type == 'update/checked') {
       unawaited(refreshUpdate());
       return;
     }
-    if (!isTurnSignalEvent(event['type']?.toString())) return;
+    if (type != null && type.startsWith('subagent/')) {
+      unawaited(refreshSubagentBadge());
+      return;
+    }
+    if (type != null &&
+        (type.startsWith('affect/') || type.startsWith('plugin/linre-affect/'))) {
+      if (!_disposed && ready) {
+        affectRevision += 1;
+        notifyListeners();
+      }
+      return;
+    }
+    if (!isTurnSignalEvent(type)) return;
     if (_disposed || !ready) return;
     // 新的一段动静（本来没有信号 → 现在有）：**这一下要立刻读**，不能等合并窗口——
     // 她刚开口的那一刻正是最该跟手的一下（之后连串来的事件才走合并）。
@@ -3029,6 +3121,8 @@ class AppState extends ChangeNotifier {
     final previousReview = needsReview;
     final previousAsks = askCards;
     final previousAskTotal = askTotal;
+    final previousEngineMode = _engineMode;
+    final previousEnginePhase = _enginePhase;
 
     final state = stats['state'] as String?;
     final tiles = stats['tiles'];
@@ -3075,6 +3169,16 @@ class AppState extends ChangeNotifier {
       askCards = const <AskCardData>[];
       askTotal = 0;
     }
+    final engineRaw = stats['engine'];
+    if (engineRaw is Map) {
+      final modeRaw = engineRaw['mode']?.toString().trim();
+      _engineMode = (modeRaw != null && modeRaw.isNotEmpty) ? modeRaw : 'native';
+      final phaseRaw = engineRaw['phase']?.toString().trim();
+      _enginePhase = (phaseRaw != null && phaseRaw.isNotEmpty) ? phaseRaw : null;
+    } else {
+      _engineMode = 'native';
+      _enginePhase = null;
+    }
     online = true;
     _pollWhile(ok: true);
     return !previousOnline ||
@@ -3086,6 +3190,8 @@ class AppState extends ChangeNotifier {
         previousDot != dotKind ||
         previousReview != needsReview ||
         previousAskTotal != askTotal ||
+        previousEngineMode != _engineMode ||
+        previousEnginePhase != _enginePhase ||
         // **按值比，不按引用**：`ask.cards` 每次解析都会新建一个 List，用 `identical`
         // 的话这里恒为 true ⇒ 250ms 快档里每一拍都通知一次，整棵 MaterialApp 跟着重建
         // （每秒 4 次）。`AskCardData` 的 `==` 是逐字段的值相等（见它的实现）。

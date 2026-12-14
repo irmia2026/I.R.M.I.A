@@ -7,6 +7,7 @@ import type { McpServerEntry } from '../mcp/client.js';
 import { composePluginHooks, composePluginMcp, composePluginSkillRoots, type PluginSkillRoot } from './contributions.ts';
 import type { PluginManager } from './manager.ts';
 import { compareCodePoint, pluginPackagesRoot, type PluginPackage } from './package-store.ts';
+import { composePluginRoutes, type PluginRouteTable } from './route-registry.ts';
 
 export interface PluginAdapterRuntime {
   readonly pluginId: string;
@@ -36,6 +37,7 @@ export interface PluginRuntimeComposition {
   hookEntries: HookConfigEntry[];
   mcpServers: McpServerEntry[];
   adapters: PluginAdapterRuntime[];
+  routes: PluginRouteTable;
   warnings: string[];
 }
 
@@ -45,10 +47,24 @@ export interface PluginRuntimeComposition {
  * 用长度前缀而不是换行分隔：`id`/`hash` 的字符集虽然已经受限，但摘要函数不该
  * 依赖「值里不含分隔符」这条隐含约定——长度前缀对任意输入都无歧义。
  */
-export function pluginCompositionRevision(packages: readonly PluginPackage[]): string {
+export function pluginCompositionRevision(
+  packages: readonly PluginPackage[],
+  routeTable?: PluginRouteTable,
+): string {
   const hash = createHash('sha256');
   for (const pkg of [...packages].sort((a, b) => compareCodePoint(a.manifest.id, b.manifest.id) || compareCodePoint(a.contentHash, b.contentHash))) {
     hash.update(`${pkg.manifest.id.length}:${pkg.manifest.id}@${pkg.contentHash.length}:${pkg.contentHash}`);
+  }
+  if (routeTable !== undefined && (routeTable.routes.length > 0 || routeTable.commands.length > 0)) {
+    hash.update('|routes:');
+    for (const route of routeTable.routes) {
+      const methods = route.methods.join(',');
+      hash.update(`${route.pluginId.length}:${route.pluginId}/${route.match}:${route.path.length}:${route.path}[${methods}]`);
+    }
+    hash.update('|commands:');
+    for (const command of routeTable.commands) {
+      hash.update(`${command.pluginId.length}:${command.pluginId}/${command.method}:${command.name.length}:${command.name}`);
+    }
   }
   return hash.digest('hex');
 }
@@ -99,14 +115,23 @@ export function composePluginRuntime(manager: PluginManager, extraLaunchers?: re
   });
   const mcp = composePluginMcp(packages, extraLaunchers);
   const adapters = composePluginAdapters(packages);
+  const validAdapterPluginIds = new Set(adapters.adapters.map((adapter) => adapter.pluginId));
+  const routes = composePluginRoutes(packages, validAdapterPluginIds);
   return {
     packages,
-    revision: pluginCompositionRevision(packages),
+    revision: pluginCompositionRevision(packages, routes),
     skillRoots: composePluginSkillRoots(packages),
     hookEntries: [...hooks.entries, ...hookProbes],
     mcpServers: mcp.servers,
     adapters: adapters.adapters,
-    warnings: [...manager.list().flatMap((view) => view.problems), ...hooks.warnings, ...mcp.warnings, ...adapters.warnings],
+    routes,
+    warnings: [
+      ...manager.list().flatMap((view) => view.problems),
+      ...hooks.warnings,
+      ...mcp.warnings,
+      ...adapters.warnings,
+      ...routes.warnings,
+    ],
   };
 }
 

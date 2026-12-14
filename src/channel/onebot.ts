@@ -39,11 +39,16 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 
 // 值导入写 `.ts`（`--experimental-strip-types` 不重写 `.js`，而这里真的要用那个函数：
 // 附件的两个判据是**两条通道共用**的唯一实现，见 log/types.ts 那段注释）
-import { isFetchableAttachmentUrl, type WakeChannel } from '../log/types.ts';
+import { isFetchableAttachmentUrl, sniffImageMediaType, type WakeChannel } from '../log/types.ts';
+import { comparisonKey, isInside } from '../tools/boundary.ts';
+import { insideAny } from '../tools/fs/path-guard.ts';
+import { expandRealPath } from '../util/real-path.ts';
 import { type ChannelNoticeData } from './self-identity.ts';
 import {
   reconnectDelayMs,
@@ -54,6 +59,7 @@ import {
 } from './qq-official.ts';
 import { connect as wsConnect, parseWsUrl, type WsClient, type WsConnectOptions } from './ws-client.ts';
 import { sidKindOf } from './sessions.ts';
+import { OneBotHydrator } from './onebot-hydrate.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -255,7 +261,40 @@ const CQ_MEDIA_TYPES = new Set(['image', 'record', 'video']);
  * 先筛一遍再碰文件系统：CQ 的 `file=` 绝大多数时候是协议端的缓存键（`abc123.image`）
  * 或者 http 地址，每发一条普通消息都去 stat 一次没必要。
  */
-const LOCAL_PATH_HINT = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/u;
+const LOCAL_PATH_HINT = /^\s*(?:[A-Za-z]:|\\\\|\/\/|\/|file:)/iu;
+
+const UNC_OR_DEVICE_PREFIX_RE = /^(?:\\\\|\/\/|file:)/iu;
+const DRIVE_RELATIVE_PATH_RE = /^[A-Za-z]:(?![\\/])/u;
+const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
+
+/** 兜底敏感文件名黑名单：即便调用方未显式传入 `protectedPaths`，也绝不经 CQ 外发明显密钥/配置 */
+const SENSITIVE_MEDIA_BASENAMES = new Set([
+  '.keys.json',
+  '.auth.json',
+  '.webhook-secret.json',
+  '.ui-token',
+  '.env',
+  '.onebot-token',
+  'hooks.json',
+  'config.json',
+  'mcp_config.json',
+  'id_rsa',
+  'id_ed25519',
+  'credentials.json',
+]);
+
+const SENSITIVE_MEDIA_SUFFIX_RE = /\.(?:pem|key|p12|pfx|reg|env)$/iu;
+
+export interface InlineLocalCqMediaOptions {
+  /** 允许内联读取的本机媒体根目录白名单（缺省或为空时 fail-closed，拒绝一切本地路径） */
+  readonly allowedRoots?: readonly string[];
+  /** 受保护路径清单（例如 .keys.json / .auth.json / hooks.json 等凭据或规则文件） */
+  readonly protectedPaths?: readonly string[];
+  /** 是否拦截符号链接与目录联接点（默认 true） */
+  readonly rejectSymlinks?: boolean;
+  /** 安全拦截时的观测回调（仅传脱敏原因，不回显完整敏感路径） */
+  readonly onBlocked?: (reason: string) => void;
+}
 
 /**
  * 内联的上限。为什么是 16MB 而不是 `send_media` 的 200MB：
@@ -264,33 +303,219 @@ const LOCAL_PATH_HINT = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/u;
  */
 export const ONEBOT_LOCAL_INLINE_MAX_BYTES = 16 * 1024 * 1024;
 
+function resolveRealSync(path: string): string {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(path) : realpathSync(path);
+}
+
+function isSensitiveMediaBasename(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (lower === '') return true;
+  if (SENSITIVE_MEDIA_BASENAMES.has(lower)) return true;
+  if (lower.startsWith('.env.')) return true;
+  return SENSITIVE_MEDIA_SUFFIX_RE.test(lower);
+}
+
+function isUncOrUnsafeRawPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (trimmed === '') return '路径为空';
+  if (trimmed.includes('\0')) return '路径含空字节';
+  if (UNC_OR_DEVICE_PREFIX_RE.test(trimmed)) return '禁止 UNC / 设备 / file: URI 路径';
+  if (DRIVE_RELATIVE_PATH_RE.test(trimmed)) return '禁止 Windows 盘符相对路径';
+  const segments = trimmed.split(/[\\/]+/u).filter((seg) => seg !== '');
+  for (const seg of segments) {
+    if (WINDOWS_RESERVED_SEGMENT_RE.test(seg)) return '禁止 Windows 保留设备名';
+  }
+  return null;
+}
+
+function isSafeAudioBytes(bytes: Buffer): boolean {
+  if (bytes.length < 4) return false;
+  // OGG
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) return true;
+  // FLAC
+  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) return true;
+  // WAV (RIFF....WAVE)
+  if (
+    bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45
+  ) return true;
+  // MP3 (ID3 tag or strict MPEG Layer III frame sync; explicitly rejects UTF-16LE BOM 0xFF 0xFE)
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return true;
+  if (
+    bytes[0] === 0xff
+    && (bytes[1] ?? 0) !== 0xfe
+    && ((bytes[1] ?? 0) & 0xe0) === 0xe0
+    && ((bytes[1] ?? 0) & 0x18) !== 0x08
+    && ((bytes[1] ?? 0) & 0x06) === 0x02
+    && ((bytes[2] ?? 0) & 0xf0) !== 0xf0
+    && ((bytes[2] ?? 0) & 0x0c) !== 0x0c
+  ) return true;
+  // AMR (#!AMR)
+  if (bytes.length >= 5 && bytes.subarray(0, 5).toString('ascii') === '#!AMR') return true;
+  // SILK (\x02#!SILK or #!SILK)
+  if (bytes.length >= 7 && (bytes.subarray(0, 6).toString('ascii') === '#!SILK' || bytes.subarray(1, 7).toString('ascii') === '#!SILK')) return true;
+  // M4A / MP4 (....ftyp)
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') return true;
+  return false;
+}
+
+function isSafeVideoBytes(bytes: Buffer): boolean {
+  if (bytes.length < 12) return false;
+  // MP4 / MOV (....ftyp)
+  if (bytes.subarray(4, 8).toString('ascii') === 'ftyp') return true;
+  // WebM / MKV (EBML)
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return true;
+  // AVI (RIFF....AVI )
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x41 && bytes[9] === 0x56 && bytes[10] === 0x49 && bytes[11] === 0x20
+  ) return true;
+  // FLV
+  if (bytes[0] === 0x46 && bytes[1] === 0x4c && bytes[2] === 0x56 && bytes[3] === 0x01) return true;
+  // OGG
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) return true;
+  return false;
+}
+
+function isAllowedMediaBytes(cqType: string, bytes: Buffer): boolean {
+  switch (cqType.toLowerCase()) {
+    case 'image':
+      return sniffImageMediaType(bytes) !== null;
+    case 'record':
+      return isSafeAudioBytes(bytes);
+    case 'video':
+      return isSafeVideoBytes(bytes);
+    default:
+      return false;
+  }
+}
+
+function hasSymlinkAlongRelativePath(rootReal: string, relPath: string): boolean {
+  const parts = relPath.split(sep).filter((part) => part !== '' && part !== '.');
+  let cursor = rootReal;
+  for (const part of parts) {
+    cursor = resolve(cursor, part);
+    try {
+      if (lstatSync(cursor).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * 把 CQ 码里指向**本机文件**的媒体就地换成 `base64://`。
+ * 校验 CQ 本机路径是否严格落在 `allowedRoots` 白名单内，拦截 UNC、符号链接/联接点、
+ * 跨盘符穿越、`protectedPaths` 及敏感配置文件。
+ */
+function resolveSafeLocalMediaPath(
+  rawPath: string,
+  options: InlineLocalCqMediaOptions,
+): { ok: true; realPath: string } | { ok: false; reason: string } {
+  const rawErr = isUncOrUnsafeRawPath(rawPath);
+  if (rawErr !== null) return { ok: false, reason: rawErr };
+
+  const allowedRoots = options.allowedRoots ?? [];
+  if (allowedRoots.length === 0) {
+    return { ok: false, reason: '未配置允许的媒体根目录白名单（fail-closed）' };
+  }
+
+  const rejectSymlinks = options.rejectSymlinks !== false;
+  const resolvedInput = resolve(rawPath.trim());
+  if (isSensitiveMediaBasename(basename(resolvedInput))) {
+    return { ok: false, reason: '命中敏感文件名黑名单' };
+  }
+
+  // 先检查输入路径本身是否为符号链接，避免跟随链出边界
+  try {
+    const linkInfo = lstatSync(resolvedInput);
+    if (rejectSymlinks && linkInfo.isSymbolicLink()) {
+      return { ok: false, reason: '禁止通过符号链接外发本地媒体' };
+    }
+  } catch {
+    return { ok: false, reason: '文件不存在或无法访问' };
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = resolveRealSync(resolvedInput);
+  } catch {
+    return { ok: false, reason: '无法解析目标真实路径' };
+  }
+  if (isSensitiveMediaBasename(basename(realTarget))) {
+    return { ok: false, reason: '真实目标命中敏感文件名黑名单' };
+  }
+
+  // 受保护路径双态展开（字面 resolve + realpath 展开），命中即硬拒
+  const protectedExpanded: string[] = [];
+  for (const pp of options.protectedPaths ?? []) {
+    if (typeof pp !== 'string' || pp.trim() === '') continue;
+    protectedExpanded.push(resolve(pp));
+    protectedExpanded.push(expandRealPath(pp));
+  }
+  if (
+    protectedExpanded.length > 0
+    && (insideAny(protectedExpanded, realTarget) || insideAny(protectedExpanded, resolvedInput))
+  ) {
+    return { ok: false, reason: '目标命中受保护路径（protectedPaths）' };
+  }
+
+  // 强制目录白名单 + realpathSync 校验
+  let matchedRoot = false;
+  for (const root of allowedRoots) {
+    if (typeof root !== 'string' || root.trim() === '') continue;
+    let realRoot: string;
+    try {
+      realRoot = resolveRealSync(resolve(root));
+    } catch {
+      continue;
+    }
+    const rel = relative(realRoot, realTarget);
+    if (rel === '' || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) continue;
+    if (!isInside(realRoot, realTarget)) continue;
+
+    if (rejectSymlinks) {
+      const lexRoot = resolve(root);
+      const lexRel = relative(lexRoot, resolvedInput);
+      if (lexRel !== '' && !isAbsolute(lexRel) && lexRel !== '..' && !lexRel.startsWith(`..${sep}`)) {
+        if (comparisonKey(resolve(realRoot, lexRel)) !== comparisonKey(realTarget)) {
+          return { ok: false, reason: '禁止经目录符号链接/联接点读取本地媒体' };
+        }
+        if (hasSymlinkAlongRelativePath(realRoot, lexRel)) {
+          return { ok: false, reason: '路径中包含符号链接或重解析点' };
+        }
+      } else if (hasSymlinkAlongRelativePath(realRoot, rel)) {
+        return { ok: false, reason: '路径中包含符号链接或重解析点' };
+      }
+    }
+    matchedRoot = true;
+    break;
+  }
+
+  if (!matchedRoot) {
+    return { ok: false, reason: '本地路径不在允许的媒体目录白名单内' };
+  }
+  return { ok: true, realPath: realTarget };
+}
+
+/**
+ * 把 CQ 码里指向**受控白名单本机文件**的媒体就地换成 `base64://`。
  *
- * ## 为什么非做不可（2026-11-03 现场）
+ * ## 安全边界（fail-closed）
  *
- * 协议端（NapCat）跑在**另一台机器**上（`ws://100.68.92.32:3001`），它 stat 的是它自己的盘。
- * 于是本地表情包写成 `[CQ:image,file=C:\…\x.png]` 必然失败，日志原话：
- *
- * ```
- *   OneBot send_private_msg 失败：retcode=100 ENOENT: no such file or directory, stat '1.jpg'
- * ```
- *
- * 而 `send_media` 早就能发本地图——它走 `media.data` → `base64://`（见 `oneBotMediaCall`）。
- * 这里把同一条出口补给文本里的 CQ：**读完转 base64 再交给协议端**，她就不必为了
- * 发一张贴纸去记"发言和发图是两套工具"。
- *
- * ## 边界（都按"改不了就一个字不动"处理）
- *
- * • 不是 image/record/video 的 CQ、没有 `file=` 的、取值不像路径的 → 原样返回；
- * • 文件不存在 / 不是普通文件 / 空文件 / 超过 {@link ONEBOT_LOCAL_INLINE_MAX_BYTES} → 原样返回
- *   （让协议端按它自己的规矩报错，不在这一层编造结果）；
- * • 已经是 `base64://` 或 http 地址的 → 不认路径前缀，自动跳过；
- * • 一条消息里多个 CQ 码各自判断，互不影响。
+ * • 不是 image/record/video 的 CQ、没有 `file=` 的、取值不是本机/UNC 路径的（如 `http://`、`base64://`、协议端缓存键）→ 原样返回；
+ * • 任何本机/UNC/`file:` 路径必须同时满足：
+ *   1. 非 UNC / 非设备名 / 非空字节；
+ *   2. 经 `realpathSync` 展开后严格落在 `options.allowedRoots` 白名单内（默认空即全拒）；
+ *   3. 不含符号链接/目录联接点，且不命中 `options.protectedPaths` 与敏感文件名黑名单；
+ *   4. 文件大小在 `(0, maxBytes]` 内且字节头魔数符合对应媒体类型；
+ * • 凡安全校验拒绝或读取失败的本机/UNC 路径，**绝不原样保留原始路径发往远端协议端**（直接剥离该危险 CQ 码，防触发远端本机读盘或 SMB NTLM 外连）。
  */
 export async function inlineLocalCqMedia(
   text: string,
   maxBytes: number = ONEBOT_LOCAL_INLINE_MAX_BYTES,
+  options: InlineLocalCqMediaOptions = {},
 ): Promise<string> {
   if (!text.includes('[CQ:')) return text;
   const pattern = new RegExp(CQ_CODE_PATTERN_SOURCE, 'gu');
@@ -300,7 +525,7 @@ export async function inlineLocalCqMedia(
     const index = match.index ?? 0;
     out += text.slice(cursor, index);
     cursor = index + match[0].length;
-    const inlined = await inlineOneCqCode(match[1] ?? '', match[2] ?? '', maxBytes);
+    const inlined = await inlineOneCqCode(match[1] ?? '', match[2] ?? '', maxBytes, options);
     out += inlined === null ? match[0] : inlined;
   }
   out += text.slice(cursor);
@@ -308,15 +533,19 @@ export async function inlineLocalCqMedia(
 }
 
 /**
- * 单个 CQ 码的内联。返回 `null` 表示"这个码不用改"——调用方据此保留原文，
- * 这样多一个字节的差异都不会被引进来。
+ * 单个 CQ 码的内联：
+ * - 返回 `null`：非本机路径（如 http/base64/缓存键），调用方保留原文；
+ * - 返回 `''`：检测到本机/UNC 路径但安全校验拒绝或读取失败，剥离该 CQ 码以防外泄路径/触发远端 SMB；
+ * - 返回替换后的 `[CQ:...]`：已安全转为 `base64://`。
  */
 async function inlineOneCqCode(
   type: string,
   rawParams: string,
   maxBytes: number,
+  options: InlineLocalCqMediaOptions,
 ): Promise<string | null> {
-  if (!CQ_MEDIA_TYPES.has(type.toLowerCase())) return null;
+  const loweredType = type.toLowerCase();
+  if (!CQ_MEDIA_TYPES.has(loweredType)) return null;
   const params = rawParams.replace(/^,/u, '');
   if (params === '') return null;
   const rebuilt: string[] = [];
@@ -333,39 +562,46 @@ async function inlineOneCqCode(
       rebuilt.push(pair);
       continue;
     }
-    const bytes = await readLocalMedia(value, maxBytes);
+    const bytes = await readLocalMedia(loweredType, value, maxBytes, options);
     if (bytes === null) {
-      rebuilt.push(pair);
-      continue;
+      // 安全拒绝或无法安全内联：绝不将原始本机/UNC 路径发往协议端
+      return '';
     }
     rebuilt.push(`file=base64://${bytes.toString('base64')}`);
     touched = true;
   }
   if (!touched) return null;
-  /**
-   * 从本机文件内联出来的**图片**，默认按**表情包**发（`sub_type=1`，用户 2026-11-03 口径
-   * 「speak 的表情包要按表情包标签发出」）。
-   *
-   * 为什么判据是"本地文件"而不是"她自己说是表情包"：这条通道上**能走到内联这一步的图片，
-   * 本来就是她手里的文件**（表情包图库、截图）；协议端缓存键与 http 地址一律不进这里
-   * （上面 `LOCAL_PATH_HINT` 已经筛过）。QQ 收到 `sub_type=1` 才按表情包渲染，
-   * 否则同一张图会摆成一张带边框的普通图片。
-   *
-   * **显式写的 `sub_type` 一律优先**：她要发截图/照片时写 `sub_type=0` 就照办，
-   * 框架不替她推翻已经写下来的东西。
-   */
-  if (type.toLowerCase() === 'image' && !rebuilt.some((pair) => /^sub_type\s*=/u.test(pair))) {
+  if (loweredType === 'image' && !rebuilt.some((pair) => /^sub_type\s*=/u.test(pair))) {
     rebuilt.push('sub_type=1');
   }
   return `[CQ:${type},${rebuilt.join(',')}]`;
 }
 
-/** 读本机媒体；任何一步不合条件就 `null`（判据全在上面那个函数的注释里）。 */
-async function readLocalMedia(path: string, maxBytes: number): Promise<Buffer | null> {
+/** 受控读取本机媒体：强制白名单 + realpathSync + 防 UNC/symlink/protectedPaths + 魔数校验 */
+async function readLocalMedia(
+  cqType: string,
+  rawPath: string,
+  maxBytes: number,
+  options: InlineLocalCqMediaOptions,
+): Promise<Buffer | null> {
+  const verdict = resolveSafeLocalMediaPath(rawPath, options);
+  if (!verdict.ok) {
+    options.onBlocked?.(`[OneBot] 已拦截非法本地 CQ 媒体路径：${verdict.reason}`);
+    return null;
+  }
   try {
-    const info = await stat(path);
-    if (!info.isFile() || info.size === 0 || info.size > maxBytes) return null;
-    return await readFile(path);
+    const info = await stat(verdict.realPath);
+    if (!info.isFile() || info.size === 0 || info.size > maxBytes) {
+      options.onBlocked?.('[OneBot] 已拦截非法本地 CQ 媒体：非常规文件或体积越界');
+      return null;
+    }
+    const bytes = await readFile(verdict.realPath);
+    if (bytes.length === 0 || bytes.length > maxBytes) return null;
+    if (!isAllowedMediaBytes(cqType, bytes)) {
+      options.onBlocked?.(`[OneBot] 已拦截非法本地 CQ 媒体：内容魔数与 ${cqType} 类型不符`);
+      return null;
+    }
+    return bytes;
   } catch {
     return null;
   }
@@ -510,6 +746,17 @@ export function replyIdOf(segments: readonly OneBotSegment[]): string {
   return '';
 }
 
+/** 提取消息段里的合并转发 id（去重、保序） */
+export function forwardIdsOf(segments: readonly OneBotSegment[]): string[] {
+  const out: string[] = [];
+  for (const segment of segments) {
+    if (segment.type.toLowerCase() !== 'forward') continue;
+    const id = (segment.data['id'] ?? segment.data['resid'] ?? '').trim();
+    if (id !== '' && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 // ──────────────────────────────── 事件 → channel/notice ────────────────────────────────
 
 /**
@@ -526,8 +773,10 @@ export function replyIdOf(segments: readonly OneBotSegment[]): string {
  * OneBot 11 的 notice 里，**同名的 `user_id` 在不同类别里指的可能是不同的人**：
  *   • `group_ban`：`user_id` = **被禁言的人**，`operator_id` = 谁禁的（协议端可能不给）；
  *   • `group_admin` / `group_increase` / `group_decrease` / `group_recall`：`user_id` = **当事人**，
- *     `operator_id` = 操作者（撤回那条里"管理员撤别人的话"就靠这两个不同判出来）。
- * 所以这里把两者分开成 `targetId` / `actorId`：渲染时"谁被禁"与"谁禁的"是两个人。
+ *     `operator_id` = 操作者（撤回那条里"管理员撤别人的话"就靠这两个不同判出来）；
+ *   • `notify` + `sub_type='poke'`：`user_id` = **戳人的人（发起者）**，`target_id` = **被戳的人**
+ *     （没有 `operator_id`；若按默认把 `user_id` 当 targetId，会把"A 戳我"渲染成"某人 戳了戳 A"）。
+ * 所以这里把两者分开成 `targetId` / `actorId`：渲染时"谁操作"与"谁被操作"是两个人。
  *
  * `duration` 是**秒**（OneBot 的 `set_group_ban` 就是秒）；`0` 是有效的协议值
  * （全员禁言那一路），所以判"有没有给"只能用 `undefined`，不许用真假。
@@ -539,34 +788,62 @@ export function noticeDataOf(
   event: Record<string, unknown>,
   context: { selfId?: string; channelName?: string } = {},
 ): ChannelNoticeData | null {
-  const noticeType = readString(event, 'notice_type');
+  const postType = readString(event, 'post_type');
+  const rawNoticeType = readString(event, 'notice_type');
+  const requestType = readString(event, 'request_type');
+  const noticeType = rawNoticeType !== ''
+    ? rawNoticeType
+    : (postType === 'request' && requestType !== '' ? 'request' : '');
   if (noticeType === '') return null;
   const channel = context.channelName ?? ONEBOT_CHANNEL_NAME;
   const subType = readString(event, 'sub_type');
-  // 除了 group_* 那几种，其余都是"谁跟谁之间的事"：friend_recall / friend_add / notify
-  const feedId = readScalar(event, 'friend_id') || readScalar(event, 'user_id');
+  const selfId = readScalar(event, 'self_id') || (context.selfId ?? '');
+  // `request` 那一类的主键是 `request_type`（friend / group），子类另有 `sub_type`；
+  // 两条都留着容易串，所以统一进 `subType`，`noticeType` 保留协议原样 `request`。
+  const isRequest = noticeType === 'request';
+  const effectiveSub = isRequest ? requestType : subType;
+  if (isRequest && effectiveSub === '') return null;
+  const isPoke = noticeType === 'notify' && effectiveSub === 'poke';
+
   const groupId = readScalar(event, 'group_id');
+  const friendId = readScalar(event, 'friend_id');
+  const userId = readScalar(event, 'user_id');
+  const rawTargetId = readScalar(event, 'target_id');
+  // 除了 group_* 那几种，其余都是"谁跟谁之间的事"：friend_recall / friend_add / notify / request(friend)
+  // 私聊 notify/poke 若协议端回传「机器人自己戳对方」（user_id === selfId 且无 friend_id），
+  // 会话归属对方 target_id，避免错误归到机器人自身。
+  const feedId = friendId || (
+    isPoke && selfId !== '' && userId === selfId && rawTargetId !== ''
+      ? rawTargetId
+      : userId
+  );
   const chatType: ChannelNoticeData['chatType'] = groupId === '' ? 'c2c' : 'group';
   const chatId = groupId !== '' ? groupId : feedId;
   // 定位不到会话的动静**归不到任何一屏**（read_channel 是按会话读的）⇒ 丢掉，不落一条孤儿事件
   if (chatId === '') return null;
 
-  const selfId = readScalar(event, 'self_id') || (context.selfId ?? '');
-  // `request` 那一类的主键是 `request_type`（friend / group），子类另有 `sub_type`；
-  // 两条都留着容易串，所以统一进 `subType`，`noticeType` 保留协议原样 `request`。
-  const effectiveSub = noticeType === 'request' ? readString(event, 'request_type') : subType;
-
   const duration = readNumber(event, 'duration');
   /**
    * `notice` 里**只有 id、没有昵称**（OneBot 标准语义）⇒ 名字靠既有真源现查（渲染那一步）。
    * 这里把平台原样给的字符串**照收不误**，一个字都不改：`detail` 是渲染层唯一能拿到
-   * "平台到底说了什么"的地方（比如改名片那条的 `card_new`）。
+   * "平台到底说了什么"的地方（比如改名片那条的 `card_new`、好友/加群申请的 `flag` / `comment`）。
    */
   const detail: Record<string, string> = {};
   for (const key of NOTICE_DETAIL_KEYS) {
-    const value = readString(event, key);
+    // `target_id` / `flag` 在 OneBot 11 里可能是数字，必须走 `readScalar` 才不会被 `readString` 吃掉
+    const value = (key === 'target_id' || key === 'flag') ? readScalar(event, key) : readString(event, key);
     if (value !== '') detail[key] = value;
   }
+  if (isRequest && subType !== '') {
+    detail['sub_type'] = subType;
+  }
+
+  const actorId = (isPoke || isRequest)
+    ? (readScalar(event, 'operator_id') || userId)
+    : readScalar(event, 'operator_id');
+  const targetId = isPoke
+    ? rawTargetId
+    : userId;
 
   return {
     channel,
@@ -575,13 +852,13 @@ export function noticeDataOf(
     noticeType,
     ...(effectiveSub === '' ? {} : { subType: effectiveSub }),
     ...(selfId === '' ? {} : { selfId }),
-    ...(readScalar(event, 'operator_id') === '' ? {} : { actorId: readScalar(event, 'operator_id') }),
+    ...(actorId === '' ? {} : { actorId }),
     /**
      * 当事人。**大多数类别里是 `user_id`**（被禁言/被设管理员/入群的人）；
-     * 例外是 `group_upload`——那一条里 `user_id` 是**上传的人**（没有单独的 operator），
-     * 所以它同时当 actor 用（渲染那边就按"某人 上传了群文件"写，不另编一个字段）。
+     * 例外：① `group_upload` 里 `user_id` 是上传的人（渲染那边兜住）；
+     * ② `notify/poke` 里 `user_id` 是戳人的人、`target_id` 才是被戳的人（见上）。
      */
-    ...(readScalar(event, 'user_id') === '' ? {} : { targetId: readScalar(event, 'user_id') }),
+    ...(targetId === '' ? {} : { targetId }),
     ...(duration === null ? {} : { durationSec: duration }),
     ...(readScalar(event, 'message_id') === '' ? {} : { messageId: readScalar(event, 'message_id') }),
     ...(groupId === '' ? {} : { groupId }),
@@ -595,7 +872,7 @@ export function noticeDataOf(
  * 为什么不通通收下：`detail` 会随事件落盘、每次 `read_channel` 翻到都要读。
  * 把整个 notice 抄进去既没有判据价值，也把协议端的自由发挥带进了我们的日志。
  */
-const NOTICE_DETAIL_KEYS = ['card_new', 'card_old', 'honor_type', 'file_name', 'target_id'] as const;
+const NOTICE_DETAIL_KEYS = ['card_new', 'card_old', 'honor_type', 'file_name', 'target_id', 'action', 'suffix', 'flag', 'comment'] as const;
 
 // ──────────────────────────────── 事件 → wake/channel ────────────────────────────────
 
@@ -638,7 +915,15 @@ export function mapEventToWakeChannel(
   const segments = toSegments(event['message']);
   const rawMessage = readString(event, 'raw_message');
   const fromRaw = rawMessage === '' ? '' : stripCqCodes(rawMessage).trim();
-  const body = fromRaw !== '' ? fromRaw : textOfSegments(segments).trim();
+  const baseBody = fromRaw !== '' ? fromRaw : textOfSegments(segments).trim();
+  const forwardIds = forwardIdsOf(segments);
+  let body = baseBody;
+  for (const fid of forwardIds) {
+    const marker = `[合并转发 #${fid}]`;
+    if (!body.includes(marker)) {
+      body = body === '' ? marker : `${body}\n${marker}`;
+    }
+  }
   const attachments = attachmentsOf(segments);
   const channelName = context.channelName ?? ONEBOT_CHANNEL_NAME;
 
@@ -1434,11 +1719,13 @@ export class OneBotClient {
        *
        * 日志照旧写（那是"协议端到底推没推"的凭据），只是从"只写日志"变成"写日志 + 落事件"。
        */
-      const notice = postType === 'notice' ? noticeDataOf(payload, { selfId: this.selfId, channelName: this.options.channelName ?? ONEBOT_CHANNEL_NAME }) : null;
+      const notice = (postType === 'notice' || postType === 'request')
+        ? noticeDataOf(payload, { selfId: this.selfId, channelName: this.options.channelName ?? ONEBOT_CHANNEL_NAME })
+        : null;
       if (notice !== null) {
         this.noticeCount += 1;
         this.options.onNotice?.(notice);
-        this.log.info(`[OneBot] 收到分发：notice · ${notice.noticeType}${notice.subType === undefined ? '' : `/${notice.subType}`}（已落 channel/notice）`);
+        this.log.info(`[OneBot] 收到分发：${postType} · ${notice.noticeType}${notice.subType === undefined ? '' : `/${notice.subType}`}（已落 channel/notice）`);
         return;
       }
       this.log.info(`[OneBot] 收到分发：${what}${id === '' ? '' : ` · ${id.slice(0, 12)}`}（不是消息事件，已忽略）`);
@@ -1563,6 +1850,10 @@ export interface OneBotChannelOptions {
    * 装配之后也能改（宿主在两个通道上写 `onMessage` 就是这么做的）。两个入口都通到同一格。
    */
   onNotice?: (data: ChannelNoticeData) => void;
+  /** 允许经 CQ 文本内联外发的本机媒体根目录白名单（未给或为空时 fail-closed） */
+  allowedMediaRoots?: readonly string[];
+  /** 受保护路径清单（严禁经 CQ 内联读取外发） */
+  protectedPaths?: readonly string[];
 }
 
 /** OneBot 通道：客户端 + 发送封装的组合，对系统只暴露 `ChannelAdapter` 形状 */
@@ -1579,6 +1870,8 @@ export class OneBotChannel implements ChannelAdapter {
 
   private readonly client: OneBotClient;
   private readonly log: OneBotLogger;
+  private readonly allowedMediaRoots: readonly string[];
+  private readonly protectedPaths: readonly string[];
   /** 观测计数：收到并已投递的通道消息条数 */
   private delivered = 0;
   /** 观测计数：落成 `channel/notice` 的群里动静条数 */
@@ -1615,23 +1908,16 @@ export class OneBotChannel implements ChannelAdapter {
   private wakeChain: Promise<void> = Promise.resolve();
 
   /**
-   * 被引用消息的图片 url 缓存（`message_id` → 图片地址）。
-   *
-   * 为什么必须缓存：同一条被连续引用时（"你描述这张"→"再说说"），没缓存就每条都去
-   * `get_msg` 一次。**空结果也缓存**（那条本来就没有图），否则每次都要白跑一趟。
+   * 入站上下文补全器（引用发送者/摘要/图 + 合并转发展开，见 `onebot-hydrate.ts`）。
    */
-  private readonly quotedMediaCache = new Map<string, Array<{ url: string; isSticker: boolean }>>();
+  private readonly hydrator: OneBotHydrator;
   /** 发出去的消息 id 记多少条（窗口） */
   private static readonly SENT_ID_WINDOW = 512;
 
-  /**
-   * 被引用图片的缓存窗口：够覆盖"连续追问同一张"的节奏（"你描述这张"→"再说说"），
-   * 又不是一张无界表。
-   */
-  private static readonly QUOTED_MEDIA_WINDOW = 32;
-
   constructor(options: OneBotChannelOptions) {
     this.log = options.log ?? SILENT_LOG;
+    this.allowedMediaRoots = options.allowedMediaRoots ?? [];
+    this.protectedPaths = options.protectedPaths ?? [];
     this.client = new OneBotClient({
       wsUrl: options.wsUrl,
       ...(options.accessToken === undefined ? {} : { accessToken: options.accessToken }),
@@ -1663,14 +1949,13 @@ export class OneBotChannel implements ChannelAdapter {
         // **静默假活**（进程活着、端口在听、心跳照发，但下游一条事件都收不到），
         // 链路层看不见它，而"多久没消息"这个事实看得见。
         this.lastEventAtMs = Date.now();
-        // 补图之后才交给宿主（顺序与理由见 `wakeChain` 的注释）。补图失败不拦投递：
-        // 少一张图，不能让这条消息消失。
+        // 统一在串行 wakeChain 中补全引用上下文/图片与合并转发；超时/失败绝不阻塞投递。
         this.wakeChain = this.wakeChain
           .then(async () => {
             try {
-              await this.attachQuotedImages(data);
+              await this.hydrator.hydrate(data);
             } catch (error: unknown) {
-              this.log.warn(`[OneBot] 引用补图失败（这条照常投递）：${error instanceof Error ? error.message : String(error)}`);
+              this.log.warn(`[OneBot] 入站上下文补全失败（这条照常投递）：${error instanceof Error ? error.message : String(error)}`);
             }
             options.onWake?.(data);
             this.onMessage?.(data);
@@ -1681,82 +1966,10 @@ export class OneBotChannel implements ChannelAdapter {
           });
       },
     });
-  }
-
-  /**
-   * 把**被引用那条**里的图片挂到这条唤醒上（2026-11-03，用户裁决的方案 B）。
-   *
-   * ## 为什么非做不可
-   *
-   * 私聊实测（`sid=onebot:c2c:3652971137`，20:24）：她发了一张贴纸 + "这个Niko团子总行了吧"，
-   * 用户引用它说"你描述这张"。她看到的前缀逐字是 `[引用 #1447665289]` —— **只有 id**。
-   * 她确实去查了（`get_msg`），拿回来的却是：
-   *
-   * ```
-   *   [{ type:'image', data:{ url:'https://multimedia.nt.qq.com.cn/…' } }, { type:'text', … }]
-   * ```
-   *
-   * 一个**地址**，不是画面。于是她只能猜，猜成了"戴帽围蓝围巾"——那句话跟图毫无关系。
-   *
-   * 群里新发的消息，图会被下载、转述、摆到她眼前；**引用这条路上的图不经过流水线**，
-   * 这是两个入口的差别，不是她能力的问题。这里把差别抹掉：引用里的图当成这条消息的附件，
-   * 于是预取、转述、渲染三处**一处都不用改**（它们本来就按 `attachments` 走）。
-   *
-   * ## 边界
-   *
-   * • 文本里没有 `[引用 #…]`、或 id 取不回来、或那条本来没图 → 一条附件都不加；
-   * • 已经在 attachments 里同一地址的图不重复挂（她引用自己刚发的那张时）；
-   * • `get_msg` 失败**不影响投递**——少一张图，不能让这条消息消失。
-   */
-  private async attachQuotedImages(data: WakeChannel['data']): Promise<void> {
-    const matched = /\[引用 #([^\]\s]+)\]/u.exec(data.text ?? '');
-    const id = matched?.[1] ?? '';
-    if (id === '') return;
-    let entries = this.quotedMediaCache.get(id);
-    if (entries === undefined) {
-      entries = await this.fetchQuotedImagesOf(id);
-      this.quotedMediaCache.set(id, entries);
-      if (this.quotedMediaCache.size > OneBotChannel.QUOTED_MEDIA_WINDOW) {
-        const oldest = this.quotedMediaCache.keys().next().value;
-        if (oldest !== undefined) this.quotedMediaCache.delete(oldest);
-      }
-    }
-    if (entries.length === 0) return;
-    const existing = data.attachments ?? [];
-    const known = new Set(existing.map((attachment) => attachment.url ?? ''));
-    const extra = entries
-      .filter((entry) => !known.has(entry.url))
-      .map((entry) => ({
-        type: 'image',
-        url: entry.url,
-        ...(entry.isSticker ? { isSticker: true } : {}),
-      }));
-    if (extra.length === 0) return;
-    data.attachments = [...existing, ...extra];
-  }
-
-  private async fetchQuotedImagesOf(id: string): Promise<Array<{ url: string; isSticker: boolean }>> {
-    const numeric = Number(id);
-    const result = await this.client.call('get_msg', {
-      message_id: Number.isFinite(numeric) ? numeric : id,
+    this.hydrator = new OneBotHydrator({
+      callAction: (action, params) => this.client.call(action, params),
+      log: this.log,
     });
-    if (!result.ok) {
-      this.log.info(`[OneBot] 引用的那条取不回来（message_id=${id}）：${result.reason}`);
-      return [];
-    }
-    const out: Array<{ url: string; isSticker: boolean }> = [];
-    for (const segment of toSegments(result.data?.['message'])) {
-      const segType = segment.type.toLowerCase();
-      if (segType === 'mface' || segType === 'marketface') {
-        const storeUrl = resolveStoreEmojiUrl(segment.data);
-        if (storeUrl !== '') out.push({ url: storeUrl, isSticker: true });
-        continue;
-      }
-      if (segType !== 'image') continue;
-      const url = segment.data['url'] ?? '';
-      if (url !== '') out.push({ url, isSticker: isOneBotStickerSegment(segment) });
-    }
-    return out;
   }
 
   /**
@@ -1831,9 +2044,13 @@ export class OneBotChannel implements ChannelAdapter {
     options: SendTextOptions = {},
   ): Promise<SendOutcome> {
     // OneBot 没有被动回复窗口：`msgId`（回哪一条）与 `msgSeq`（同一 msg_id 的第几次）
-    // 在本通道下都没有语义，而"引用回复"是另一个可选参数（本适配器不代劳，与她写 CQ 码同一口径）。
+    // 在本通道下都没有语义；引用回复走独立的 `options.replyTo`。
     void options.msgId;
     void options.msgSeq;
+    const rawReplyTo = typeof options.replyTo === 'string' ? options.replyTo.trim() : '';
+    if (rawReplyTo !== '' && !ONEBOT_REPLY_TO_RE.test(rawReplyTo)) {
+      return { ok: false, reason: `非法 replyTo 消息 id：${rawReplyTo.slice(0, 32)}`, passive: false };
+    }
     const raw: string = chatType;
     const isGroup = raw === 'group-at' || raw === 'group';
     if (!isGroup && raw !== 'c2c') {
@@ -1846,7 +2063,14 @@ export class OneBotChannel implements ChannelAdapter {
     const normalizedText = text
       .replace(/<qqbot-at-user\s+id="([^"\s]+)"\s*\/?>/giu, '[CQ:at,qq=$1]')
       .replace(/<@!?(\d+)>/gu, '[CQ:at,qq=$1]');
-    const message = await inlineLocalCqMedia(normalizedText);
+    const inlined = await inlineLocalCqMedia(normalizedText, ONEBOT_LOCAL_INLINE_MAX_BYTES, {
+      allowedRoots: this.allowedMediaRoots,
+      protectedPaths: this.protectedPaths,
+      onBlocked: (reason) => { this.log.warn(reason); },
+    });
+    const message = rawReplyTo !== '' && !/^\s*\[CQ:reply,/iu.test(inlined)
+      ? `[CQ:reply,id=${rawReplyTo}]${inlined}`
+      : inlined;
     const params: Record<string, unknown> = isGroup
       ? { group_id: oneBotIdOf(chatId), message }
       : { user_id: oneBotIdOf(chatId), message };
@@ -2036,10 +2260,12 @@ export function parseReplyUrl(url: string): OneBotReplyUrlParse {
  * 与 `createChannelReplyPoster` 同形（同一个 `ReplyPoster` 形状、同样的超时竞速），
  * 差别只是"认哪张回投地址"——scheme 与通道名都取自本文件，所以这里不需要知道 QQ 通道存在。
  */
+export const ONEBOT_REPLY_TO_RE = /^[A-Za-z0-9_.:-]{1,128}$/u;
+
 export function createOneBotReplyPoster(
   channels: ReadonlyMap<string, ChannelAdapter>,
   options: { timeoutMs?: number } = {},
-): { post(target: { url: string; idempotencyKey: string }, text: string): Promise<{ ok: true; status: number; messageId?: string } | { ok: false; reason: string }> } {
+): { post(target: { url: string; idempotencyKey: string; msgId?: string; replyTo?: string }, text: string): Promise<{ ok: true; status: number; messageId?: string } | { ok: false; reason: string }> } {
   const timeoutMs = options.timeoutMs ?? DEFAULT_ONEBOT_ACTION_TIMEOUT_MS;
   return {
     async post(target, text) {
@@ -2051,7 +2277,12 @@ export function createOneBotReplyPoster(
       try {
         // 超时由调用方（工具超时预算）说了算：回投是"这一轮发言"的一部分
         const outcome = await Promise.race([
-          channel.sendText(parsed.chatType, parsed.chatId, text),
+          channel.sendText(
+            parsed.chatType,
+            parsed.chatId,
+            text,
+            target.replyTo === undefined ? {} : { replyTo: target.replyTo },
+          ),
           new Promise<never>((_resolve, reject) => {
             timerRef.handle = setTimeout(() => { reject(new Error(`回投超时（${timeoutMs}ms）`)); }, timeoutMs);
           }),

@@ -279,4 +279,83 @@ describe('通道消息分流 · 什么该叫她、什么只进信箱', () => {
     // 所以入站改 0 不会把同一 msg_id 的多次回复压成同一个 1（那条有 `qq-channel.test.ts` 的顺序用例钉着）。
     assert.equal(officialGroupAt('X').msgSeq, 0, '入站这一格就是"平台没给"的 0，不是"第一次回复"的 1');
   });
+
+  test('mentionsKeyword：剥离引用与合并转发块、保留后续发言、支持 NFKC 归一、空正文返回 false', () => {
+    const keywords = ['林芮', 'Irmia'];
+    const cases: Array<[string, string, readonly string[], boolean]> = [
+      ['官方引用块内含关键词不误唤醒', '[引用 @…0006 林芮你好] 大家早安', keywords, false],
+      ['连续多个头部引用块内含关键词不误唤醒', '[引用 #1 · 甲: 林芮] [引用 #2 · 乙: Irmia] 收到', keywords, false],
+      ['OneBot 引用块内含关键词不误唤醒', '[引用 #123 · 群友: 林芮] 确实如此', keywords, false],
+      ['开头未展开合并转发占位符内含关键词不误唤醒', '[合并转发 #abc 林芮发了图] 大家快看', keywords, false],
+      ['中间未展开合并转发占位符内含关键词不误唤醒，两端正文不误吞', '前一句 [合并转发 #abc 林芮] 后一句', keywords, false],
+      ['末尾未展开合并转发占位符内含关键词不误唤醒', '你看这个 [合并转发 #abc Irmia]', keywords, false],
+      [
+        '开头已展开合并转发块内含关键词不误唤醒，且后面普通正文不误唤醒',
+        [
+          '[合并转发 #f1（共2条）]',
+          '  - 群友A: 林芮在吗',
+          '    - 群友B: Irmia 看这个',
+          '…（已截断，完整内容可调 linre-onebot query_action get_forward_msg 查看）',
+          '哈哈哈哈笑死',
+        ].join('\n'),
+        keywords,
+        false,
+      ],
+      [
+        '开头已展开合并转发块之后说话人自身正文含关键词 → 正常唤醒',
+        [
+          '[合并转发 #f2（共1条）]',
+          '  - 群友A: 随便聊聊',
+          '林芮帮我看下这个',
+        ].join('\n'),
+        keywords,
+        true,
+      ],
+      [
+        '中间已展开合并转发块内含关键词不误唤醒，转发块后普通正文正常不触发',
+        [
+          '先说一句正事',
+          '[合并转发 #f3（共1条）]',
+          '  - 群友A: 林芮看这里',
+          '补充完事',
+        ].join('\n'),
+        keywords,
+        false,
+      ],
+      [
+        '中间已展开合并转发块之后说话人自身正文含关键词 → 正常唤醒',
+        [
+          '先说一句',
+          '[合并转发 #f4（共1条）]',
+          '  - 群友A: 聊天记录',
+          'Irmia 帮我查一下',
+        ].join('\n'),
+        keywords,
+        true,
+      ],
+      [
+        '末尾已展开合并转发块内含关键词不误唤醒',
+        [
+          '你们看看这段对话',
+          '[合并转发 #f5（共1条）]',
+          '  - 群友A: 林芮呢',
+        ].join('\n'),
+        keywords,
+        false,
+      ],
+      ['NFKC 全角与大小写归一（正文全角）', 'ＩＲＭＩＡ 在吗', ['irmia'], true],
+      ['NFKC 全角与大小写归一（关键词全角）', 'irmia 在吗', ['ＩＲＭＩＡ'], true],
+      ['仅含引用块导致剥离后正文为空 → false', '[引用 #1 · 甲: 林芮]   ', keywords, false],
+      [
+        '仅含已展开合并转发块导致剥离后正文为空 → false',
+        ['[合并转发 #f6（共1条）]', '  - 甲: 林芮'].join('\n'),
+        keywords,
+        false,
+      ],
+    ];
+
+    for (const [label, text, kw, expected] of cases) {
+      assert.equal(mentionsKeyword(text, kw), expected, label);
+    }
+  });
 });

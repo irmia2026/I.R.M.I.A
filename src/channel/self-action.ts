@@ -129,30 +129,17 @@ export function isChannelSelfActionData(value: unknown): value is ChannelSelfAct
 
 // ──────────────────────────────── 认识的写动作（覆盖清单的唯一出处） ────────────────────────────────
 
-/** 这个动作动的是**整个群**还是**群里某个人**（决定 `user_id` 那一格要不要取） */
+/** 这个动作动的是**整个群**还是**某个人**（决定 `user_id` 那一格要不要取） */
 type SelfActionScope = 'group' | 'user';
 
-/**
- * **记哪几件**——判据一句话：「改变了这个群（或它在群里的成员）的状态，且参数里带着 `group_id`」。
- *
- * 为什么是这 9 件（清单与理由，逐条）：
- *   · `set_group_whole_ban` / `set_group_ban` / `set_group_kick` / `set_group_admin` —— 改变群或成员在群里的状态；
- *   · `set_group_card` / `set_group_special_title` —— 改变成员在群里的展示与称谓（她看得见结果）；
- *   · `set_group_name` —— 改变整个群的状态，所有人可见；
- *   · `set_group_leave` —— 退群（这条最该有：换过门或重进之后回头看，那一行是唯一的痕迹）；
- *   · `set_group_sign` —— 群打卡（本机 server 的 `readOnly: false` 是它自己的原话，不替它降级）。
- *
- * **刻意不记的 4 件**（两条理由，都不是"忘了"）：
- *   · `delete_msg`：参数只有 `message_id`，**归不到会话**（`channel/message` 里能反查，
- *     但那要为此加一跳日志扫描——本批不做，登记为已知缺口）；
- *   · `set_group_add_request`：主键是一次性句柄 `flag`，**不含 `group_id`**，不猜它属于哪个群；
- *   · `send_like` / `set_friend_add_request`：不是群会话里的事（好友/单聊关系），
- *     摆进某个群那一屏就是噪音。
- *
- * **不认识的动作一律不记**（而不是记一条没有动作名的）：将来 server 加了新的 `set_group_*`，
- * 她就看不到那一行——那是**如实退化**，不是错。
- */
-const WRITE_ACTIONS: Readonly<Record<string, { scope: SelfActionScope; label: string }>> = {
+interface WriteActionSpec {
+  scope: SelfActionScope;
+  label: string;
+  /** 是否允许归属到私聊（c2c）；默认仅群聊 */
+  chatMode?: 'group-only' | 'c2c-only' | 'group-or-c2c';
+}
+
+const WRITE_ACTIONS: Readonly<Record<string, WriteActionSpec>> = {
   set_group_whole_ban: { scope: 'group', label: '全员禁言' },
   set_group_ban: { scope: 'user', label: '禁言' },
   set_group_kick: { scope: 'user', label: '踢出群聊' },
@@ -162,7 +149,84 @@ const WRITE_ACTIONS: Readonly<Record<string, { scope: SelfActionScope; label: st
   set_group_name: { scope: 'group', label: '改群名' },
   set_group_leave: { scope: 'group', label: '退群' },
   set_group_sign: { scope: 'group', label: '群打卡' },
+  send_poke: { scope: 'user', label: '戳一戳', chatMode: 'group-or-c2c' },
+  group_poke: { scope: 'user', label: '戳一戳', chatMode: 'group-only' },
+  friend_poke: { scope: 'user', label: '戳一戳', chatMode: 'c2c-only' },
 };
+
+/** 属于私聊作用域（无 group_id 时按 user_id 归到 onebot:c2c:<uid>）的 OneBot 动作集合 */
+const ONEBOT_C2C_ACTIONS = new Set([
+  'send_private_msg',
+  'friend_poke',
+  'send_poke',
+  'get_friend_msg_history',
+]);
+
+/** `extractOneBotActionTarget` 的解包结果（供 `self-action` 与 Presence 状态机共用） */
+export interface OneBotActionTarget {
+  /** 解包后的真实协议动作名（如 `send_poke` / `set_group_ban`） */
+  action: string;
+  /** 解包后的动作参数对象 */
+  params: Record<string, unknown>;
+  /** 推导出的目标会话形态（全局查询/无会话归属时为 null） */
+  chatType: 'group' | 'c2c' | null;
+  /** 目标会话 id（群号或用户 QQ 号；无会话归属时为空串） */
+  chatId: string;
+  /** 归一后的 `onebot:<chatType>:<chatId>`；无会话归属时为 null */
+  sid: string | null;
+}
+
+/**
+ * 解包 OneBot MCP 调用（同时兼容 `onebot11-mcp` 直调与 `linre-onebot` 的
+ * `invoke_action({ action, params })` / `query_action({ action, params })` 包装）。
+ *
+ * 供 `actionRecordOf` 与 Presence 状态机共用，避免两处各自维护一套解包与会话映射。
+ */
+export function extractOneBotActionTarget(tool: string, rawArgs: unknown): OneBotActionTarget | null {
+  const toolName = tool.trim();
+  if (toolName === '') return null;
+  const topArgs = asRecord(rawArgs);
+
+  let action: string;
+  let params: Record<string, unknown>;
+  if (toolName === 'invoke_action' || toolName === 'query_action') {
+    const innerAction = typeof topArgs['action'] === 'string' ? topArgs['action'].trim() : '';
+    if (innerAction === '') return null;
+    action = innerAction;
+    params = asRecord(topArgs['params']);
+  } else {
+    action = toolName;
+    params = topArgs;
+  }
+
+  const groupId = idText(params['group_id']);
+  const userId = idText(params['user_id']);
+  if (groupId !== '') {
+    return {
+      action,
+      params,
+      chatType: 'group',
+      chatId: groupId,
+      sid: normalizeSid(`onebot:group:${groupId}`),
+    };
+  }
+  if (userId !== '' && ONEBOT_C2C_ACTIONS.has(action)) {
+    return {
+      action,
+      params,
+      chatType: 'c2c',
+      chatId: userId,
+      sid: normalizeSid(`onebot:c2c:${userId}`),
+    };
+  }
+  return {
+    action,
+    params,
+    chatType: null,
+    chatId: '',
+    sid: null,
+  };
+}
 
 /**
  * 进 `params` 的那几格白名单（**闭合词表**，不是"看着办"）。
@@ -219,15 +283,39 @@ export function receiptOf(receipt: SelfActionReceipt): { receipt: 'ok' | 'failed
  * （调用方据此整条丢掉——宁可少一行，绝不编一行）。
  */
 export function actionRecordOf(receipt: SelfActionReceipt): ChannelSelfActionData | null {
-  const action = receipt.tool.trim();
+  const extracted = extractOneBotActionTarget(receipt.tool, receipt.args);
+  if (extracted === null) return null;
+  const { action, params: args } = extracted;
   const known = WRITE_ACTIONS[action];
   if (known === undefined) return null;
-  const args = asRecord(receipt.args);
+
   const groupId = idText(args['group_id']);
-  // 归不到会话 ⇒ 不记（用途就是"她翻某个会话时看到自己做过什么"，没有会话就没有那一屏）
-  if (groupId === '') return null;
+  const userId = idText(args['user_id']);
+  const chatMode = known.chatMode ?? 'group-only';
+  let chatType: 'group' | 'c2c';
+  let chatId: string;
+  if (chatMode === 'c2c-only') {
+    if (userId === '') return null;
+    chatType = 'c2c';
+    chatId = userId;
+  } else if (chatMode === 'group-or-c2c') {
+    if (groupId !== '') {
+      chatType = 'group';
+      chatId = groupId;
+    } else if (userId !== '') {
+      chatType = 'c2c';
+      chatId = userId;
+    } else {
+      return null;
+    }
+  } else {
+    if (groupId === '') return null;
+    chatType = 'group';
+    chatId = groupId;
+  }
+
   const channel = channelOfServer(receipt.server);
-  const target = known.scope === 'user' ? idText(args['user_id']) : '';
+  const target = known.scope === 'user' ? userId : '';
   const params: Record<string, string | number | boolean> = {};
   for (const key of PARAM_KEYS) {
     const value = args[key];
@@ -238,10 +326,9 @@ export function actionRecordOf(receipt: SelfActionReceipt): ChannelSelfActionDat
   const verdict = receiptOf(receipt);
   return {
     channel,
-    // 会话口径的形态（`group`）：与 `sidKindOf` 同源——这一条只可能是群里的动作（见上面那格注释）
-    chatType: 'group',
-    sid: normalizeSid(`${channel}:group:${groupId}`),
-    chatId: groupId,
+    chatType,
+    sid: normalizeSid(`${channel}:${chatType}:${chatId}`),
+    chatId,
     action,
     server: receipt.server,
     tool: receipt.tool,
@@ -258,11 +345,12 @@ export function actionRecordOf(receipt: SelfActionReceipt): ChannelSelfActionDat
  * MCP server 名 → 通道名（**推不出就给空串**，见下面那句）。
  *
  * 为什么不写死 `'onebot'`：通道名是会话簿与框头（`source=`）读的那一格，写死一个"看起来对"
- * 的值就是在数据里留一句假话。这台机器上的 server 叫 `onebot11-mcp`，认得出；
- * 换个名字或换台机器就**如实空着**——那一格只影响显示，不影响任何判据。
+ * 的值就是在数据里留一句假话。这台机器上的 server 叫 `onebot11-mcp` 或内置插件
+ * `linre-onebot__onebot`，认得出；换个名字或换台机器就**如实空着**。
  */
 export function channelOfServer(server: string): string {
   if (server.startsWith('onebot')) return 'onebot';
+  if (server === 'linre-onebot__onebot' || server.startsWith('linre-onebot__')) return 'onebot';
   return '';
 }
 
@@ -334,13 +422,13 @@ export function selfActionLineText(action: ChannelSelfActionData, nameOf: SelfAc
   return `[${parts.join(' · ')}]${tail}`;
 }
 
-/** 那个群怎么称呼（名字真源 → 查不到给锚；`chatType` 的标签借 sessions 那一份，不另写） */
+/** 那个会话怎么称呼（名字真源 → 查不到给锚；`chatType` 的标签借 sessions 那一份，不另写） */
 function whereOf(action: ChannelSelfActionData, nameOf: SelfActionNamer): string {
   const named = nameOf(action.sid)?.trim() ?? '';
   if (named !== '') return named;
   const id = action.sid.slice(action.sid.lastIndexOf(':') + 1);
   const tail = id.length <= 4 ? id.padStart(4, '0') : id.slice(-4);
-  const label = CHAT_TYPE_LABELS['group'] ?? '群聊';
+  const label = CHAT_TYPE_LABELS[action.chatType] ?? '群聊';
   return `一个${label}（…${tail}）`;
 }
 
@@ -389,6 +477,10 @@ function phraseOf(action: ChannelSelfActionData): { what: string; value: string;
       return { what: '退群', value: '', who };
     case 'set_group_sign':
       return { what: '群打卡', value: '', who };
+    case 'send_poke':
+    case 'group_poke':
+    case 'friend_poke':
+      return { what: '戳一戳', value: '', who };
     default:
       return null;
   }

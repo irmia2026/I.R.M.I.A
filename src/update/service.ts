@@ -467,6 +467,11 @@ export class UpdateService {
     this.generation++;
     this.inFlight = null;
     this.channel = channel;
+    // 更新检查关闭时只切换运行期通道，不清空已有落盘状态，也不发任何请求
+    if (!this.options.enabled) {
+      this.write(`[更新] 通道已切到 ${channel}（当前已关闭更新检查，未清空状态、未发请求）`);
+      return { performed: false, skipped: 'disabled', view: this.view() };
+    }
     this.state = {
       ...emptyUpdateState(),
       schema: UPDATE_STATE_SCHEMA,
@@ -478,7 +483,12 @@ export class UpdateService {
       this.write('[更新] 切通道后状态文件写不进去（本次切换只在内存里生效）');
     }
     this.write(`[更新] 通道已切到 ${channel}（节流状态已清空，立刻查一次）`);
-    return await this.checkNow({ manual: true });
+    const run = await this.checkNow({ manual: true });
+    // 若已起拍且未停，按新结果重排后台定时器，避免旧定时器提前打空或错位
+    if (this.started && !this.stopped) {
+      this.scheduleAfterCheck();
+    }
+    return run;
   }
 
   /** 真发一次请求（并发去重）。失败不会抛：`checkForUpdate` 的契约就是永不抛。 */

@@ -20,7 +20,7 @@ import { EventLog } from '../log/event-log.ts';
 import type {
   AppEvent, InputDeadLetter, InputRequeued, PendingInput, Projection, ToolResult, TurnEnd, WakeSource,
 } from '../log/types.js';
-import { applyEvent, finalizePressure, fold } from '../state/fold.ts';
+import { applyEvent, finalizePressure, fold, wakeSourceOf } from '../state/fold.ts';
 import { isCacheValid, loadProjectionCache, saveProjectionCache } from '../state/projection-cache.ts';
 import { foldFromSnapshot, loadLatestSnapshot } from '../state/snapshot.ts';
 import { TimerStore } from '../wake/timer-store.ts';
@@ -123,19 +123,6 @@ function wakeEventOrNull(log: EventLog, wakeSeq: number): AppEvent | null {
   const event = log.get(wakeSeq);
   if (event === null) return null;
   return WAKE_TYPES.has(event.type) ? event : null;
-}
-
-function wakeSourceOf(type: string | undefined): WakeSource {
-  switch (type) {
-    case 'wake/timer': return 'timer';
-    case 'wake/file': return 'file';
-    case 'wake/webhook': return 'webhook';
-    case 'wake/intention': return 'intention';
-    case 'wake/job': return 'job';
-    case 'wake/heartbeat': return 'heartbeat';
-    case 'wake/channel': return 'channel';
-    default: return 'manual';
-  }
 }
 
 // ──────────────────────────────── 主流程 ────────────────────────────────
@@ -564,7 +551,7 @@ function settleClaimedInputs(
 
     // 输入来源只认原 wake 事件；投影 pending 里已经没有它（认领即删）
     const wakeEvent = wakeEventOrNull(state.log, wakeSeq);
-    const source: WakeSource = wakeSourceOf(wakeEvent?.type);
+    const source: WakeSource = wakeEvent === null ? 'manual' : wakeSourceOf(wakeEvent.type);
     requeueSeqs.push(wakeSeq);
     requeueCounts.push(nextCount);
     requeueSources.push(source);

@@ -13,46 +13,103 @@
  * 本模块零外部依赖，只用 node: 标准库。
  */
 
-import { spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 
 /** 进程树终止的结果：给调用方判定用（`taskkill` 不可用时仍会尝试直接 kill） */
 export interface KillTreeOutcome {
   /** 是否走到过 `taskkill /T /F`（Windows 上才有） */
   usedTaskkill: boolean;
-  /** `taskkill` 的退出码；没跑过则为 null */
+  /** `taskkill` 的退出码；异步发起尚未结束或没跑过则为 null */
   taskkillCode: number | null;
 }
 
-/**
- * 杀掉 `child` 及其子孙进程。**永不抛**：杀不掉不是调用方该处理的事
- * （"超时即杀"的语义是"尽力让它死"，而不是"杀不掉就报错打断主流程"）。
- */
-export function killProcessTree(child: ChildProcess, options: { forceTree?: boolean } = {}): KillTreeOutcome {
-  const pid = child.pid;
-  let usedTaskkill = false;
-  let taskkillCode: number | null = null;
+const DEFAULT_TASKKILL_TIMEOUT_MS = 2_000;
 
-  // Windows：taskkill /T 才能把子孙一起带走。`forceTree` 为真时连自己也算进去
-  // （`/F` 是强杀：gentle 关机已经试过了才会走到这里）。
-  if (process.platform === 'win32' && pid !== undefined) {
-    usedTaskkill = true;
-    try {
-      const result = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-        timeout: 2_000,
-      });
-      taskkillCode = result.status ?? null;
-      if (options.forceTree === true && taskkillCode === 0 && result.error === undefined) return { usedTaskkill, taskkillCode };
-    } catch {
-      // taskkill 不可用（精简镜像）不影响下面的直接 kill
-    }
-  }
-
+function fallbackKillChild(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
   try {
     child.kill('SIGKILL');
   } catch {
     // 已经退出
   }
-  return { usedTaskkill, taskkillCode };
+}
+
+function spawnWindowsTaskkill(
+  child: ChildProcess,
+  pid: number,
+  options: { forceTree?: boolean; timeoutMs?: number },
+): Promise<number | null> {
+  const timeoutMs = Math.max(100, Math.trunc(options.timeoutMs ?? DEFAULT_TASKKILL_TIMEOUT_MS));
+  return new Promise<number | null>((resolve) => {
+    let settled = false;
+    let killer: ChildProcess | null = null;
+    const finish = (code: number | null, failed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (failed || options.forceTree !== true || code !== 0) {
+        fallbackKillChild(child);
+      }
+      resolve(code);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        killer?.kill('SIGKILL');
+      } catch {
+        // 忽略超时清理异常
+      }
+      finish(null, true);
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.unref?.();
+      killer.once('error', () => {
+        finish(null, true);
+      });
+      killer.once('close', (code) => {
+        finish(code ?? null, false);
+      });
+    } catch {
+      finish(null, true);
+    }
+  });
+}
+
+/**
+ * 杀掉 `child` 及其子孙进程。**永不抛、永不阻塞事件循环**：
+ * Windows 上异步拉起 `taskkill /T /F`（避免 `spawnSync` 同步卡住主循环最多 2s），
+ * 失败或超时自动回落 `child.kill('SIGKILL')`。
+ */
+export function killProcessTree(child: ChildProcess, options: { forceTree?: boolean; timeoutMs?: number } = {}): KillTreeOutcome {
+  const pid = child.pid;
+  if (process.platform === 'win32' && pid !== undefined) {
+    void spawnWindowsTaskkill(child, pid, options);
+    return { usedTaskkill: true, taskkillCode: null };
+  }
+
+  fallbackKillChild(child);
+  return { usedTaskkill: false, taskkillCode: null };
+}
+
+/**
+ * 异步等待进程树终止完成（供 async 关停路径按需 await，同样永不抛、不阻塞事件循环）。
+ */
+export async function killProcessTreeAsync(
+  child: ChildProcess,
+  options: { forceTree?: boolean; timeoutMs?: number } = {},
+): Promise<KillTreeOutcome> {
+  const pid = child.pid;
+  if (process.platform === 'win32' && pid !== undefined) {
+    const taskkillCode = await spawnWindowsTaskkill(child, pid, options);
+    return { usedTaskkill: true, taskkillCode };
+  }
+
+  fallbackKillChild(child);
+  return { usedTaskkill: false, taskkillCode: null };
 }

@@ -18,12 +18,12 @@ interface Fixture {
   dir: string;
   dataDir: string;
   source: string;
-  manager?: PluginManager;
+  manager?: PluginManager | undefined;
   server: WebServer;
   events(): Promise<AppEvent[]>;
 }
 
-async function setup(t: TestContext, options: { withManager?: boolean; apply?: () => Promise<void> } = {}): Promise<Fixture> {
+async function setup(t: TestContext, options: { withManager?: boolean; apply?: () => Promise<void>; builtinPluginsDir?: string } = {}): Promise<Fixture> {
   const withManager = options.withManager ?? true;
   const dir = tempDirSync('irmia-plugin-http-');
   const dataDir = join(dir, 'data');
@@ -49,6 +49,7 @@ async function setup(t: TestContext, options: { withManager?: boolean; apply?: (
     dataDir, timers: new TimerStore(join(dataDir, 'timers.json'), { now: () => NOW }), now: () => NOW,
     uiToken: TOKEN, port: 0, ...(manager === undefined ? {} : { plugins: manager }),
     ...(options.apply === undefined ? {} : { pluginApply: options.apply }),
+    ...(options.builtinPluginsDir === undefined ? {} : { builtinPluginsDir: options.builtinPluginsDir }),
   });
   t.after(async () => {
     await server.close();
@@ -84,7 +85,7 @@ test('缺少 PluginManager 时读写接口都清晰返回 501', async (t) => {
   const listed = await call(fx, '/api/plugins');
   assert.equal(listed.status, 501);
   assert.equal(listed.body.error.code, 'not-implemented');
-  for (const name of ['plugin-install', 'plugin-confirm', 'plugin-enable', 'plugin-disable']) {
+  for (const name of ['plugin-install', 'plugin-confirm', 'plugin-enable', 'plugin-disable', 'plugin-reload']) {
     const res = await command(fx, name, {});
     assert.equal(res.status, 501, res.text);
     assert.equal(res.body.error.code, 'not-implemented');
@@ -95,7 +96,7 @@ test('所有插件写命令都沿用 UI 鉴权与项目确认短语', async (t) 
   const fx = await setup(t);
   const unauthenticated = await fetch(`${fx.server.url()}/api/plugins`);
   assert.equal(unauthenticated.status, 401);
-  for (const name of ['plugin-install', 'plugin-confirm', 'plugin-enable', 'plugin-disable']) {
+  for (const name of ['plugin-install', 'plugin-confirm', 'plugin-enable', 'plugin-disable', 'plugin-reload']) {
     const res = await call(fx, `/api/commands/${name}`, {});
     assert.equal(res.status, 400, res.text);
     assert.equal(res.body.error.code, 'confirm-required');
@@ -154,7 +155,7 @@ test('接入热重组装口后，启用/禁用当场生效、不再要求重启'
   const fx = await setup(t, {
     apply: () => {
       applies += 1;
-      requiresRestartAtApply = fx.manager!.list()[0].requiresRestart;
+      requiresRestartAtApply = fx.manager!.list()[0]?.requiresRestart;
       return Promise.resolve();
     },
   });
@@ -259,4 +260,118 @@ test('GET 原样报告 circuit 隔离原因、贡献、次数和 retryAt', async
     count: 3, retryAt: '2026-10-24T00:00:30.000Z', lastError: 'hook timed out', strikes: 1,
   });
   assert.equal(JSON.stringify(listed.body).includes('hook timed out'), true);
+});
+
+test('plugin-reload：原地修改插件内容后一键重算哈希、停旧启新并热重组装（零重启）', async (t) => {
+  let applyCount = 0;
+  let shouldFailApply = false;
+  const fx = await setup(t, {
+    apply: async () => {
+      applyCount += 1;
+      if (shouldFailApply) throw new Error('模拟热重载失败');
+    },
+  });
+
+  // 1. 先安装、确认、启用 v1
+  const installed = await command(fx, 'plugin-install', { sourceDir: fx.source });
+  const hashV1 = installed.body.plugin.package.contentHash;
+  await command(fx, 'plugin-confirm', { id: 'demo', contentHash: hashV1 });
+  const enabled = await command(fx, 'plugin-enable', { id: 'demo', contentHash: hashV1 });
+  assert.equal(enabled.body.restartRequired, false);
+  assert.equal(applyCount, 1);
+
+  // 2. 原地修改插件源码（v1.2.4）并调用 plugin-reload
+  writeFileSync(join(fx.source, 'plugin.json'), JSON.stringify({
+    apiVersion: 1, id: 'demo', version: '1.2.4', engine: { irmia: '>=0.1.0-beta.12' },
+    contributions: { skills: ['skills'], hooks: 'hooks.json' }, permissions: ['filesystem.read'],
+  }));
+  const reloaded = await command(fx, 'plugin-reload', { sourceDir: fx.source });
+  assert.equal(reloaded.status, 200, reloaded.text);
+  assert.equal(reloaded.body.ok, true);
+  assert.equal(reloaded.body.reloaded, true);
+  assert.equal(reloaded.body.restartRequired, false);
+  assert.deepEqual(reloaded.body.previousHashes, [hashV1]);
+  const hashV2 = reloaded.body.plugin.package.contentHash;
+  assert.notEqual(hashV2, hashV1);
+  assert.equal(reloaded.body.plugin.state, 'enabled');
+  assert.equal(reloaded.body.plugin.package.manifest.version, '1.2.4');
+  assert.equal(applyCount, 2);
+
+  // 旧版本已停用，当前只有一个活跃版本
+  assert.equal(fx.manager!.active().length, 1);
+  assert.equal(fx.manager!.active()[0]?.contentHash, hashV2);
+
+  // 3. 热重组装失败时自动回滚，如实报告 restartRequired=true 与 applyError
+  shouldFailApply = true;
+  writeFileSync(join(fx.source, 'plugin.json'), JSON.stringify({
+    apiVersion: 1, id: 'demo', version: '1.2.5', engine: { irmia: '>=0.1.0-beta.12' },
+    contributions: { skills: ['skills'], hooks: 'hooks.json' }, permissions: ['filesystem.read'],
+  }));
+  const failed = await command(fx, 'plugin-reload', { sourceDir: fx.source });
+  assert.equal(failed.status, 200, failed.text);
+  assert.equal(failed.body.restartRequired, true);
+  assert.match(failed.body.applyError, /模拟热重载失败/u);
+});
+
+test('plugin-reload：内置插件仅传 id 自动从 builtinPluginsDir 定位并热重载', async (t) => {
+  const dir = tempDirSync('irmia-plugin-builtin-reload-');
+  const builtinRoot = join(dir, 'builtin');
+  const pkgDir = join(builtinRoot, 'builtin-demo');
+  mkdirSync(join(pkgDir, 'skills'), { recursive: true });
+  writeFileSync(join(pkgDir, 'plugin.json'), JSON.stringify({
+    apiVersion: 1, id: 'builtin-demo', version: '0.1.0', engine: { irmia: '>=0.1.0-beta.12' },
+    contributions: { skills: ['skills'] }, permissions: [],
+  }));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  let applied = 0;
+  const fx = await setup(t, {
+    builtinPluginsDir: builtinRoot,
+    apply: async () => { applied += 1; },
+  });
+
+  const res = await command(fx, 'plugin-reload', { id: 'builtin-demo' });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.restartRequired, false);
+  assert.equal(res.body.plugin.package.manifest.id, 'builtin-demo');
+  assert.equal(res.body.plugin.state, 'enabled');
+  assert.equal(applied, 1);
+
+  const badId = await command(fx, 'plugin-reload', { id: '../escape' });
+  assert.equal(badId.status, 400);
+});
+
+test('plugin-reload：manifest.id 与 requestedId 不一致时在 install 前拒绝，不写入脏包', async (t) => {
+  const dir = tempDirSync('irmia-plugin-mismatch-reload-');
+  const builtinRoot = join(dir, 'builtin');
+  const mismatchDir = join(builtinRoot, 'expected-id');
+  mkdirSync(join(mismatchDir, 'skills'), { recursive: true });
+  writeFileSync(join(mismatchDir, 'plugin.json'), JSON.stringify({
+    apiVersion: 1, id: 'actual-other-id', version: '0.1.0', engine: { irmia: '>=0.1.0-beta.12' },
+    contributions: { skills: ['skills'] }, permissions: [],
+  }));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  let applied = 0;
+  const fx = await setup(t, {
+    builtinPluginsDir: builtinRoot,
+    apply: async () => { applied += 1; },
+  });
+
+  // 1) 显式传 id + sourceDir 不一致
+  const bySource = await command(fx, 'plugin-reload', { id: 'wrong-id', sourceDir: fx.source });
+  assert.equal(bySource.status, 400, bySource.text);
+  assert.equal(bySource.body.error.code, 'bad-request');
+  assert.match(bySource.body.error.message, /不一致/u);
+  assert.equal(fx.manager!.list().length, 0, '前置校验拒绝后绝不能把脏包写入包库');
+
+  // 2) 内置插件目录名与 manifest.id 不一致
+  const byBuiltin = await command(fx, 'plugin-reload', { id: 'expected-id' });
+  assert.equal(byBuiltin.status, 400, byBuiltin.text);
+  assert.equal(byBuiltin.body.error.code, 'bad-request');
+  assert.match(byBuiltin.body.error.message, /不一致/u);
+  assert.equal(fx.manager!.list().length, 0, '内置插件 manifest.id 不一致时也不能写入脏包');
+  assert.equal(applied, 0);
+  assert.deepEqual(await fx.events(), []);
 });

@@ -42,7 +42,7 @@ describe('插件清单', () => {
     assert.deepEqual(parsed.contributions.skills, ['skills']);
     assert.equal(parsed.contributions.hooks, 'hooks.json');
     assert.equal(parsed.contributions.mcp, 'mcp.json');
-    assert.throws(() => parsed.contributions.skills.push('other'), TypeError);
+    assert.throws(() => (parsed.contributions.skills as string[]).push('other'), TypeError);
   });
 
   test('拒绝 P1 能力、未知字段与无效身份', () => {

@@ -41,6 +41,7 @@ import {
 } from '../model/ds-client.ts';
 import type { ModelProtocolPreference } from '../model/transport/types.js';
 import { resolveKey, type KeyName, type ModelKeyRoute } from './keys.ts';
+import { normalizeSid, parseSid } from '../channel/sessions.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -67,9 +68,25 @@ export const DEFAULT_QQ_APP_ID_ENV = 'QQ_BOT_APP_ID';
 /** 默认 QQ Bot ClientSecret 环境变量名 */
 export const DEFAULT_QQ_CLIENT_SECRET_ENV = 'QQ_BOT_CLIENT_SECRET';
 /**
- * 群消息攒批窗口默认 3 分钟：够攒两句上下文，又不至于让人等太久（0 = 每条都唤醒）
+ * 群消息攒批窗口默认 3 分钟：够攒两句上下文，又不至于让人等太久（0 = 每条都唤醒）。
+ * 当 `channels.debounce.enabled === true` 时由短滑窗防抖接管；关闭防抖时回退到此固定窗口。
  */
 export const DEFAULT_QQ_GROUP_BATCH_MINUTES = 3;
+/** 入站滑窗防抖默认值（毫秒）：覆盖群聊与私聊连发合批，GUI 默认立放（0） */
+export const DEFAULT_DEBOUNCE_ENABLED = true;
+export const DEFAULT_DEBOUNCE_BASE_MS = 2_500;
+export const DEFAULT_DEBOUNCE_EXTEND_MS = 1_000;
+export const DEFAULT_DEBOUNCE_MAX_QUIET_MS = 6_000;
+export const DEFAULT_DEBOUNCE_MAX_WAIT_MS = 15_000;
+export const DEFAULT_DEBOUNCE_GUI_BASE_MS = 0;
+/** 入站滑窗防抖字段合法范围（毫秒）：`parseChannelDebounce` 与 Web `GET /api/config` 共用的唯一真源 */
+export const CHANNEL_DEBOUNCE_BOUNDS = {
+  baseMs: [0, 60_000],
+  extendMs: [0, 30_000],
+  maxQuietMs: [0, 120_000],
+  maxWaitMs: [0, 300_000],
+  guiBaseMs: [0, 60_000],
+} as const;
 /**
  * `ask_human` 之后多久没人答就落一条「未批准、未拒绝」的事实（design §6.1，默认 30 分钟）。
  *
@@ -813,6 +830,32 @@ export interface PersonaConfig {
   contacts: ContactBook;
 }
 
+/** 入站防抖合批配置（短滑窗等待同一批次连发消息） */
+export interface ChannelDebounceConfig {
+  /** 是否启用入站滑窗防抖（默认 true；false 时群聊退回 qqOfficial.groupBatchMinutes 固定窗） */
+  enabled: boolean;
+  /** 首条消息到达后的基础静默等待窗口（毫秒，默认 2500；0 = 立放） */
+  baseMs: number;
+  /** 窗口内每多来一条消息追加的静默延展（毫秒，默认 1000） */
+  extendMs: number;
+  /** 单次静默等待的上限（毫秒，默认 6000） */
+  maxQuietMs: number;
+  /** 从首条消息起算的最长总等待硬顶（毫秒，默认 15000） */
+  maxWaitMs: number;
+  /** 桌面 GUI 直聊（wake/manual 无 via）的基础静默等待（毫秒，默认 0 = 立放） */
+  guiBaseMs: number;
+  /** 跳过防抖、立即放行的会话 sid 白名单（三段式，如 onebot:c2c:12345） */
+  excludeSids: string[];
+  /** 群聊专用基础静默等待（毫秒，可选；缺省沿用 baseMs） */
+  groupBaseMs?: number | undefined;
+  /** 群聊专用静默延展（毫秒，可选；缺省沿用 extendMs） */
+  groupExtendMs?: number | undefined;
+  /** 群聊专用静默上限（毫秒，可选；缺省沿用 maxQuietMs） */
+  groupMaxQuietMs?: number | undefined;
+  /** 群聊专用最长等待硬顶（毫秒，可选；缺省沿用 maxWaitMs） */
+  groupMaxWaitMs?: number | undefined;
+}
+
 /** IM 通道（design.md 的落地入口；M9 先接 QQ 官方 Bot API） */
 export interface ChannelsConfig {
   /**
@@ -827,6 +870,8 @@ export interface ChannelsConfig {
    * 空数组 = 只认平台的 @（旧行为）。
    */
   mentionKeywords: string[];
+  /** 入站防抖合批：短滑窗等待连发消息合并成一轮 turn */
+  debounce: ChannelDebounceConfig;
   /**
    * QQ 官方 Bot API 通道（WebSocket 长连接）。默认关闭。
    *
@@ -1066,8 +1111,42 @@ export interface AppConfig {
   web: WebConfig;
   /** 更新检查（只 GET 一个静态 JSON；默认查官方站点的 beta 通道，可关） */
   update: UpdateConfig;
+  /** 可选主脑执行引擎覆盖（缺省或 mode='native' 走原装 HTTP 模型主循环；mode='agy' 走 AGY Python 引擎插件） */
+  engine?: EngineConfig;
   /** IANA 时区名（operations.md §2：budget/rollover 的"今日"按它解释） */
   timezone: string;
+}
+
+export type EngineMode = 'native' | 'agy';
+
+export type AgyDriverConfigKind = 'agy-cli' | 'agy-sdk';
+
+export type AgyPermissionModeConfig = 'default' | 'auto' | 'accept-edits' | 'plan' | 'dangerously-skip-permissions';
+
+export interface AgyEngineConfig {
+  /** 驱动类型：默认 'agy-cli'（静默复用本机 Antigravity 个人订阅）；可选 'agy-sdk' */
+  driver: AgyDriverConfigKind;
+  /** heavy 主脑模型 slug（默认 'gemini-4-neon-high'） */
+  heavyModel: string;
+  /** light 辅助车道模型 slug（默认 'gemini-4-carbon-low'） */
+  lightModel: string;
+  /** 可选推理强度（low | medium | high | xhigh | max） */
+  effort?: string;
+  /** 可选 agy 可执行文件绝对路径（缺省由插件自动探测） */
+  binaryPath?: string;
+  /** 可选 Python 解释器路径（缺省按 deps.paths.python → 托管 python → python 探测） */
+  pythonPath?: string;
+  /** 无头权限档位：默认 'accept-edits' */
+  permissionMode: AgyPermissionModeConfig;
+  /** light 车道常驻进程自动轮转轮数（默认 15） */
+  lightRotateTurns: number;
+  /** light 车道常驻进程自动轮转输入 token 阈值（默认 50000） */
+  lightRotateTokens: number;
+}
+
+export interface EngineConfig {
+  mode: EngineMode;
+  agy?: AgyEngineConfig;
 }
 
 // ──────────────────────────────── 错误 ────────────────────────────────
@@ -1303,6 +1382,15 @@ function buildDefaults(dir: string): AppConfig {
     channels: {
       // 默认空：只认平台的 @（旧行为）。第一次使用时界面会问一次，也可以随时在设置里改
       mentionKeywords: [],
+      debounce: {
+        enabled: DEFAULT_DEBOUNCE_ENABLED,
+        baseMs: DEFAULT_DEBOUNCE_BASE_MS,
+        extendMs: DEFAULT_DEBOUNCE_EXTEND_MS,
+        maxQuietMs: DEFAULT_DEBOUNCE_MAX_QUIET_MS,
+        maxWaitMs: DEFAULT_DEBOUNCE_MAX_WAIT_MS,
+        guiBaseMs: DEFAULT_DEBOUNCE_GUI_BASE_MS,
+        excludeSids: [],
+      },
       qqOfficial: {
         enabled: false,
         appIdEnv: DEFAULT_QQ_APP_ID_ENV,
@@ -1745,6 +1833,21 @@ function defaultDocument(dir: string): JsonObject {
         '  不写 managed = 用外部的协议端，行为与以前完全一样；autoStart: false 则只登记不自动拉起（界面可手动启停）。',
       ],
       mentionKeywords: [...d.channels.mentionKeywords],
+      debounce: {
+        $comment: [
+          '入站防抖合批：短滑窗等待连发消息合并成一轮 turn。不填或部分缺省时逐字段补默认。',
+          'baseMs / extendMs / maxQuietMs / maxWaitMs：滑窗参数（毫秒）；guiBaseMs=0 表示 GUI 消息立放。',
+          '可选 groupBaseMs / groupExtendMs / groupMaxQuietMs / groupMaxWaitMs 单独覆写群聊滑窗。',
+          'excludeSids：跳过防抖的会话 sid 列表（三段式，如 onebot:c2c:12345）。',
+        ],
+        enabled: d.channels.debounce.enabled,
+        baseMs: d.channels.debounce.baseMs,
+        extendMs: d.channels.debounce.extendMs,
+        maxQuietMs: d.channels.debounce.maxQuietMs,
+        maxWaitMs: d.channels.debounce.maxWaitMs,
+        guiBaseMs: d.channels.debounce.guiBaseMs,
+        excludeSids: [...d.channels.debounce.excludeSids],
+      },
       qqOfficial: {
         enabled: d.channels.qqOfficial.enabled,
         appIdEnv: d.channels.qqOfficial.appIdEnv,
@@ -2213,6 +2316,121 @@ function parseOneBotStatusCommand(raw: JsonValue | undefined): NonNullable<Chann
   };
 }
 
+function parseChannelDebounce(
+  raw: JsonValue | undefined,
+  base: ChannelDebounceConfig,
+): ChannelDebounceConfig {
+  if (raw === undefined || raw === null) {
+    return { ...base, excludeSids: [...base.excludeSids] };
+  }
+  const obj = objectOr(raw, 'channels.debounce');
+  const excludeRaw = obj['excludeSids'];
+  let excludeSids: string[] = [...base.excludeSids];
+  if (excludeRaw !== undefined && excludeRaw !== null) {
+    if (!Array.isArray(excludeRaw)) {
+      throw new ConfigError(
+        `channels.debounce.excludeSids 必须是字符串数组，收到 ${describeValue(excludeRaw)}`,
+        'channels.debounce.excludeSids',
+      );
+    }
+    const deduped: string[] = [];
+    for (let i = 0; i < excludeRaw.length; i += 1) {
+      const entry = excludeRaw[i];
+      if (typeof entry !== 'string') {
+        throw new ConfigError(
+          `channels.debounce.excludeSids[${i}] 必须是字符串，收到 ${describeValue(entry)}`,
+          `channels.debounce.excludeSids[${i}]`,
+        );
+      }
+      const trimmed = entry.trim();
+      if (trimmed === '') continue;
+      const norm = normalizeSid(trimmed);
+      if (parseSid(norm) === null) {
+        throw new ConfigError(
+          `channels.debounce.excludeSids[${i}] 必须是合法的三段式会话 sid（如 onebot:c2c:12345 或 qq:group:xxx），收到 ${JSON.stringify(entry)}`,
+          `channels.debounce.excludeSids[${i}]`,
+        );
+      }
+      if (!deduped.includes(norm)) deduped.push(norm);
+    }
+    excludeSids = deduped;
+  }
+
+  const out: ChannelDebounceConfig = {
+    enabled: pickBoolean(obj['enabled'], 'channels.debounce.enabled', base.enabled),
+    baseMs: pickInt(
+      obj['baseMs'], 'channels.debounce.baseMs', base.baseMs,
+      CHANNEL_DEBOUNCE_BOUNDS.baseMs[0], CHANNEL_DEBOUNCE_BOUNDS.baseMs[1],
+    ),
+    extendMs: pickInt(
+      obj['extendMs'], 'channels.debounce.extendMs', base.extendMs,
+      CHANNEL_DEBOUNCE_BOUNDS.extendMs[0], CHANNEL_DEBOUNCE_BOUNDS.extendMs[1],
+    ),
+    maxQuietMs: pickInt(
+      obj['maxQuietMs'], 'channels.debounce.maxQuietMs', base.maxQuietMs,
+      CHANNEL_DEBOUNCE_BOUNDS.maxQuietMs[0], CHANNEL_DEBOUNCE_BOUNDS.maxQuietMs[1],
+    ),
+    maxWaitMs: pickInt(
+      obj['maxWaitMs'], 'channels.debounce.maxWaitMs', base.maxWaitMs,
+      CHANNEL_DEBOUNCE_BOUNDS.maxWaitMs[0], CHANNEL_DEBOUNCE_BOUNDS.maxWaitMs[1],
+    ),
+    guiBaseMs: pickInt(
+      obj['guiBaseMs'], 'channels.debounce.guiBaseMs', base.guiBaseMs,
+      CHANNEL_DEBOUNCE_BOUNDS.guiBaseMs[0], CHANNEL_DEBOUNCE_BOUNDS.guiBaseMs[1],
+    ),
+    excludeSids,
+  };
+  const optionalInt = (
+    key: 'groupBaseMs' | 'groupExtendMs' | 'groupMaxQuietMs' | 'groupMaxWaitMs',
+    bounds: readonly [number, number],
+  ): void => {
+    const val = obj[key];
+    if (val === undefined || val === null) return;
+    out[key] = pickInt(val, `channels.debounce.${key}`, 0, bounds[0], bounds[1]);
+  };
+  optionalInt('groupBaseMs', CHANNEL_DEBOUNCE_BOUNDS.baseMs);
+  optionalInt('groupExtendMs', CHANNEL_DEBOUNCE_BOUNDS.extendMs);
+  optionalInt('groupMaxQuietMs', CHANNEL_DEBOUNCE_BOUNDS.maxQuietMs);
+  optionalInt('groupMaxWaitMs', CHANNEL_DEBOUNCE_BOUNDS.maxWaitMs);
+
+  if (out.baseMs > 0 && out.maxQuietMs > 0 && out.maxQuietMs < out.baseMs) {
+    throw new ConfigError(
+      `channels.debounce.maxQuietMs（${out.maxQuietMs}）不得小于 channels.debounce.baseMs（${out.baseMs}）`,
+      'channels.debounce.maxQuietMs',
+    );
+  }
+  if (out.baseMs > 0 && out.maxWaitMs > 0 && out.maxWaitMs < out.baseMs) {
+    throw new ConfigError(
+      `channels.debounce.maxWaitMs（${out.maxWaitMs}）不得小于 channels.debounce.baseMs（${out.baseMs}）`,
+      'channels.debounce.maxWaitMs',
+    );
+  }
+
+  const effBase = out.groupBaseMs ?? out.baseMs;
+  const effMaxQuiet = out.groupMaxQuietMs ?? out.maxQuietMs;
+  const effMaxWait = out.groupMaxWaitMs ?? out.maxWaitMs;
+  if (effBase > 0 && effMaxQuiet > 0 && effMaxQuiet < effBase) {
+    const where = out.groupMaxQuietMs !== undefined
+      ? 'channels.debounce.groupMaxQuietMs'
+      : 'channels.debounce.groupBaseMs';
+    throw new ConfigError(
+      `${where} 导致的群聊有效静默上限（${effMaxQuiet}）不得小于有效基础窗口（${effBase}）`,
+      where,
+    );
+  }
+  if (effBase > 0 && effMaxWait > 0 && effMaxWait < effBase) {
+    const where = out.groupMaxWaitMs !== undefined
+      ? 'channels.debounce.groupMaxWaitMs'
+      : 'channels.debounce.groupBaseMs';
+    throw new ConfigError(
+      `${where} 导致的群聊有效最长等待（${effMaxWait}）不得小于有效基础窗口（${effBase}）`,
+      where,
+    );
+  }
+
+  return out;
+}
+
 function parseOneBotChannel(raw: JsonValue | undefined, base: ChannelsConfig['onebot']): ChannelsConfig['onebot'] {
   const obj = objectOr(raw, 'channels.onebot');
   const managed = parseOneBotManaged(obj['managed']);
@@ -2495,6 +2713,7 @@ function parseAppConfig(doc: JsonObject, dir: string): AppConfig {
   const channelsRaw = objectOr(doc['channels'], 'channels');
   const channels: ChannelsConfig = {
     mentionKeywords: parseMentionKeywords(channelsRaw['mentionKeywords']),
+    debounce: parseChannelDebounce(channelsRaw['debounce'], base.channels.debounce),
     qqOfficial: parseQqOfficialChannel(channelsRaw['qqOfficial'], base.channels.qqOfficial),
     onebot: parseOneBotChannel(channelsRaw['onebot'], base.channels.onebot),
   };
@@ -2544,10 +2763,112 @@ function parseAppConfig(doc: JsonObject, dir: string): AppConfig {
   // MCP 声明面（2026-10-09）：走 mcp/client.ts 的唯一一套校验（见 readMcpConfig）。
   // 缺 mcp 段 = 合法的"没声明任何 server"，不是错误。
   const mcp: McpConfig = readMcpConfig(doc['mcp']);
+  const engine = parseEngineConfig(doc['engine'], dir);
   return {
     schemaVersion, dataDir, models, budget, wake, vision, speak, persona, tools, mcp, deps, channels,
     alerts, contextAudit, web, update, timezone, trust,
+    ...(engine === undefined ? {} : { engine }),
   };
+}
+
+const VALID_ENGINE_MODES = new Set<EngineMode>(['native', 'agy']);
+const VALID_AGY_DRIVERS = new Set<AgyDriverConfigKind>(['agy-cli', 'agy-sdk']);
+const VALID_AGY_PERMISSIONS = new Set<AgyPermissionModeConfig>([
+  'default', 'auto', 'accept-edits', 'plan', 'dangerously-skip-permissions',
+]);
+const VALID_AGY_EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max']);
+
+function parseEngineConfig(raw: JsonValue | undefined, dir: string): EngineConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = objectOr(raw, 'engine');
+  const rawMode = obj['mode'];
+  let mode: EngineMode = 'native';
+  if (rawMode !== undefined && rawMode !== null) {
+    if (typeof rawMode !== 'string' || !VALID_ENGINE_MODES.has(rawMode as EngineMode)) {
+      throw new ConfigError(
+        `engine.mode 只能是 'native' 或 'agy'，收到 ${describeValue(rawMode)}`,
+        'engine.mode',
+      );
+    }
+    mode = rawMode as EngineMode;
+  }
+
+  const rawAgy = obj['agy'];
+  if (mode !== 'agy' && (rawAgy === undefined || rawAgy === null)) {
+    return { mode };
+  }
+  const agyObj = objectOr(rawAgy, 'engine.agy');
+
+  let driver: AgyDriverConfigKind = 'agy-cli';
+  if (agyObj['driver'] !== undefined && agyObj['driver'] !== null) {
+    if (typeof agyObj['driver'] !== 'string' || !VALID_AGY_DRIVERS.has(agyObj['driver'] as AgyDriverConfigKind)) {
+      throw new ConfigError(
+        `engine.agy.driver 只能是 'agy-cli' 或 'agy-sdk'，收到 ${describeValue(agyObj['driver'])}`,
+        'engine.agy.driver',
+      );
+    }
+    driver = agyObj['driver'] as AgyDriverConfigKind;
+  }
+
+  const heavyModel = pickNonEmptyString(agyObj['heavyModel'], 'engine.agy.heavyModel', 'gemini-4-neon-high');
+  const lightModel = pickNonEmptyString(agyObj['lightModel'], 'engine.agy.lightModel', 'gemini-4-carbon-low');
+
+  let effort: string | undefined;
+  if (agyObj['effort'] !== undefined && agyObj['effort'] !== null) {
+    if (typeof agyObj['effort'] !== 'string' || !VALID_AGY_EFFORTS.has(agyObj['effort'].trim())) {
+      throw new ConfigError(
+        `engine.agy.effort 只能是 low / medium / high / xhigh / max，收到 ${describeValue(agyObj['effort'])}`,
+        'engine.agy.effort',
+      );
+    }
+    effort = agyObj['effort'].trim();
+  }
+
+  let binaryPath: string | undefined;
+  if (agyObj['binaryPath'] !== undefined && agyObj['binaryPath'] !== null) {
+    if (typeof agyObj['binaryPath'] !== 'string') {
+      throw new ConfigError(`engine.agy.binaryPath 必须是字符串路径，收到 ${describeValue(agyObj['binaryPath'])}`, 'engine.agy.binaryPath');
+    }
+    const trimmed = agyObj['binaryPath'].trim();
+    if (trimmed !== '') binaryPath = resolve(dir, trimmed);
+  }
+
+  let pythonPath: string | undefined;
+  if (agyObj['pythonPath'] !== undefined && agyObj['pythonPath'] !== null) {
+    if (typeof agyObj['pythonPath'] !== 'string') {
+      throw new ConfigError(`engine.agy.pythonPath 必须是字符串路径，收到 ${describeValue(agyObj['pythonPath'])}`, 'engine.agy.pythonPath');
+    }
+    const trimmed = agyObj['pythonPath'].trim();
+    if (trimmed !== '') pythonPath = resolve(dir, trimmed);
+  }
+
+  let permissionMode: AgyPermissionModeConfig = 'accept-edits';
+  if (agyObj['permissionMode'] !== undefined && agyObj['permissionMode'] !== null) {
+    if (typeof agyObj['permissionMode'] !== 'string'
+      || !VALID_AGY_PERMISSIONS.has(agyObj['permissionMode'] as AgyPermissionModeConfig)) {
+      throw new ConfigError(
+        `engine.agy.permissionMode 只能是 default / auto / accept-edits / plan / dangerously-skip-permissions，收到 ${describeValue(agyObj['permissionMode'])}`,
+        'engine.agy.permissionMode',
+      );
+    }
+    permissionMode = agyObj['permissionMode'] as AgyPermissionModeConfig;
+  }
+
+  const lightRotateTurns = pickInt(agyObj['lightRotateTurns'], 'engine.agy.lightRotateTurns', 15, 1, 500);
+  const lightRotateTokens = pickInt(agyObj['lightRotateTokens'], 'engine.agy.lightRotateTokens', 50_000, 4_000, 500_000);
+
+  const agy: AgyEngineConfig = {
+    driver,
+    heavyModel,
+    lightModel,
+    permissionMode,
+    lightRotateTurns,
+    lightRotateTokens,
+    ...(effort === undefined ? {} : { effort }),
+    ...(binaryPath === undefined ? {} : { binaryPath }),
+    ...(pythonPath === undefined ? {} : { pythonPath }),
+  };
+  return { mode, agy };
 }
 
 // ──────────────────────────────── 版本迁移 ────────────────────────────────

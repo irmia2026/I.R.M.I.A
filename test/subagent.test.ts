@@ -26,7 +26,7 @@ import type {
   AppEvent, ModelLane, Projection,
 } from '../src/log/types.ts';
 import { defaultVisibility, isTopLevelEvent } from '../src/log/types.ts';
-import type { DsClient, DsRequest, DsStreamResult } from '../src/model/ds-client.ts';
+import type { DsClient, DsInputMessage, DsRequest, DsStreamResult } from '../src/model/ds-client.ts';
 import { clipTaskTitle, wakeTitle } from '../src/model/render.ts';
 import { deriveRequest, runTurn, type AgentLoopDeps, type AgentLoopPersona } from '../src/runtime/agent-loop.ts';
 import { BudgetGuard } from '../src/runtime/budget-guard.ts';
@@ -37,6 +37,7 @@ import {
 } from '../src/runtime/subagent.ts';
 import { applyEvent, fold } from '../src/state/fold.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
+import { assertDsInputItems, contentText, isDsMessageItem } from './helpers/render-assert.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
@@ -270,6 +271,7 @@ function rebuildChildRequest(
       },
     now: stepStart.ts,
     model: stepStart.data.model,
+    channelRender: null,
   });
 }
 
@@ -310,12 +312,16 @@ test('M8-1 子代理上下文不含父历史（重建验证）且预算从父扣
   const childJson = JSON.stringify(childStep1);
   assert.ok(!childJson.includes(WAKE_NOTE), '子代理上下文不得出现父的输入');
   assert.ok(!childJson.includes('父收到子代理结论'), '子代理上下文不得出现父的发言');
-  const firstUser = childStep1.input.find(item => item.type === 'message' && item.role === 'user');
+  const firstUser = assertDsInputItems(childStep1.input).find(
+    (item): item is DsInputMessage => isDsMessageItem(item) && item.role === 'user',
+  );
   assert.ok(firstUser !== undefined);
-  assert.ok(firstUser.content.includes('[子任务]'));
-  assert.ok(firstUser.content.includes('读 notes.md 并汇总要点'));
-  assert.ok(firstUser.content.includes('notes.md 是今天的零散记录'));
+  const firstUserText = contentText(firstUser.content);
+  assert.ok(firstUserText.includes('[子任务]'));
+  assert.ok(firstUserText.includes('读 notes.md 并汇总要点'));
+  assert.ok(firstUserText.includes('notes.md 是今天的零散记录'));
   // 人格常驻层复用：instructions 与父同源
+  assert.ok(childStep1.instructions !== undefined);
   assert.ok(childStep1.instructions.includes(PERSONA.identity));
   assert.ok(childStep1.instructions.includes(PERSONA.constitution));
 
@@ -369,12 +375,12 @@ test('M8-1 子代理上下文不含父历史（重建验证）且预算从父扣
   assert.ok(!parentJson.includes('先读文件。'), '父上下文不得出现子代理的中间发言');
   assert.ok(!parentJson.includes('c-read'), '父上下文不得出现子代理的工具调用');
   assert.ok(
-    !parentStep2.input.some(item => item.type === 'message' && item.role === 'assistant'
-      && item.content.includes('子代理结论')),
+    !assertDsInputItems(parentStep2.input).some(item => isDsMessageItem(item) && item.role === 'assistant'
+      && contentText(item.content).includes('子代理结论')),
     '子代理的结论只能是工具结果，不得渲染成父自己的 assistant 发言',
   );
   assert.ok(
-    parentStep2.input.some(item => item.type === 'function_call_output'
+    assertDsInputItems(parentStep2.input).some(item => item.type === 'function_call_output'
       && item.output.includes('子代理结论：要点三条。')),
     '子代理的结论应以 function_call_output 回投给父模型',
   );

@@ -173,4 +173,21 @@ describe('内置插件种子', () => {
       ['alpha-plugin', 'beta-plugin'],
     );
   });
+
+  test('⑨ 跳过下划线辅助目录（如 _shared）及不含 plugin.json 的普通子目录，不误报 failed', () => {
+    const root = makeSeedRoot({
+      alpha: makePlugin('alpha-plugin'),
+    });
+    // 下划线共享目录与无 plugin.json 的纯资源目录均不应被当成坏插件
+    mkdirSync(join(root, '_shared'), { recursive: true });
+    writeFileSync(join(root, '_shared', 'helper.mjs'), 'export const x = 1;\n');
+    mkdirSync(join(root, 'docs-only'), { recursive: true });
+    writeFileSync(join(root, 'docs-only', 'README.md'), 'docs');
+
+    const dataDir = tempDirSync('irmia-data-');
+    const report = ensureBuiltinPlugins(dataDir, root);
+    assert.equal(report.state, 'created');
+    assert.equal(report.failures.length, 0);
+    assert.deepEqual(report.installed.map((pkg) => pkg.manifest.id), ['alpha-plugin']);
+  });
 });

@@ -270,6 +270,7 @@ test('① 定形只发生在**首入那一刻**：外置之后不再回来剪（
   }).input.map((item) => {
     if (item.type === 'function_call_output') return item.output;
     if (item.type === 'function_call') return item.arguments;
+    if (item.type === 'reasoning') return item.content.map(part => part.text).join('');
     return inputContentText(item.content);
   }).join('\n');
 

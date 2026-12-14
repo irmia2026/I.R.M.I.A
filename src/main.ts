@@ -30,7 +30,7 @@ import { createNotifier } from './alert/notifier.ts';
 import { notifyStartupRecoveryDetailed, restoreStartupAlertWindow } from './alert/startup.ts';
 import {
   CONFIG_FILE_NAME, lightLaneKeyPolicy, loadConfig, modelKeyGroups, readApiKey, trustBoundaryRoot,
-  configHash, type AppConfig, type LoadedConfig,
+  configHash, type AppConfig, type ChannelDebounceConfig, type LoadedConfig,
 } from './config/config.ts';
 import { ConfigWatcher } from './config/watcher.ts';
 import { ensurePersonaSeeds, loadPersona, type PersonaAssets } from './persona/loader.ts';
@@ -38,11 +38,17 @@ import { ensureMemorySeeds } from './persona/memory-maintain.ts';
 import { ensureMemoryIndex } from './persona/memory-injection.ts';
 import { DsClient, type DsResponse } from './model/ds-client.ts';
 import type { SwitchDecision } from './model/transport/registry.ts';
-import { McpClientPool, type McpClientPoolOptions, type McpDeclarationChange } from './mcp/client.ts';
+import {
+  DEFAULT_MCP_TOOL_TIMEOUT_MS,
+  McpClientPool,
+  resolveToolAttributes,
+  type McpClientPoolOptions,
+  type McpDeclarationChange,
+} from './mcp/client.ts';
 import { buildCatalogRegistry } from './tools/catalog.ts';
 import { createDepsManager, summarizeNotReady } from './deps/manager.ts';
 import type { ToolRegistry } from './tools/registry.ts';
-import type { InputNotifyPoster, MediaPoster, ReplyPoster } from './tools/admin.js';
+import type { InputNotifyPoster, MediaPoster, ReplyPoster, SpeakStickerAdvisor, SpeakStickerSelectResult } from './tools/admin.js';
 import { SkillManager, planSkillRoots, type SkillRootRef } from './skill/skills.ts';
 import { ensureSkillsSeed, SKILLS_DIR_NAME } from './skill/seed.ts';
 // 路径比较（大小写 / 分隔符 / 尾部空格点的归一）只有一处实现：见 `tools/boundary.ts` 的文件头
@@ -51,6 +57,21 @@ import {
   HookRunner, digestProjection, hookConfigPath, loadHookConfig, protectedHookPaths,
 } from './hook/hooks.ts';
 import { RealLoop, memoryHostingEnabled } from './runtime/real-loop.ts';
+import { AgyDsClientAdapter, AgyEngineClient } from './runtime/agy-engine-client.ts';
+import { AgyHostMcpBridge } from './runtime/agy-host-mcp.ts';
+import type { DegradedChangeEvent } from './model/ds-client.js';
+import { AgyTurnEngine, NativeTurnEngine, type TurnEngine } from './runtime/turn-engine.ts';
+import { LiveStreamHub } from './runtime/live-stream.ts';
+import { EngineController, type AgyEngineBundle, type DsClientLike } from './runtime/engine-controller.ts';
+import { SubagentRegistry } from './runtime/subagent-registry.ts';
+import { createSubagentResumeRunner } from './runtime/subagent.ts';
+import { PresenceStateMachine } from './runtime/presence-state.ts';
+import { PresenceHook } from './runtime/presence-hook.ts';
+import { IngressSourceStore } from './web/ingress-sources.ts';
+import { writeFileAtomicSync } from './web/atomic.ts';
+import { PokeWakeGate } from './channel/onebot-hydrate.ts';
+import { PluginRouteTable } from './plugin/route-registry.ts';
+import { readAllEvents } from './state/event-snapshot.ts';
 import { AfterCommitEventBus } from './adapter/event-bus.ts';
 import { AdapterSupervisor, type AdapterWorkerSpec } from './adapter/supervisor.ts';
 import { instanceIdOf, startWebServer, type WebServer } from './web/server.ts';
@@ -470,6 +491,31 @@ export function renderSkillsRootLine(roots: readonly SkillRootRef[]): string | n
  * 为什么三行都要印：现场那次脑裂的全部症状就是这三件事对不上，而当时摘要里只有第一行
  * ——读的人因此看不出"配置说 A、实际写进 B"。三行必须**同时**出现且一致。
  */
+export function formatChannelDebounceSummary(
+  debounce: ChannelDebounceConfig,
+  legacyGroupBatchMinutes: number,
+): string {
+  if (!debounce.enabled) {
+    return `入站滑窗防抖已关闭：群聊回退旧固定攒批（groupBatchMinutes=${legacyGroupBatchMinutes}），`
+      + `私聊即时唤醒（guiBaseMs=${debounce.guiBaseMs}）`;
+  }
+  const groupOverride = (
+    debounce.groupBaseMs !== undefined
+    || debounce.groupExtendMs !== undefined
+    || debounce.groupMaxQuietMs !== undefined
+    || debounce.groupMaxWaitMs !== undefined
+  )
+    ? `；群覆写 base=${debounce.groupBaseMs ?? debounce.baseMs}ms`
+      + `/extend=${debounce.groupExtendMs ?? debounce.extendMs}ms`
+      + `/maxQuiet=${debounce.groupMaxQuietMs ?? debounce.maxQuietMs}ms`
+      + `/maxWait=${debounce.groupMaxWaitMs ?? debounce.maxWaitMs}ms`
+    : '';
+  return `入站滑窗防抖已开启（QQ/OneBot 群与私聊已由入站滑窗防抖接管；groupBatchMinutes=${legacyGroupBatchMinutes} 仅作关闭防抖时的兜底）：`
+    + `base=${debounce.baseMs}ms extend=${debounce.extendMs}ms maxQuiet=${debounce.maxQuietMs}ms `
+    + `maxWait=${debounce.maxWaitMs}ms guiBase=${debounce.guiBaseMs}ms excludeSids=${debounce.excludeSids.length}`
+    + groupOverride;
+}
+
 export function renderStartupSummary(input: {
   dataDir: string;
   /** 生效的 config.json 绝对路径（`LoadedConfig.path`） */
@@ -489,8 +535,13 @@ export function renderStartupSummary(input: {
    * 而摘要渲染是之后的事——两处各算一次，就会出现"摘要说的根"与"真的要扫的根"不一致。
    */
   skills?: readonly SkillRootRef[];
+  /** 可选通道防抖与兜底攒批状态摘要 */
+  debounce?: {
+    config: ChannelDebounceConfig;
+    groupBatchMinutes: number;
+  };
 }): string {
-  const { dataDir, configPath, dataDirSource, recovery, timers, startTurn, mode, persona, skills } = input;
+  const { dataDir, configPath, dataDirSource, recovery, timers, startTurn, mode, persona, skills, debounce } = input;
   const p = recovery.projection;
   const lines: string[] = [
     '=== Irmia Agent 启动摘要 ===',
@@ -505,6 +556,9 @@ export function renderStartupSummary(input: {
     `下一轮 turn 号: ${startTurn + 1}`,
     `锁: 持有 pid ${recovery.lock.pid}（startedAt ${recovery.lock.startedAt}）`,
   ];
+  if (debounce !== undefined) {
+    lines.push(`[通道/防抖] ${formatChannelDebounceSummary(debounce.config, debounce.groupBatchMinutes)}`);
+  }
   if (skills !== undefined) {
     const skillsLine = renderSkillsRootLine(skills);
     if (skillsLine !== null) lines.push(skillsLine);
@@ -837,6 +891,8 @@ export function createPluginProbe(deps: PluginProbeDeps): PluginProbeHandle {
       servers: [server],
       dataDir: deps.dataDir,
       toolsCache: false,
+      rssSample: false,
+      rssSampler: null,
       emit: () => {},
       requestTimeoutMs: PLUGIN_PROBE_REQUEST_TIMEOUT_MS,
       progressHardCapMs: PLUGIN_PROBE_PROGRESS_HARD_CAP_MS,
@@ -1463,6 +1519,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
         cwd: adapter.rootDir,
         config: {
           dataDir: pluginDataDir,
+          rootDataDir: dataDir,
           ownerIds,
         },
       };
@@ -1630,14 +1687,16 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     runtimeApplyChain = run.catch(() => undefined);
     return run;
   };
+  let activePluginRoutes: PluginRouteTable = pluginRuntime.routes;
   const applyPluginRuntime = (): Promise<void> => applyRuntimeDeclarations(async (currentDeclarations) => {
     pluginRuntime = composePluginRuntime(pluginManager, config.mcp.extraLaunchers);
+    activePluginRoutes = pluginRuntime.routes;
     const owners = mapPluginMcpOwners(config.mcp.servers, pluginRuntime.packages, config.mcp.extraLaunchers);
     pluginMcpOwners = owners;
     replacePluginSkills(pluginRuntime.skillRoots);
     replacePluginHooks(pluginRuntime.hookEntries);
-    pluginToolSyncRef.sync?.();
     await mcpPoolRef.pool?.applyDeclarations(currentDeclarations());
+    pluginToolSyncRef.sync?.();
     await adapterSupervisor.apply(adapterSpecs());
     for (const warning of pluginRuntime.warnings) write(`[插件] ${warning}`);
   });
@@ -1919,7 +1978,9 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    */
   // 阶段播报（`/api/health` 的 `phase`）：接下来这段是通道与协议端（SnowLuma 预热也在这一档）
   startupState.setPhase('channels');
-  const qqChannel = createQqChannelIfConfigured(config.channels.qqOfficial, write, config.dataDir);
+  const qqChannel = createQqChannelIfConfigured(
+    config.channels.qqOfficial, write, config.dataDir, config.channels.debounce.enabled,
+  );
   /**
    * 内置协议端（可选）：`channels.onebot.managed` 有值就由框架把它拉起来。
    *
@@ -1943,16 +2004,37 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * （`OneBotEndpointMemo`：硬下限 10 秒 + 建连失败即失效），所以界面轮询不看盘、
    * 60 秒一次的退避也不会变成 60 秒一次读盘。
    */
+  // 受保护路径（**一份名单、多处消费**）：定义了「谁能改我」的钩子配置 + 本机凭据。
+  //   · fs 写入口（catalog 的 `protectedPaths`）拒绝改写它们；
+  //   · `send_media` 与 OneBot 文本 CQ 内联的外发门均拒绝把它们发给通道。
+  const protectedPaths: readonly string[] = [
+    ...protectedHookPaths(dataDir),
+    ...pluginProtectedPaths(dataDir),
+    keysPath(dataDir),                                    // data/.keys.json：模型与通道密钥
+    join(dataDir, AUTH_FILE_NAME),                        // data/.auth.json：界面密码与会话凭据
+    join(dataDir, WEBHOOK_SECRET_FILE_NAME),              // data/.webhook-secret.json：webhook 专用凭据
+    join(dataDir, UI_TOKEN_FILE),                         // data/.ui-token：遗留共享 token（只读兼容）
+  ];
+  // OneBot CQ 本机媒体内联白名单：仅放行受控媒体子目录，绝不放行 dataDir 根（凭据在根下）
+  const onebotAllowedMediaRoots: readonly string[] = [
+    join(dataDir, 'media'),
+    join(dataDir, 'blobs', 'images'),
+    join(dataDir, 'plugin-data'),
+    join(dataDir, 'agy-attachments'),
+    join(dataDir, 'agy-runtime', 'attachments'),
+  ];
   const managedOnebotDir = config.channels.onebot.managed === undefined
     ? null
     : resolveServiceDir(config.channels.onebot.managed.dir, config.dataDir);
   const onebotChannel = createOneBotChannelIfConfigured(
     config.channels.onebot, write, config.dataDir, managedStatus?.endpoint ?? null,
     managedOnebotDir === null ? null : () => readEndpointFromConfig(managedOnebotDir),
+    { allowedMediaRoots: onebotAllowedMediaRoots, protectedPaths },
   );
   const channels: Map<string, ChannelAdapter> = new Map();
   if (qqChannel !== null) channels.set(qqChannel.name, qqChannel);
   if (onebotChannel !== null) channels.set(onebotChannel.name, onebotChannel);
+  write(`[通道/防抖] ${formatChannelDebounceSummary(config.channels.debounce, config.channels.qqOfficial.groupBatchMinutes)}`);
 
   /**
    * **「我自己是谁」的到达点**（2026-10-11 修的一处"改了等于没改"）。
@@ -2086,20 +2168,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // `deps.workspaceRoot ?? process.cwd()`，而 real-loop 不传它）。**不要**用下面
   // `launch()` 里那个 `join(dataDir, 'workspace')`——那是磁盘事实快照的根，不是工具的根。
   //
-  // 受保护路径（**一份名单、两处消费**）：定义了「谁能改我」的钩子配置 + 本机凭据。
-  //   · fs 写入口（catalog 的 `protectedPaths`）拒绝改写它们；
-  //   · `send_media` 的外发门（媒体投递口的 `protectedPaths`）拒绝把它们发给通道。
-  // 为什么必须共用一份：这两件事挡的是同一批文件——凭据既不该被她改掉，也不该被她交出去
-  // （用户 2026-10-05 点名：她能读 `.keys.json` 不是问题，"发到第三方通道"才是）。名单里
-  // 每一项都指得出它的定义处，不再手写同义字面量。
-  const protectedPaths: readonly string[] = [
-    ...protectedHookPaths(dataDir),
-    ...pluginProtectedPaths(dataDir),
-    keysPath(dataDir),                                    // data/.keys.json：模型与通道密钥
-    join(dataDir, AUTH_FILE_NAME),                        // data/.auth.json：界面密码与会话凭据
-    join(dataDir, WEBHOOK_SECRET_FILE_NAME),              // data/.webhook-secret.json：webhook 专用凭据
-    join(dataDir, UI_TOKEN_FILE),                         // data/.ui-token：遗留共享 token（只读兼容）
-  ];
+  // `protectedPaths` 已在上方通道装配前统一声明，供 OneBot CQ 内联、send_media 与 fs 写入口共用。
   const mediaPoster: MediaPoster | null = channels.size === 0
     ? null
     : createWorkspaceMediaPoster({
@@ -2278,6 +2347,32 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     // 热更这条路是真的生效了，而没生效的那些字段在 `warnings` 与下面的日志里逐条点名。
     emit: (type: string, data: unknown, visibility: Visibility) => { append(type, data, visibility); },
     out: write,
+    onControlledHotFields: ({ fields, next, current }) => {
+      const debounceFields = fields.filter((field) => field.startsWith('channels.debounce.'));
+      if (debounceFields.length === 0) return [];
+      const src = next.channels.debounce;
+      const dst = current.channels.debounce as ChannelDebounceConfig;
+      dst.enabled = src.enabled;
+      dst.baseMs = src.baseMs;
+      dst.extendMs = src.extendMs;
+      dst.maxQuietMs = src.maxQuietMs;
+      dst.maxWaitMs = src.maxWaitMs;
+      dst.guiBaseMs = src.guiBaseMs;
+      dst.excludeSids.splice(0, dst.excludeSids.length, ...src.excludeSids);
+      for (const key of ['groupBaseMs', 'groupExtendMs', 'groupMaxQuietMs', 'groupMaxWaitMs'] as const) {
+        if (src[key] === undefined) {
+          delete dst[key];
+        } else {
+          dst[key] = src[key];
+        }
+      }
+      realLoopRef.current?.onDebounceConfigUpdated();
+      write(
+        `[配置/防抖] 热更生效（${debounceFields.join('、')}）：`
+        + formatChannelDebounceSummary(dst, current.channels.qqOfficial.groupBatchMinutes),
+      );
+      return debounceFields;
+    },
   });
   configWatcher.subscribe((change) => {
     // ── ① 循环那一侧：如实说清"索引字节不动"（它读的是同一份就地改过的 AppConfig）──
@@ -2326,82 +2421,250 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   });
   configWatcher.start();
 
-  if (apiKey !== null) {
-    const ds = new DsClient({
-      // heavy：`models.heavy`（端点 + 密钥）；light：`models.light` 自己的端点与（可能的）密钥。
-      // 两格都**在启动这一拍取定**（`models.` 是 restart 级，见 `config/watcher.ts` 的
-      // `RESTART_REQUIRED_FIELDS`）——所以"界面显示新值、请求还打旧端点"这件事只有当进程
-      // 没真重启时才会出现，而那时的读数见下面那行启动日志与设置页的「现在跑的是」。
+  const liveStream = new LiveStreamHub();
+  const ingressSources = new IngressSourceStore({ dataDir, now });
+  const presence = new PresenceStateMachine({
+    dataDir,
+    now: () => now().getTime(),
+    resolveLabel: (sid) => realLoopRef.current?.resolveChannelName(sid) ?? null,
+  });
+  presence.restoreFromEvents(await readAllEvents(log), now().getTime());
+  const presenceHook = new PresenceHook({
+    presence,
+    log,
+    projection: recovery.projection,
+    timezone: config.timezone ?? 'Asia/Shanghai',
+    now: () => now().getTime(),
+    resolveLabel: (sid) => realLoopRef.current?.resolveChannelName(sid) ?? null,
+    resolvePersonName: (person) => realLoopRef.current?.resolvePersonName(person) ?? null,
+  });
+
+  const subagentRegistry = new SubagentRegistry({
+    enabled: () => config.tools.taskEnabled,
+    log,
+    now: () => now().toISOString(),
+    toolRegistry: () => toolRegistry ?? null,
+    modelVisibility: () => ({ includeDestructive: config.tools.destructiveEnabled }),
+  });
+  await subagentRegistry.hydrateFromLog(log);
+
+  const speakStickerAdvisor: SpeakStickerAdvisor = {
+    async select(input) {
+      if (!adapterSupervisor.hasReadyWorker('linre-stickers')) return null;
+      const res = await adapterSupervisor.request('linre-stickers', 'sticker/select', input);
+      if (res !== null && typeof res === 'object') {
+        return res as SpeakStickerSelectResult;
+      }
+      return null;
+    },
+    async commit(input) {
+      if (!adapterSupervisor.hasReadyWorker('linre-stickers')) return;
+      await adapterSupervisor.request('linre-stickers', 'sticker/commit', input);
+    },
+  };
+
+  const persistEngineMode = (nextMode: 'native' | 'agy'): void => {
+    config.engine = { ...config.engine, mode: nextMode };
+    try {
+      const raw = existsSync(loadedConfig.path) ? readFileSync(loadedConfig.path, 'utf8') : '{}';
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const prevEngine = typeof parsed['engine'] === 'object' && parsed['engine'] !== null && !Array.isArray(parsed['engine'])
+        ? parsed['engine'] as Record<string, unknown>
+        : {};
+      parsed['engine'] = { ...prevEngine, mode: nextMode };
+      writeFileAtomicSync(loadedConfig.path, `${JSON.stringify(parsed, null, 2)}\n`);
+    } catch (err) {
+      write(`[引擎] 持久化 engine.mode=${nextMode} 失败（运行期已切换）：${describeError(err)}`);
+    }
+  };
+
+  const resolveNativeKeyNow = (): string | null =>
+    readApiKey(config.models.heavy, process.env, config.dataDir, 'heavy');
+
+  const createNativeDsClient = (resolvedHeavyKey: string): DsClient => {
+    const curLightKey = readApiKey(config.models.light, process.env, config.dataDir, 'light');
+    const curLightPolicy = lightLaneKeyPolicy(config, curLightKey);
+    const curLightLaneKey: string | null | undefined = curLightPolicy === 'own'
+      ? curLightKey
+      : (curLightPolicy === 'share-heavy' ? undefined : null);
+
+    const degradedCfg = config.models.degraded;
+    const degradedKey = degradedCfg !== undefined
+      ? (readApiKey(degradedCfg, process.env, config.dataDir, null) ?? resolvedHeavyKey)
+      : null;
+    const degradedRoute = degradedCfg !== undefined && degradedCfg.baseUrl.trim() !== '' && degradedCfg.model.trim() !== '' && degradedKey !== null
+      ? {
+        baseUrl: degradedCfg.baseUrl,
+        apiKey: degradedKey,
+        model: degradedCfg.model,
+        ...(degradedCfg.protocol === undefined ? {} : { protocol: degradedCfg.protocol }),
+      }
+      : undefined;
+
+    return new DsClient({
       baseUrl: config.models.heavy.baseUrl,
-      apiKey,
-      /**
-       * light 的端点 / 密钥（2026-10-21 接上：从前这两格**从来没被运行时读过**）。
-       *
-       * `lightBaseUrl` 恒传（它一定有值，缺省就是 heavy 的）；
-       * `lightLaneKey` 三档见 `lightLaneKeyPolicy`：`own` = 那一格解析出来的值，
-       * `undefined` = 与 heavy 同端点、沿用同一把，`null` = 不同端点且没配 ⇒ 发送前报
-       * `missing_api_key`（不借 key，不静默改道）。
-       */
+      apiKey: resolvedHeavyKey,
       lightBaseUrl: config.models.light.baseUrl,
-      ...(lightLaneKey === undefined ? {} : { lightApiKey: lightLaneKey }),
+      ...(curLightLaneKey === undefined ? {} : { lightApiKey: curLightLaneKey }),
       heavyModel: config.models.heavy.model,
       lightModel: config.models.light.model,
-      /**
-       * **三档协议**（`models.<lane>.protocol`，协议回退 C-3，2026-10-21 加）。
-       *
-       * 逐 lane 递进去（配置本来就是逐 lane 的）：`'auto'`（出厂值）= 今天的路（先按 Responses、
-       * 探测到不支持才切 Chat）；`'responses'` = 强制 Responses、永不切；`'chat-completions'` =
-       * 强制走 Chat、不先试 Responses。优先级与判据的唯一实现是 `DsClient.protocolFor`。
-       *
-       * 启动期读一次（`models.*` 是 restart 级，见 `config/watcher.ts` 的 `RESTART_REQUIRED_FIELDS`）；
-       * 环境变量 `IRMIA_DISABLE_CHAT_FALLBACK=1` 仍**压过**这两格（R3 的救急闸）。
-       */
       heavyProtocol: config.models.heavy.protocol ?? 'auto',
       lightProtocol: config.models.light.protocol ?? 'auto',
-      /**
-       * ───────────── 单次请求的三格时限（2026-10-16 加）─────────────
-       *
-       * **这一行原来没有**（`timeoutMs` 不传 ⇒ 落到 `ds-client.ts` 那个硬编码的
-       * `DEFAULT_TIMEOUT_MS = 180_000`），而那个 180s 是**总时限**：计时器在 `send()` 之前
-       * 就起跳、连收流一起算。于是一次正常的长思考会在写到一半时被我们自己的定时器掐断
-       * （实测被掐那一刻已累积 10 万字符推理、断在半句话上），而 `timeout` 又在可重试类别里
-       * ⇒ 掐断 → step 失败 → 输入退回队列 → 下一轮从第一步重跑同一个请求 → 再撞同一堵墙。
-       * 用户的原话是「**不要硬性掐断**，因为现代的大模型**超长思考很正常**。**思考 40 分钟都有可能**」。
-       *
-       * 三格的分工（取值与依据逐条写在 `config.ts` 的 `RequestTimeoutConfig`）：
-       *   · `silenceMs` —— 流式判**静默**（多久没收到任何数据），长思考期间一直在吐分片 ⇒ 撞不到；
-       *   · `hardCapMs` —— 静默之外那道很宽的兜底，抓"一直在吐字但永不结束"（3 小时）；
-       *   · `timeoutMs` —— 非流式（light 的一问一答）仍是总时限，那里没有增量可救。
-       *
-       * 三个数都来自配置（`models.requestTimeout`，出厂 120s / 3h / 180s）；
-       * 它们**不在热更白名单里** ⇒ 改完要重启进程才生效（与 budget.* / wake.* 同一口径）。
-       */
       silenceMs: config.models.requestTimeout.requestSilenceMs,
       hardCapMs: config.models.requestTimeout.requestHardCapMs,
       timeoutMs: config.models.requestTimeout.nonStreamTimeoutMs,
-      /**
-       * **一键关掉协议回退**（用户 R3 的救急闸，2026-10-21）。
-       *
-       * 为什么是环境变量而不是配置项：它是"配置写坏了 / 界面登不上"时用的**最后一根绳子**——
-       * 一个环境变量 + 重启就回到今天，不必打开任何界面，也不会被配置校验挡住。
-       * 与上面三格时限同一条口径：**启动期读一次**（`DsClient` 自己不读 `process.env`，
-       * 否则测试不可控；判据见 `test/protocol-fallback.test.ts` 的第①条）。
-       */
       disableChatFallback: process.env['IRMIA_DISABLE_CHAT_FALLBACK'] === '1',
-      /**
-       * `Retry-After` 被**封顶**时留一行日志（2026-10-18，review P1-08）。
-       *
-       * 为什么非写不可：封顶是"我们改了服务端的建议"，而这件事在别处一点痕迹都没有——
-       * 读日志的人只会看到"退避了 60s"，看不出对端要的其实是 1h，然后会去查错的墙
-       * （以为自己的指数曲线在退避）。原值与实际上限都由 `RetryInfo` 带过来，判据在
-       * `ds-client.ts`（`retryAfterCappedFromMs` 出现 ⇔ 真的截断了），这里只负责印出来。
-       */
+      ...(degradedRoute === undefined ? {} : { degradedRoute }),
       onRetry: (info) => {
         if (info.retryAfterCappedFromMs !== undefined) {
           write(`[模型] 服务端要求等待 ${info.retryAfterCappedFromMs}ms（Retry-After），`
             + `超过上限，已截断为 ${info.delayMs}ms（${info.kind}，第 ${info.attempt} 次失败后）`);
         }
       },
+    });
+  };
+
+  const useAgyEngine = config.engine?.mode === 'agy';
+  let agyEngineClient: AgyEngineClient | null = null;
+  let agyHostBridge: AgyHostMcpBridge | null = null;
+  let engineController: EngineController | null = null;
+
+  const startAgyBundle = async (): Promise<AgyEngineBundle> => {
+    const agyCfg = config.engine?.agy;
+    const heavyModel = agyCfg?.heavyModel ?? 'gemini-4-neon-high';
+    const lightModel = agyCfg?.lightModel ?? 'gemini-4-carbon-low';
+    const driver = agyCfg?.driver ?? 'agy-cli';
+    const permissionMode = agyCfg?.permissionMode ?? 'accept-edits';
+    const workerScript = join(launchCwd, BUILTIN_PLUGINS_DIR_NAME, 'linre-agy-engine', 'engine_worker.py');
+    const workspaceRootForAgy = join(dataDir, 'workspace');
+    mkdirSync(workspaceRootForAgy, { recursive: true });
+
+    const bridge = new AgyHostMcpBridge({
+      getRegistry: () => toolRegistry ?? null,
+      includeDestructive: () => config.tools.destructiveEnabled,
+      onLog: write,
+    });
+    const bridgeInfo = await bridge.start();
+
+    let client: AgyEngineClient | null = null;
+    let initInfo: Awaited<ReturnType<AgyEngineClient['start']>>;
+    try {
+      const pythonCommand = agyCfg?.pythonPath ?? config.deps.paths.python;
+      client = new AgyEngineClient({
+        ...(pythonCommand === undefined ? {} : { pythonCommand }),
+        workerScript,
+        driver,
+        ...(agyCfg?.binaryPath === undefined ? {} : { binaryPath: agyCfg.binaryPath }),
+        dataDir,
+        workspaceRoot: workspaceRootForAgy,
+        heavyModel,
+        lightModel,
+        ...(agyCfg?.effort === undefined ? {} : { effort: agyCfg.effort }),
+        permissionMode,
+        trustFull: config.trust.mode === 'full',
+        ...(agyCfg?.lightRotateTurns === undefined ? {} : { lightRotateTurns: agyCfg.lightRotateTurns }),
+        ...(agyCfg?.lightRotateTokens === undefined ? {} : { lightRotateTokens: agyCfg.lightRotateTokens }),
+        hostMcpUrl: bridgeInfo.url,
+        hostMcpToken: bridgeInfo.token,
+        onLog: write,
+      });
+      initInfo = await client.start();
+    } catch (err) {
+      if (client !== null) {
+        await client.stop().catch(() => undefined);
+      }
+      await bridge.stop().catch(() => undefined);
+      throw err;
+    }
+
+    agyEngineClient = client;
+    agyHostBridge = bridge;
+    write(
+      `[引擎] AGY Python 引擎已就绪（driver=${initInfo.driver}，`
+      + `heavy=${initInfo.heavyModel}，light=${initInfo.lightModel}，`
+      + `续连会话=${initInfo.conversationId ?? '新建'}，回流桥=${bridgeInfo.url}）`,
+    );
+    return {
+      client,
+      bridge,
+      ds: new AgyDsClientAdapter(client) as unknown as DsClientLike,
+      turnEngine: new AgyTurnEngine({
+        engine: client,
+        bridge,
+        liveStream,
+        presence,
+        presenceHook,
+        onLog: write,
+      }),
+    };
+  };
+
+  if (useAgyEngine || apiKey !== null) {
+    let initialDs: DsClientLike;
+    let initialTurnEngine: TurnEngine;
+    let initialAgyBundle: AgyEngineBundle | undefined;
+    if (useAgyEngine) {
+      initialAgyBundle = await startAgyBundle();
+      initialDs = initialAgyBundle.ds;
+      initialTurnEngine = initialAgyBundle.turnEngine;
+    } else {
+      initialDs = createNativeDsClient(apiKey!) as unknown as DsClientLike;
+      initialTurnEngine = new NativeTurnEngine();
+    }
+
+    engineController = new EngineController({
+      initialMode: useAgyEngine ? 'agy' : 'native',
+      initialDs,
+      initialTurnEngine,
+      ...(initialAgyBundle === undefined ? {} : { initialAgyBundle }),
+      isBusy: () => realLoopRef.current?.isBusy() ?? false,
+      checkNativeReady: () => resolveNativeKeyNow() !== null,
+      createNativeDs: () => {
+        const key = resolveNativeKeyNow();
+        if (key === null) throw new Error('未配置 Native 模型密钥');
+        return createNativeDsClient(key) as unknown as DsClientLike;
+      },
+      createAgyBundle: startAgyBundle,
+      getNativeModels: () => ({
+        heavyModel: config.models.heavy.model,
+        lightModel: config.models.light.model,
+      }),
+      getAgyModels: () => ({
+        heavyModel: config.engine?.agy?.heavyModel ?? 'gemini-4-neon-high',
+        lightModel: config.engine?.agy?.lightModel ?? 'gemini-4-carbon-low',
+        driver: config.engine?.agy?.driver ?? 'agy-cli',
+      }),
+      persistMode: persistEngineMode,
+      onSwitched: (payload) => {
+        if (payload.to === 'native') {
+          agyEngineClient = null;
+          agyHostBridge = null;
+        }
+        const ev = append('engine/switched', payload, 'internal');
+        applyOne(recovery.projection, ev);
+      },
+      onLog: write,
+    });
+
+    const ds = engineController.ds as unknown as DsClient;
+    const turnEngine: TurnEngine = engineController.turnEngine;
+
+    engineController.ds.subscribeDegraded((rawInfo) => {
+      const info = rawInfo as DegradedChangeEvent;
+      if (info.degraded) {
+        const ev = append('model/degraded', {
+          lane: info.lane,
+          reason: info.reason,
+        }, 'internal');
+        applyOne(recovery.projection, ev);
+        write(`[模型] ${info.lane} 车道已自动降级改道至备用端点 ${info.model}（${info.reason}）`);
+      } else {
+        const ev = append('model/restored', {
+          lane: info.lane,
+        }, 'internal');
+        applyOne(recovery.projection, ev);
+        write(`[模型] ${info.lane} 车道主端点探活恢复，已切回主路由 ${info.model}`);
+      }
     });
     /**
      * 插件模型通道的实现（`model/generate`）。
@@ -2455,9 +2718,12 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
         ? Math.min(4_096, Math.trunc(maxTokensRaw))
         : undefined;
       const timeoutRaw = request['timeoutMs'];
-      const timeoutMs = typeof timeoutRaw === 'number' && Number.isFinite(timeoutRaw) && timeoutRaw > 0
-        ? Math.min(30_000, Math.trunc(timeoutRaw))
-        : 10_000;
+      const baseTimeoutMs = typeof timeoutRaw === 'number' && Number.isFinite(timeoutRaw) && timeoutRaw > 0
+        ? Math.min(useAgyEngine ? 60_000 : 30_000, Math.trunc(timeoutRaw))
+        : (useAgyEngine ? 30_000 : 10_000);
+      const timeoutMs = useAgyEngine
+        ? Math.max(imageParts.length > 0 ? 45_000 : 25_000, baseTimeoutMs)
+        : baseTimeoutMs;
       const response = await ds.generate({
         lane,
         input: dsInput,
@@ -2680,7 +2946,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // ask_human 的回执要报"多久没人答会告诉你"（design §6.1）：与 real-loop 落 human/expired
       // 读的是同一个配置值，两处各写一个数必然漂移
       askHumanTimeoutMs: config.tools.askHumanTimeoutMin * 60_000,
-      userSpoke: () => realLoopRef.current?.userSpokeNow() ?? null,
+      userSpoke: (scope) => realLoopRef.current?.userSpokeNow(scope) ?? null,
+      userSpokeSince: (scope, sinceEpoch) => realLoopRef.current?.userSpokeSince(scope, sinceEpoch) ?? null,
       // read_channel 的两个注入点（v32）：消息要现读日志、名字要现读她的别名表与联系人表，
       // 两样都在循环层手里（它持有 EventLog 与会话簿）。catalog 先于 RealLoop 就位，
       // 所以同样走惰性取值——调用发生在 turn 里，那一刻的循环才是要用的那个。
@@ -2748,6 +3015,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
           // 单条工具回执的上限：**与父循环同一份配置**（父那处在 real-loop 的 agentDeps）。
           // 子代理的上下文同样是她的上下文那一类东西，不能因为"派了个子代理"就没有这条界。
           blobOffload: { dataDir },
+          subagentRegistry,
         };
       },
       // 后台任务管理器惰性取值：装配顺序上 catalog 先于 jobManager 的其它消费方就位
@@ -2765,6 +3033,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
         replyPoster,
       }),
       ...(mediaPoster === null ? {} : { mediaPoster }),
+      stickerAdvisor: speakStickerAdvisor,
       // "正在输入"：只在配置开着（且装了通道）时才有这一下——关掉时连口子都不传
       ...(inputNotifyPoster === null ? {} : { inputNotify: inputNotifyPoster }),
       onPersonaUpdated: () => {
@@ -2778,29 +3047,68 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       },
     });
     const registry = catalog.registry;
+    const registeredPluginTools = new Set<string>();
     pluginToolSyncRef.sync = () => {
-      for (const tool of composePluginTools(pluginRuntime.packages).entries) {
+      const composedTools = composePluginTools(pluginRuntime.packages);
+      for (const warning of composedTools.warnings) write(`[插件] ${warning}`);
+      const entries = composedTools.entries;
+      const serverByName = new Map(pluginRuntime.mcpServers.map((server) => [server.name, server]));
+      const nextNames = new Set(entries.map((tool) => tool.name));
+      for (const oldName of [...registeredPluginTools]) {
+        if (nextNames.has(oldName)) continue;
+        registry.unregister(oldName);
+        registeredPluginTools.delete(oldName);
+      }
+      for (const tool of entries) {
+        const serverEntry = serverByName.get(tool.server);
+        const defaultTimeout = serverEntry?.requestTimeoutMs ?? DEFAULT_MCP_TOOL_TIMEOUT_MS;
+        const attrs = mcpPoolRef.pool?.resolveAttributes(tool.server, tool.tool)
+          ?? (serverEntry !== undefined ? resolveToolAttributes(serverEntry, tool.tool, defaultTimeout) : null);
+        const sideEffect = attrs?.sideEffect ?? 'destructive';
+        const executionMode = attrs?.executionMode ?? 'exclusive';
+        const timeoutMs = Math.max(attrs?.timeoutMs ?? defaultTimeout, serverEntry?.requestTimeoutMs ?? 0);
         try {
           registry.register({
             name: tool.name,
             description: tool.description,
             parameters: tool.parameters,
-            executionMode: 'parallel',
-            sideEffect: 'none',
-            timeoutMs: 150000,
-            handler: async (args) => {
+            executionMode,
+            sideEffect,
+            timeoutMs,
+            handler: async (args, ctx) => {
               const pool = mcpPoolRef.pool;
               if (pool === null) throw new Error('MCP 池尚未就绪');
-              return await pool.callTool(tool.server, tool.tool, args);
+              return await pool.callTool(tool.server, tool.tool, args, {
+                signal: ctx.signal,
+                timeoutMs,
+              });
             },
           }, { replace: true });
+          registeredPluginTools.add(tool.name);
         } catch (error) {
           write(`[插件] 工具 ${tool.name} 未注册：${describeError(error)}`);
         }
       }
+      agyHostBridge?.notifyToolsChanged();
     };
     pluginToolSyncRef.sync();
     toolRegistry = registry;
+    subagentRegistry.setResumeRunner(createSubagentResumeRunner(() => {
+      const live = registryRef.registry;
+      if (live === null) return null;
+      return {
+        log,
+        ds,
+        registry: live,
+        projection: recovery.projection,
+        persona,
+        now: () => now().toISOString(),
+        timezone: config.timezone ?? 'Asia/Shanghai',
+        modelVisibility: { includeDestructive: config.tools.destructiveEnabled },
+        blobOffload: { dataDir },
+        subagentRegistry,
+      };
+    }, subagentRegistry));
     // 填上那个惰性格子（见上面 registryRef 的注释）：`task` 的取值器从这一刻起拿得到父注册表
     registryRef.registry = registry;
     // 填上 vision 的记账格子（与上面同一手法，也同一个理由）：注册表已经造好，而适配器
@@ -2846,13 +3154,21 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       log, dataDir, projection: recovery.projection, now,
       adapterEventBus,
       timezone: config.timezone ?? 'Asia/Shanghai',
-      ds, registry, persona, config, out: write,
+      ds,
+      ...(turnEngine === undefined ? {} : { turnEngine }),
+      liveStream,
+      presence,
+      presenceHook,
+      registry, persona, config, out: write,
       mcpDeclarations,
       // 插件组合变了 ⇒ 常驻索引必须在下一拍失效（否则撤走的 server 会留在模型索引里）
       pluginRevision: () => pluginRuntime.revision,
       // 插件提示行（协议 v2 `prompt/render`）：每步现取，按插件 id 稳定排序（见 collector 的注释）。
       pluginPromptLines: collectPluginPromptLines,
-      onTurnBoundary: async () => { await circuitBreaker?.drain(); },
+      onTurnBoundary: async () => {
+        await circuitBreaker?.drain();
+        await engineController?.applyPendingSwitchIfAny();
+      },
       // 版本号（`runtime/restart` 的通报里要说"你现在跑的是哪一版"）：给的是**同一个常量**
       // ——`session/start.version` 写的也是它。循环自己不去盘上读 `package.json`：
       // 版本号的唯一真相源就是这一行（见它的注释），多读一处就是多一个会漂的口径。
@@ -2879,22 +3195,15 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // 而不只是"没注册"。
       ...(config.tools.taskEnabled ? { taskRuntime: {} } : {}),
     });
-    write(`[模型] 已配置 ${config.models.heavy.model}（key 来自环境变量 ${config.models.heavy.apiKeyEnv} 或本地密钥文件），`
-      + `工具 ${registry.listForModel({ includeDestructive: config.tools.destructiveEnabled }).length} 件可用`
-      + `（注册 ${registry.size} 件，其余被 destructive 策略或工具开关挡在模型视线外）`);
-    /**
-     * **「现在跑的是什么」的第一份读数**（2026-10-21）。
-     *
-     * 为什么非印不可：界面上直到今天都**没有一个"现在在用哪个端点"的读数**，而设置页读的是
-     * 盘上那份（`?source=saved`）——于是"改了 light 的端点、重启没真换进程"在屏幕上看起来
-     * 一切正常，实际请求还打在旧端点上。这一行把两条 lane 的**启动值**（= 本进程真正会用的）
-     * 与**密钥来源**一起说清：key 从环境变量来时会压过设置页刚写进 `.keys.json` 的那把，
-     * 这正是"填了新 key 却还是 401"那种现场的唯一解释。
-     *
-     * 格式与设置页那行「现在跑的是 …」同源（同两个值：`models.<lane>.model` / `.baseUrl`），
-     * 所以人和界面不会读到两种说法。
-     */
-    write(describeLaneReadout(config, lightLaneKey));
+    if (useAgyEngine) {
+      write(`[模型] 主脑与 light 车道均走 AGY Python 引擎（heavy=${ds.modelFor('heavy')}，light=${ds.modelFor('light')}），`
+        + `宿主工具 ${registry.listForModel({ includeDestructive: config.tools.destructiveEnabled }).length} 件已通过回流桥挂载`);
+    } else {
+      write(`[模型] 已配置 ${config.models.heavy.model}（key 来自环境变量 ${config.models.heavy.apiKeyEnv} 或本地密钥文件），`
+        + `工具 ${registry.listForModel({ includeDestructive: config.tools.destructiveEnabled }).length} 件可用`
+        + `（注册 ${registry.size} 件，其余被 destructive 策略或工具开关挡在模型视线外）`);
+      write(describeLaneReadout(config, lightLaneKey));
+    }
   } else {
     loop = new FakeLoop({
       log,
@@ -3008,11 +3317,24 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
        */
       configPath: loadedConfig.path,
       plugins: pluginManager,
-      // 启停插件当场热重组装（技能根/hooks/MCP 声明），不再以「重启后生效」收尾；
+      // 启停与重载插件当场热重组装（技能根/hooks/工具/MCP/v2 适配器），不再以「重启后生效」收尾；
       // 与熔断器共用 `applyPluginRuntime` 这一条管道，重组装彼此串行。
       pluginApply: applyPluginRuntime,
+      builtinPluginsDir: join(launchCwd, BUILTIN_PLUGINS_DIR_NAME),
       // 管理视图（/api/skills、/api/mcp）要看到插件贡献：给的是函数，读的永远是当下这一份组合
       pluginRuntime: () => pluginRuntime,
+      pluginRoutes: () => activePluginRoutes,
+      adapterSupervisor,
+      subagents: subagentRegistry,
+      ingressSources,
+      liveStream,
+      ...(engineController === null ? {} : { engineController }),
+      ...(loop instanceof RealLoop
+        ? {
+            ownerStopDirect: (where?: string, text?: string) => (loop as RealLoop).ownerStopDirect(where, text),
+            probeFailPause: () => (loop as RealLoop).probeFailPause(),
+          }
+        : {}),
       pluginApi: async ({ pluginId, suffix, query, body }) => {
         if (pluginId === 'views') {
           const running = new Set(
@@ -3102,6 +3424,9 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       },
       // 关键词热更：改完下一句消息就按新名单判（回调只换运行期那份，盘上那份已在命令里写好）
       onMentionKeywords: (keywords) => { mentionKeywords = [...keywords]; },
+      onChannelDebounce: () => {
+        realLoopRef.current?.onDebounceConfigUpdated();
+      },
       // 「界面聊天框里那句就是人开口」——本模块自己 appendSync 落的 wake/manual 不经过
       // `RealLoop.wake()`（那是 WakeSink 的正门），所以在这里补一次通报：不补，她正在说的
       // 那半截话会照旧说完（用户 2026-10-03 17:38 那轮，注释见 WebServerDeps.noteUserSpoke）。
@@ -3293,6 +3618,10 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       loop.wake({ type: 'wake/channel', data: byKeyword ? { ...data, mentionsMe: true } : data });
       return;
     }
+    if (presenceHook.shouldElevateForPresence(data, now().getTime())) {
+      loop.wake({ type: 'wake/channel', data: { ...data, wakeReason: 'presence' } });
+      return;
+    }
     // 信箱这条路口同样要补（规则在 channel/inbox.ts 的 msgSeqOf）：不补的话平台给不出序号的
     // 那两类消息每一条都是 0，未读永远算不出来。
     appendWithSeq(
@@ -3313,6 +3642,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * `msgSeq` 补成事件 seq：与 `channel/message` 同一条规则（`msgSeqOf`），
    * 这样将来若有人给 notice 算未读，口径不会分叉。
    */
+  const pokeWakeGate = new PokeWakeGate();
   const onChannelNotice = (data: ChannelNoticeData): void => {
     // 平台原样给的载荷先过一遍形状检查：**畸形不落库**（一条渲染不出来的事件会让
     // read_channel 每次翻到这儿都多一行空的）
@@ -3322,6 +3652,15 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       (seq) => ({ ...data, msgSeq: seq }),
       'internal',
     );
+    // 戳我定向唤醒（30s 冷却防刷）：仅 target 为自己且 actor 非自己时触发一次 wake/channel
+    const pokeWake = pokeWakeGate.tryBuildWake(data, {
+      selfIdentity,
+      namer: (id) => realLoopRef.current?.resolvePersonName(id) ?? '',
+      nowMs: now().getTime(),
+    });
+    if (pokeWake !== null) {
+      loop.wake({ type: 'wake/channel', data: pokeWake });
+    }
   };
 
   if (qqChannel !== null) {
@@ -3368,9 +3707,13 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     recovery,
     timers,
     startTurn,
-    mode: apiKey !== null ? 'real' : 'fake',
+    mode: loop instanceof RealLoop ? 'real' : 'fake',
     persona,
     skills: skillRoots,
+    debounce: {
+      config: config.channels.debounce,
+      groupBatchMinutes: config.channels.qqOfficial.groupBatchMinutes,
+    },
   }));
   if (backfilled > 0) {
     write(`[唤醒源/timer] 补记 ${backfilled} 条恢复期已触发的定时器（wake/timer 已入队）`);
@@ -3493,14 +3836,39 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     await pluginProbe.cancelAll();
     await circuitBreaker?.stop();
     await runtimeApplyChain;
-    await adapterSupervisor.stop();
     await loop.stop();
+    await adapterSupervisor.stop();
+    liveStream.dispose();
+
+    if (engineController !== null) {
+      try {
+        await engineController.dispose();
+      } catch (err) {
+        write(`[退出] 引擎控制器停止失败：${describeError(err)}`);
+      }
+    }
+
+    if (agyEngineClient !== null) {
+      try {
+        await agyEngineClient.stop();
+        write('[退出] AGY Python 引擎与子进程已停止');
+      } catch (err) {
+        write(`[退出] AGY Python 引擎停止失败：${describeError(err)}`);
+      }
+    }
+    if (agyHostBridge !== null) {
+      try {
+        await agyHostBridge.stop();
+      } catch (err) {
+        write(`[退出] AGY 宿主回流桥停止失败：${describeError(err)}`);
+      }
+    }
 
     // MCP server 是**别人的进程**：框架拉起来的就得由框架收尸（与上面协议端同一条纪律）。
     // 走池自己的关机序列，收不掉时如实说出是哪几个——"留了一个孤儿进程"必须看得见。
     if (mcpPoolRef.pool !== null) {
       try {
-        const reports = await mcpPoolRef.pool.shutdown();
+        const reports = await mcpPoolRef.pool.shutdown({ permanent: true });
         for (const report of reports) {
           write(`[退出] MCP server ${report.name} 已停止（${report.reason}：${report.stages.join(' → ')}）`);
         }
@@ -3547,7 +3915,10 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   loop.start();
   // 保活跟着主循环起拍（`start()` 会**先跑一拍**：布防当场就有一次"界面在不在"的读数）
   guiGuardRef.guard?.start();
-  write(`[运行] 唤醒源 ${sources.length} 个已布防（日志目录 ${EVENT_LOG_DIR_NAME}/），假循环整装待发`);
+  const loopLabel = loop instanceof RealLoop
+    ? (useAgyEngine ? 'AGY 引擎真循环' : '真循环')
+    : '假循环';
+  write(`[运行] 唤醒源 ${sources.length} 个已布防（日志目录 ${EVENT_LOG_DIR_NAME}/），${loopLabel}整装待发`);
 
   return { dataDir, loop, sources, recovery, config, persona, webServer, stop };
 }
@@ -3560,6 +3931,7 @@ function createQqChannelIfConfigured(
   channelConfig: AppConfig['channels']['qqOfficial'],
   write: (line: string) => void,
   dataDir: string | null = null,
+  debounceEnabled = true,
 ): QqOfficialChannel | null {
   if (!channelConfig.enabled) {
     write('[通道/QQ] 未启用（config.channels.qqOfficial.enabled=false），跳过');
@@ -3591,7 +3963,9 @@ function createQqChannelIfConfigured(
   const fromEnv = (process.env[channelConfig.appIdEnv] ?? '').trim() !== '';
   const source = fromEnv ? `环境变量 ${channelConfig.appIdEnv}` : '本地密钥文件 data/.keys.json';
   write(`[通道/QQ] 已装配（appId 来自${source}）：网关长连接，intents=1<<25（群@与单聊）`
-    + `；群消息攒批 ${channelConfig.groupBatchMinutes} 分钟（0 = 每条都唤醒）`);
+    + (debounceEnabled
+      ? `；群与私聊已由入站滑窗防抖接管（groupBatchMinutes=${channelConfig.groupBatchMinutes} 仅作关闭防抖时的兜底）`
+      : `；滑窗防抖已关闭，群消息攒批 ${channelConfig.groupBatchMinutes} 分钟（0 = 每条都唤醒）`));
   return channel;
 }
 
@@ -3645,6 +4019,10 @@ function createOneBotChannelIfConfigured(
    * 读盘频率与失效条件在 `OneBotEndpointMemo`（缓存 + 硬下限 10 秒），这里只提供读法。
    */
   resolveEndpoint: (() => { wsUrl: string; accessToken: string } | null) | null = null,
+  mediaSecurity?: {
+    readonly allowedMediaRoots?: readonly string[];
+    readonly protectedPaths?: readonly string[];
+  },
 ): OneBotChannel | null {
   if (!channelConfig.enabled) {
     write('[通道/OneBot] 未启用（config.channels.onebot.enabled=false），跳过');
@@ -3687,6 +4065,8 @@ function createOneBotChannelIfConfigured(
     wsUrl,
     ...(accessToken === null ? {} : { accessToken }),
     ...(resolveEndpoint === null ? {} : { resolveEndpoint }),
+    ...(mediaSecurity?.allowedMediaRoots === undefined ? {} : { allowedMediaRoots: mediaSecurity.allowedMediaRoots }),
+    ...(mediaSecurity?.protectedPaths === undefined ? {} : { protectedPaths: mediaSecurity.protectedPaths }),
     log,
   });
   write(`[通道/OneBot] 已装配：连 ${wsUrl}（正向 ws，群@与单聊/群聊全量；回复无被动窗口限制）`

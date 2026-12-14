@@ -1,14 +1,45 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, statSync, statfsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { delimiter, extname, join, resolve } from 'node:path';
 
-export const PRIVACY_TITLE_PATTERN = /1password|bitwarden|keepass|password|密码|token|secret|apikey|private|incognito|无痕|隐私/iu;
-export const EVERYTHING_ES_PATH = 'C:\\Users\\admin\\Documents\\_tools\\everything\\es.exe';
+export const PRIVACY_TITLE_PATTERN = /1password|bitwarden|keepass|password|密码|token|secret|apikey|api_key|private|incognito|无痕|隐私|otp|2fa|authenticator|wallet|私钥|助记词|支付宝|alipay|credential|keychain|vault|\.env/iu;
+export const PRIVACY_PROCESS_PATTERN = /^(1password|bitwarden|keepass|keepassxc|enpass|dashlane|lastpass|authy|winauth)$/iu;
 const TEMP_EXTENSIONS = new Set(['.crdownload', '.tmp', '.part', '.download', '.partial']);
 const PS_TIMEOUT_MS = 3500;
 const ES_TIMEOUT_MS = 3000;
 const RECENT_WINDOW_MS = 30 * 60 * 1000;
+const DEFAULT_WINDOW_CACHE_TTL_MS = 3000;
+
+export function resolveEverythingEsPath(options = {}) {
+  const existsFn = options.existsFn ?? existsSync;
+  const env = options.env ?? process.env;
+  const home = options.homedir ?? homedir();
+
+  const candidates = [];
+  if (typeof options.esPath === 'string' && options.esPath.trim() !== '') {
+    candidates.push(resolve(options.esPath.trim()));
+  }
+  const fromEnv = typeof env.EVERYTHING_ES_PATH === 'string' ? env.EVERYTHING_ES_PATH.trim() : '';
+  if (fromEnv !== '') {
+    candidates.push(resolve(fromEnv));
+  }
+  candidates.push(join(home, 'Documents', '_tools', 'everything', 'es.exe'));
+  const pathRaw = typeof env.PATH === 'string' ? env.PATH : '';
+  for (const dir of pathRaw.split(delimiter)) {
+    const trimmed = dir.trim();
+    if (trimmed) candidates.push(join(trimmed, 'es.exe'));
+  }
+  if (env.ProgramFiles) candidates.push(join(env.ProgramFiles, 'Everything', 'es.exe'));
+  if (env['ProgramFiles(x86)']) candidates.push(join(env['ProgramFiles(x86)'], 'Everything', 'es.exe'));
+
+  for (const candidate of candidates) {
+    if (candidate && existsFn(candidate)) return candidate;
+  }
+  return '';
+}
+
+export const EVERYTHING_ES_PATH = resolveEverythingEsPath();
 
 const PS_SCRIPT = [
   '$ProgressPreference = "SilentlyContinue"',
@@ -55,11 +86,21 @@ export function clipChars(text, max) {
   return max <= 1 ? chars.slice(0, max).join('') : `${chars.slice(0, max - 1).join('')}…`;
 }
 
-export function redactWindowTitle(title, hideAll = false) {
+export function redactWindowTitle(title, hideAll = false, processName = '') {
+  if (processName && PRIVACY_PROCESS_PATTERN.test(String(processName).trim())) {
+    return '[隐私窗口]';
+  }
   const clean = String(title ?? '').replace(/\s+/gu, ' ').trim();
   if (clean === '') return '';
   if (PRIVACY_TITLE_PATTERN.test(clean)) return '[隐私窗口]';
   if (hideAll) return '[已隐藏]';
+  return clean;
+}
+
+export function redactFileName(name) {
+  const clean = String(name ?? '').trim();
+  if (!clean) return '';
+  if (PRIVACY_TITLE_PATTERN.test(clean)) return '[隐私文件]';
   return clean;
 }
 
@@ -75,11 +116,22 @@ function execFileAsync(command, args, timeout) {
   });
 }
 
+let windowSampleCache = { atMs: 0, hideAll: false, value: null };
+
 export async function sampleWindows(options = {}) {
   const platform = options.platform ?? process.platform;
   const hideAll = Boolean(options.hideWindowTitles);
   if (platform !== 'win32' || options.disablePowerShell || process.env.LINRE_AMBIENT_NO_PS === '1') {
     return { fgProcess: '', fgTitle: '', idleSeconds: null, windows: [] };
+  }
+  const cacheTtlMs = options.execRunner ? 0 : Math.max(0, Number(options.cacheTtlMs ?? DEFAULT_WINDOW_CACHE_TTL_MS));
+  if (
+    cacheTtlMs > 0
+    && windowSampleCache.value
+    && windowSampleCache.hideAll === hideAll
+    && (Date.now() - windowSampleCache.atMs) < cacheTtlMs
+  ) {
+    return windowSampleCache.value;
   }
   const runner = options.execRunner ?? execFileAsync;
   const res = await runner(
@@ -100,7 +152,7 @@ export async function sampleWindows(options = {}) {
     return { fgProcess: '', fgTitle: '', idleSeconds: null, windows: [] };
   }
   const fgProcess = typeof parsed.fgProcess === 'string' ? parsed.fgProcess.trim() : '';
-  const fgTitle = redactWindowTitle(parsed.fgTitle, hideAll);
+  const fgTitle = redactWindowTitle(parsed.fgTitle, hideAll, fgProcess);
   const idleSeconds = typeof parsed.idleSeconds === 'number' && Number.isFinite(parsed.idleSeconds) && parsed.idleSeconds >= 0
     ? Math.floor(parsed.idleSeconds)
     : null;
@@ -112,14 +164,18 @@ export async function sampleWindows(options = {}) {
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const proc = typeof item.p === 'string' ? item.p.trim() : '';
-    const title = redactWindowTitle(item.t, hideAll);
+    const title = redactWindowTitle(item.t, hideAll, proc);
     if (proc === '') continue;
     const key = `${proc}::${title}`;
     if (seen.has(key)) continue;
     seen.add(key);
     windows.push({ process: proc, title });
   }
-  return { fgProcess, fgTitle, idleSeconds, windows };
+  const sample = { fgProcess, fgTitle, idleSeconds, windows };
+  if (cacheTtlMs > 0) {
+    windowSampleCache = { atMs: Date.now(), hideAll, value: sample };
+  }
+  return sample;
 }
 
 function isSkippedFile(name) {
@@ -157,7 +213,7 @@ export function collectRecentFiles(options = {}) {
         const ageMs = Math.max(0, nowMs - st.mtimeMs);
         if (Number.isFinite(maxAgeMs) && ageMs > maxAgeMs) continue;
         files.push({
-          name: dirent.name,
+          name: redactFileName(dirent.name),
           dir: dirLabel,
           path: fullPath,
           sizeBytes: st.size,
@@ -200,10 +256,12 @@ export function collectStorage(options = {}) {
   const tempPath = options.tempDir ?? tmpdir();
   const drives = [];
   if (platform === 'win32') {
-    for (const letter of ['C:\\', 'D:\\']) {
-      if (letter === 'C:\\' || existsFn(letter)) {
+    const letters = ['C', 'D', 'E', 'F', 'G', 'H'];
+    for (const ch of letters) {
+      const letter = `${ch}:\\`;
+      if (ch === 'C' || existsFn(letter)) {
         const freeGb = readDriveFreeGb(letter, statfsFn);
-        if (freeGb !== null) drives.push({ drive: letter.slice(0, 2), freeGb });
+        if (freeGb !== null) drives.push({ drive: `${ch}:`, freeGb });
       }
     }
   } else {
@@ -302,13 +360,27 @@ export function formatAmbientLine(sample, config = {}, maxChars = 160) {
 }
 
 export async function searchEverything(query, options = {}) {
-  const esPath = options.esPath ?? EVERYTHING_ES_PATH;
   const existsFn = options.existsFn ?? existsSync;
-  if (!existsFn(esPath)) return { available: false, results: [] };
+  const esPath = resolveEverythingEsPath({
+    esPath: options.esPath,
+    existsFn,
+    env: options.env,
+    homedir: options.homedir,
+  });
+  if (!esPath) return { available: false, results: [] };
   const cleanQuery = String(query ?? '').replace(/[\r\n\0]/gu, ' ').trim();
   if (cleanQuery === '') return { available: true, results: [] };
+  // 防 Everything CLI 选项参数注入：拒绝以 '-' 或 '/' 开头的开关型查询，并强制使用 '--' 分隔查询正文
+  if (/^[-/]/u.test(cleanQuery) || /(?:^|\s)-(?:export|save|config|instance|ipc)/iu.test(cleanQuery)) {
+    return {
+      available: true,
+      rejected: true,
+      error: '查询词禁止以命令行开关（- /）开头或包含导出选项',
+      results: [],
+    };
+  }
   const runner = options.execRunner ?? execFileAsync;
-  const res = await runner(esPath, ['-p', '-n', '20', cleanQuery], options.timeoutMs ?? ES_TIMEOUT_MS);
+  const res = await runner(esPath, ['-p', '-n', '20', '--', cleanQuery], options.timeoutMs ?? ES_TIMEOUT_MS);
   if (!res.ok) return { available: true, results: [] };
   const results = res.stdout
     .split(/\r?\n/gu)

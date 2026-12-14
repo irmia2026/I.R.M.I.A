@@ -104,6 +104,10 @@ export const DEFAULT_MAX_DELAY_MS = 30_000;
 export const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 /** `empty` 的有限重试上限（§4.14 表：有限重试 3 次后走降级链） */
 export const EMPTY_MAX_ATTEMPTS = 3;
+/** 降级改道默认连续失败阈值（LINRE-002：连续 3 次失败后切入备用路由） */
+export const DEFAULT_DEGRADED_THRESHOLD = 3;
+/** 降级改道后定时探活主端点的默认间隔（毫秒，默认 5 分钟） */
+export const DEFAULT_DEGRADED_PROBE_INTERVAL_MS = 300_000;
 /** 部署标识默认值：KVCache 调度亲和用；字符集限 [a-zA-Z0-9\-_]，≤512 */
 export const DEFAULT_DEPLOYMENT_USER = 'irmia-agent';
 /** 服务端错误信息截断：进日志也进告警，不把整页 HTML 带进去 */
@@ -822,6 +826,54 @@ export interface DsClientOptions {
   disableChatFallback?: boolean;
   /** 结论缓存的注入点：测试要"跨 client 共享同一份结论"时传它；生产不传（本实例独占一份） */
   registry?: ProtocolRegistry;
+  /**
+   * 降级备用路由配置（LINRE-002 A+B）：连续失败达阈值后自动改道至此端点，
+   * 强制替换请求 `model` 为 `degradedRoute.model`，并按 `probeIntervalMs` 探活主端点以回切。
+   */
+  degradedRoute?: DsDegradedRouteOptions;
+  /** 降级改道 / 探活恢复事件监听（多播版见 {@link DsClient.subscribeDegraded}） */
+  onDegradedChange?: (event: DegradedChangeEvent) => void;
+}
+
+export interface DsDegradedRouteOptions {
+  baseUrl: string;
+  apiKey: string | null;
+  model: string;
+  protocol?: ModelProtocolPreference;
+  /** 触发改道的连续失败次数阈值，默认 {@link DEFAULT_DEGRADED_THRESHOLD}（3） */
+  threshold?: number;
+  /** 改道后探活主端点的间隔（毫秒），默认 {@link DEFAULT_DEGRADED_PROBE_INTERVAL_MS}（300_000） */
+  probeIntervalMs?: number;
+}
+
+export type DegradedChangeEvent =
+  | { degraded: true; lane: ModelLane; reason: string; model: string; baseUrl: string }
+  | { degraded: false; lane: ModelLane; model: string; baseUrl: string };
+
+interface NormalizedDegradedRoute {
+  readonly baseUrl: string;
+  readonly apiKey: string | null;
+  readonly model: string;
+  readonly protocol: ModelProtocolPreference;
+  readonly threshold: number;
+  readonly probeIntervalMs: number;
+}
+
+interface LaneDegradedState {
+  consecutiveFailures: number;
+  degraded: boolean;
+  lastProbeAtMs: number;
+  probing: boolean;
+}
+
+interface ResolvedRoute {
+  readonly lane: ModelLane;
+  readonly baseUrl: string;
+  readonly apiKey: string | null;
+  readonly model: string;
+  readonly protocol: ModelProtocolPreference;
+  readonly degraded: boolean;
+  readonly probing: boolean;
 }
 
 interface RequestHandle {
@@ -903,6 +955,15 @@ export class DsClient {
    * `attempts`，成功路径恒写 0（`agent-loop.ts` 里那条 TODO）。
    */
   private readonly retryListeners = new Set<(info: RetryInfo) => void>();
+  /** 降级改道 / 探活回切的多播监听 */
+  private readonly degradedListeners = new Set<(event: DegradedChangeEvent) => void>();
+  /** 归一化后的备用路由配置；未配置则为 null（行为与改造前逐字节一致） */
+  private readonly degradedRoute: NormalizedDegradedRoute | null;
+  /** 每条 lane 独立的降级改道状态机 */
+  private readonly laneDegraded: Record<ModelLane, LaneDegradedState> = {
+    heavy: { consecutiveFailures: 0, degraded: false, lastProbeAtMs: 0, probing: false },
+    light: { consecutiveFailures: 0, degraded: false, lastProbeAtMs: 0, probing: false },
+  };
   /** 连续失败计数：成功即清零；随错误外抛供 §4.6 失败刹车使用 */
   private streak = 0;
   /** 最近一次**真发出去**的请求用的协议（`null` = 本进程还没发过）；只读接口见 {@link lastProtocol} */
@@ -941,7 +1002,18 @@ export class DsClient {
     this.registry = options.registry ?? new ProtocolRegistry({
       disabled: options.disableChatFallback === true,
     });
+    this.degradedRoute = options.degradedRoute === undefined
+      ? null
+      : {
+        baseUrl: stripTrailingSlash(options.degradedRoute.baseUrl),
+        apiKey: options.degradedRoute.apiKey,
+        model: options.degradedRoute.model,
+        protocol: options.degradedRoute.protocol ?? 'auto',
+        threshold: Math.max(1, Math.floor(options.degradedRoute.threshold ?? DEFAULT_DEGRADED_THRESHOLD)),
+        probeIntervalMs: Math.max(0, Math.floor(options.degradedRoute.probeIntervalMs ?? DEFAULT_DEGRADED_PROBE_INTERVAL_MS)),
+      };
     if (options.onRetry !== undefined) this.retryListeners.add(options.onRetry);
+    if (options.onDegradedChange !== undefined) this.degradedListeners.add(options.onDegradedChange);
   }
 
   /**
@@ -966,27 +1038,122 @@ export class DsClient {
     }
   }
 
-  /** lane → 端点模型；降级链用 `DsRequest.model` 覆盖 */
+  /** 订阅降级改道 / 探活恢复事件（多播 + 幂等退订） */
+  subscribeDegraded(listener: (event: DegradedChangeEvent) => void): () => void {
+    this.degradedListeners.add(listener);
+    return () => { this.degradedListeners.delete(listener); };
+  }
+
+  /** 查询指定 lane 当前是否处于降级改道态 */
+  isDegraded(lane: ModelLane): boolean {
+    return this.degradedRoute !== null && this.laneDegraded[lane].degraded;
+  }
+
+  private notifyDegradedChange(event: DegradedChangeEvent): void {
+    for (const listener of this.degradedListeners) {
+      try {
+        listener(event);
+      } catch {
+        /* 观测回调抛错不影响主流程 */
+      }
+    }
+  }
+
+  /** lane → 当前生效路由模型名（改道态返回 `degradedRoute.model`，未改道返回主路由模型） */
   modelFor(lane: ModelLane): string {
+    return this.resolveRoute(lane, undefined, { allowProbe: false }).model;
+  }
+
+  private primaryModelFor(lane: ModelLane): string {
     return lane === 'light' ? this.lightModel : this.heavyModel;
   }
 
+  private primaryProtocolFor(lane: ModelLane): ModelProtocolPreference {
+    return lane === 'light' ? this.lightProtocol : this.heavyProtocol;
+  }
+
   /**
-   * lane → **这一发真的会打到的端点与密钥**（2026-10-21）。
-   *
-   * 这是全类**唯一**的 per-lane 取值口：`protocolFor` / `assertProtocolAvailable` /
-   * `noteFailureDecision` / `send` 全部从这里取，不再直接读 `this.baseUrl` / `this.apiKey`。
-   * 少这一处收敛，"light 有自己的端点"就会变成五个地方各判一遍、迟早漏一个
-   * （漏的那一个正是"界面换了端点、请求仍打 heavy"）。
-   *
-   * 密钥可能是 `null`（light 那一格没配、且宿主显式标了"没有"）：`send` 在发之前就把它
-   * 变成 `missing_api_key`，绝不拿 heavy 的密钥顶上去——两格指不同端点时，那不是"兜底"
-   * 而是把 A 家的密钥发给 B 家。
+   * lane → **主路由**端点与密钥。
+   * 实际发送一律经 {@link resolveRoute} 解析（在改道态时自动切到 `degradedRoute`）。
    */
   private endpointFor(lane: ModelLane): { baseUrl: string; apiKey: string | null } {
     return lane === 'light'
       ? { baseUrl: this.lightBaseUrl, apiKey: this.lightApiKey }
       : { baseUrl: this.baseUrl, apiKey: this.apiKey };
+  }
+
+  /**
+   * **LINRE-002 B 半唯一路由解析入口**：将 `(lane, requestModel)` 解析为本次生效的完整路由。
+   *
+   * - 未改道（或未配置 `degradedRoute`）：返回主路由，`model = requestModel ?? primaryModel`（逐字节兼容）；
+   * - 改道态且未到探活周期：返回备用路由，**强制以 `degradedRoute.model` 覆盖 `requestModel`**；
+   * - 改道态且 `allowProbe === true` 且已满 `probeIntervalMs`（且无在途探活）：返回主路由并标记 `probing: true`。
+   */
+  private resolveRoute(
+    lane: ModelLane,
+    requestModel: string | undefined,
+    options: { allowProbe?: boolean } = {},
+  ): ResolvedRoute {
+    const primary = this.endpointFor(lane);
+    const primaryModel = this.primaryModelFor(lane);
+    const primaryProtocol = this.primaryProtocolFor(lane);
+    const state = this.laneDegraded[lane];
+
+    if (state.degraded && this.degradedRoute !== null) {
+      const canProbe = options.allowProbe === true
+        && !state.probing
+        && (this.now() - state.lastProbeAtMs >= this.degradedRoute.probeIntervalMs);
+      if (canProbe) {
+        state.probing = true;
+        state.lastProbeAtMs = this.now();
+        return {
+          lane,
+          baseUrl: primary.baseUrl,
+          apiKey: primary.apiKey,
+          model: requestModel ?? primaryModel,
+          protocol: primaryProtocol,
+          degraded: false,
+          probing: true,
+        };
+      }
+      return {
+        lane,
+        baseUrl: this.degradedRoute.baseUrl,
+        apiKey: this.degradedRoute.apiKey,
+        model: this.degradedRoute.model,
+        protocol: this.degradedRoute.protocol,
+        degraded: true,
+        probing: false,
+      };
+    }
+
+    return {
+      lane,
+      baseUrl: primary.baseUrl,
+      apiKey: primary.apiKey,
+      model: requestModel ?? primaryModel,
+      protocol: primaryProtocol,
+      degraded: false,
+      probing: false,
+    };
+  }
+
+  private protocolForRoute(route: ResolvedRoute): ModelProtocol {
+    if (this.registry.disabled) return 'responses';
+    if (route.protocol !== 'auto') return route.protocol;
+    return this.registry.protocolFor(route.baseUrl);
+  }
+
+  private laneForcedForRoute(route: ResolvedRoute): boolean {
+    if (this.registry.disabled) return false;
+    return route.protocol !== 'auto';
+  }
+
+  private transportForRoute(route: ResolvedRoute): ModelTransport {
+    if (this.protocolForRoute(route) === 'chat-completions') {
+      return this.transportOverride.chat ?? chatCompletionsTransport;
+    }
+    return this.transportOverride.responses ?? responsesTransport();
   }
 
   /**
@@ -1006,46 +1173,7 @@ export class DsClient {
    * （registry 那一侧的总函数口径），发送前的短路在 {@link assertProtocolAvailable} 里。
    */
   protocolFor(lane: ModelLane): ModelProtocol {
-    if (this.registry.disabled) return 'responses';
-    const preference = lane === 'light' ? this.lightProtocol : this.heavyProtocol;
-    if (preference !== 'auto') return preference;
-    // 端点级的探测结论是**按端点**的（`/responses` 存不存在是那个服务商的属性）：
-    // 所以 light 指着另一个 baseUrl 时，它读的是**那个端点**的结论，不是 heavy 的。
-    return this.registry.protocolFor(this.endpointFor(lane).baseUrl);
-  }
-
-  /**
-   * 这一格是不是**配置强制档**（`auto` 之外的两档）。
-   *
-   * 强制档的判据要单独认，是因为它的两条语义都靠"**别去动 registry**"实现：
-   *   · `'responses'` 永不切 ⇒ 失败时**不许**让 registry 记一条"切到 chat"的结论；
-   *   · `'chat-completions'` 不先试 Responses ⇒ 也没有"退回原件"那条路。
-   * 让强制档去 `noteFailure()`，会在 `model/protocol` 里留下一条从没发生过的切换
-   * （"从没试过 Responses"被说成"切过"），而那正好是这份审计账要回答的问题。
-   *
-   * 环境变量开关不算强制档：它是 registry 自己的 `disabled` 分支（`noteFailure` 当场返回 null），
-   * 记账口径已经由 registry 一条路统一，这里不重复判。
-   */
-  private laneForced(lane: ModelLane): boolean {
-    if (this.registry.disabled) return false;
-    return (lane === 'light' ? this.lightProtocol : this.heavyProtocol) !== 'auto';
-  }
-
-  /**
-   * 这一次请求走哪个协议实现（`transportFor` = `protocolFor` 的**实现映射**）。
-   *
-   * 为什么写成**一个方法**、而不是在 `generate()` / `stream()` 里直接引用常量：
-   * 协议选择只有这一处，两个调用点的**调用序一个字都不用动**——那是"零影响"能被证明的前提
-   * （`test/protocol-bytes.test.ts` 的 4 条夹具 + `test/ds-client.test.ts` 的 22 条）。
-   */
-  private transportFor(lane: ModelLane): ModelTransport {
-    // ★ **这是唯一改变线上行为的地方**（C-2）：没结论、关掉开关、`auto` 未命中时都返回
-    // `responses` ⇒ 默认档位走不到 Chat（判据见 `test/protocol-fallback.test.ts` 的
-    // "默认档位 chat 计数 = 0"）。C-3 起多认配置的强制档（见 {@link protocolFor}）。
-    if (this.protocolFor(lane) === 'chat-completions') {
-      return this.transportOverride.chat ?? chatCompletionsTransport;
-    }
-    return this.transportOverride.responses ?? responsesTransport();
+    return this.protocolForRoute(this.resolveRoute(lane, undefined, { allowProbe: false }));
   }
 
   /** 订阅"发生了一次协议切换"（C-3 会把它落成 `model/protocol` 事件）；退订幂等 */
@@ -1088,90 +1216,56 @@ export class DsClient {
    */
   private async exchange(
     request: DsRequest,
-    lane: ModelLane,
-    model: string,
+    route: ResolvedRoute,
     stream: boolean,
     handle: RequestHandle,
   ): Promise<{ res: Response; transport: ModelTransport }> {
-    this.assertProtocolAvailable(lane);
-    const first = this.transportFor(lane);
+    this.assertProtocolAvailable(route);
+    const first = this.transportForRoute(route);
     // 观测：**发之前**记下这一发用的协议——`failStep` 那条没有结果对象的路上只有这一个口
     // （口径与边界见 {@link lastProtocol}；回退后的第二发会把它覆盖成 chat）
     this.lastSentProtocol = first.protocol;
     const firstRes = await this.send(
-      first.buildRequest(request, { model, user: this.user, stream }), first, handle, lane,
+      first.buildRequest(request, { model: route.model, user: this.user, stream }), first, handle, route,
     );
     if (firstRes.ok) return { res: firstRes, transport: first };
 
     const originalError = await httpErrorOf(firstRes, first);
-    // 强制档（`models.<lane>.protocol` = `responses` / `chat-completions`）：**不探测、不回退**。
-    // 让 registry 记一笔结论会把"从没试过 Responses"写成"切过一次"，而且强制 `responses` 时
-    // 一次 404 也不许把档位改成 chat（判据与优先级见 {@link laneForced} / {@link protocolFor}）。
     const next = this.noteFailureDecision(
-      lane, model, first.protocol, this.evidenceOf(originalError, firstRes.status),
+      route, first.protocol, this.evidenceOf(originalError, firstRes.status),
     );
-    if (next === 'unavailable') throw this.protocolUnavailableError(lane);
+    if (next === 'unavailable') throw this.protocolUnavailableError(route);
     if (next !== 'chat') throw originalError;
-    return await this.resendOnOther(request, lane, model, stream, handle, originalError);
+    return await this.resendOnOther(request, route, stream, handle, originalError);
   }
 
-  /**
-   * 端点这一刻**能不能发**（§5.2 的 `unavailable` 短路，2026-10-21 修）。
-   *
-   * 评审 T3 的现场：两个协议都 404 之后，第 3 次调用照旧发 `/responses`（`protocolFor` 对
-   * `unavailable` 返回 `'responses'`），于是"两条路都不通"这个结论在**发送侧根本没有读者**。
-   * 现在的判据只有这一处：`auto` 档 + registry 说 `unavailable` ⇒ 当场抛，不发请求。
-   *
-   * 两个**不查**的例外（刻意）：
-   *   · 开关关掉（`disabled`）：那时 registry 连判据都不算，`unavailable` 不可能存在；
-   *   · 配置强制档：人不让读探测结论（`laneForced`），强制 `chat-completions` 的人知道自己在干什么。
-   */
-  private assertProtocolAvailable(lane: ModelLane): void {
+  private assertProtocolAvailable(route: ResolvedRoute): void {
     if (this.registry.disabled) return;
-    const preference = lane === 'light' ? this.lightProtocol : this.heavyProtocol;
-    if (preference !== 'auto') return;
-    if (this.registry.isUnavailable(this.endpointFor(lane).baseUrl)) throw this.protocolUnavailableError(lane);
+    if (route.protocol !== 'auto') return;
+    if (this.registry.isUnavailable(route.baseUrl)) throw this.protocolUnavailableError(route);
   }
 
-  /**
-   * "两条路都不通"的错误（设计 §5.2：`kind:'invalid'` + `code:'protocol_unavailable'`）。
-   *
-   * `kind:'invalid'` ⇒ `retryable === false` ⇒ 不占重试预算、不会被退避重试（今天的 404 也是
-   * `invalid`）⇒ "少打一次已知会失败的请求"，语义与今天等价。
-   */
-  private protocolUnavailableError(lane: ModelLane): DsClientError {
-    const endpoint = this.endpointFor(lane);
-    const seen = this.registry.unavailableOf(endpoint.baseUrl);
+  private protocolUnavailableError(route: ResolvedRoute): DsClientError {
+    const seen = this.registry.unavailableOf(route.baseUrl);
     const why = seen === null ? '' : `（判据 ${seen.criterion}，首次发现 ${seen.firstSeenAt}）`;
     return new DsClientError({
       kind: 'invalid',
       code: 'protocol_unavailable',
-      message: `端点 ${endpoint.baseUrl}（lane ${lane}）两套协议都不通：`
+      message: `端点 ${route.baseUrl}（lane ${route.lane}）两套协议都不通：`
         + `/responses 与 /chat/completions 都被判成"不支持"${why}`
         + '。本进程不再对它发请求（多半是 baseUrl 填错了）；'
-        + `要恢复探测请改 models.${lane}.baseUrl 或重启，要强制某一套协议就设 models.${lane}.protocol`,
+        + `要恢复探测请改 models.${route.lane}.baseUrl 或重启，要强制某一套协议就设 models.${route.lane}.protocol`,
     });
   }
 
-  /**
-   * 把一份失败证据交给 registry，并折成**下一步**（三个结论）：
-   *
-   *   · `'chat'`        —— 从 responses 切到 chat ⇒ 调用方**用另一套协议重发一次**（R5 上限 1）；
-   *   · `'unavailable'` —— chat 那一发也命中了判据 ⇒ 两条路都不通，抛 `protocol_unavailable`；
-   *   · `null`          —— 不换（反判据 / 已有结论 / 强制档 / 开关关掉）。
-   *
-   * 它把"问 registry"与"按结论分流"合成一处：三条失败路径（`!res.ok`、2xx 没产出、
-   * 重发那一发也失败）都只说"我这份证据"，不各自解释一遍状态机。
-   */
   private noteFailureDecision(
-    lane: ModelLane,
-    model: string,
+    route: ResolvedRoute,
     protocol: ModelProtocol,
     evidence: FailureEvidence,
   ): 'chat' | 'unavailable' | null {
-    if (this.laneForced(lane)) return null;
+    if (this.laneForcedForRoute(route)) return null;
     const decision = this.registry.noteFailure({
-      baseUrl: this.endpointFor(lane).baseUrl, lane, model, protocol, evidence,
+      baseUrl: route.baseUrl, lane: route.lane, model: route.model, protocol, evidence,
     });
     if (decision === null) return null;
     if (decision.to === 'unavailable') return 'unavailable';
@@ -1190,34 +1284,25 @@ export class DsClient {
     };
   }
 
-  /**
-   * 判据命中之后的那一发：**换到另一套协议重发一次**（§5.1 的"同一次调用内换协议"）。
-   *
-   * 两件事只在这里发生：
-   *   · chat 那一发**也失败** ⇒ 先把它自己的证据交给 registry（这就是 `unavailable` 的入口，
-   *     2026-10-21 之前这里直接 `throw chatError`，于是 `unavailable` 永远落不下去）；
-   *   · chat 适配器抛**非 `DsClientError`** ⇒ R2：判死 + 退回**原始 Responses 错误**。
-   */
   private async resendOnOther(
     request: DsRequest,
-    lane: ModelLane,
-    model: string,
+    route: ResolvedRoute,
     stream: boolean,
     handle: RequestHandle,
     originalError: DsClientError,
   ): Promise<{ res: Response; transport: ModelTransport }> {
-    const second = this.transportFor(lane);
+    const second = this.transportForRoute(route);
     try {
       this.lastSentProtocol = second.protocol;
       const retriedRes = await this.send(
-        second.buildRequest(request, { model, user: this.user, stream }), second, handle, lane,
+        second.buildRequest(request, { model: route.model, user: this.user, stream }), second, handle, route,
       );
       if (!retriedRes.ok) {
         const chatError = await httpErrorOf(retriedRes, second);
         const next = this.noteFailureDecision(
-          lane, model, second.protocol, this.evidenceOf(chatError, retriedRes.status),
+          route, second.protocol, this.evidenceOf(chatError, retriedRes.status),
         );
-        if (next === 'unavailable') throw this.protocolUnavailableError(lane);
+        if (next === 'unavailable') throw this.protocolUnavailableError(route);
         throw chatError;
       }
       return { res: retriedRes, transport: second };
@@ -1225,7 +1310,7 @@ export class DsClient {
       if (!(fault instanceof DsClientError)) {
         // R2：适配器炸了 ⇒ 判死 + **退回原件**
         this.registry.noteAdapterFault(
-          this.endpointFor(lane).baseUrl, lane, model, fault instanceof Error ? fault.message : String(fault),
+          route.baseUrl, route.lane, route.model, fault instanceof Error ? fault.message : String(fault),
         );
         throw originalError;
       }
@@ -1233,22 +1318,9 @@ export class DsClient {
     }
   }
 
-  /**
-   * **2xx 但一个产出都没有** ⇒ 也要把证据交给 registry（P2/P3 的**生产入口**，评审 blocker ①）。
-   *
-   * 为什么必须在这里补：`httpErrorOf` 只在 `!res.ok` 时被调，而"200 + HTML / 200 + `{"detail":
-   * "Not Found"}` / 200 + `{}`"这三种形状的失败是在**解析阶段**才暴露的（非流式抛
-   * `bad_json`/`bad_status`，流式连一个 SSE 帧都收不到 ⇒ `stream_interrupted`）。不补这一处，
-   * 两个判据在真实链路上就是不可达的，heavy 每一拍都被记成"断流"并重投。
-   *
-   * 返回 `null` = 不切（调用方把原始失败交出去）；返回一对 = 换协议重发后的响应。
-   * `delivered` 恒 `false`：调用方只在"一个字都没交付"时才会问（流式那一路另有
-   * `hasDeliveredContent()` 作硬前置，见 {@link stream}）。
-   */
   private async resendOnNoOutput(
     request: DsRequest,
-    lane: ModelLane,
-    model: string,
+    route: ResolvedRoute,
     stream: boolean,
     handle: RequestHandle,
     first: { transport: ModelTransport; status: number },
@@ -1256,11 +1328,11 @@ export class DsClient {
     firstBody: string | null,
   ): Promise<{ res: Response; transport: ModelTransport } | null> {
     const next = this.noteFailureDecision(
-      lane, model, first.transport.protocol, this.evidenceOf(firstError, first.status, firstBody),
+      route, first.transport.protocol, this.evidenceOf(firstError, first.status, firstBody),
     );
-    if (next === 'unavailable') throw this.protocolUnavailableError(lane);
+    if (next === 'unavailable') throw this.protocolUnavailableError(route);
     if (next !== 'chat') return null;
-    return await this.resendOnOther(request, lane, model, stream, handle, firstError);
+    return await this.resendOnOther(request, route, stream, handle, firstError);
   }
 
   /**
@@ -1315,55 +1387,44 @@ export class DsClient {
    */
   async generate(request: DsRequest): Promise<DsResponse> {
     const lane = request.lane;
-    const model = request.model ?? this.modelFor(lane);
+    const route = this.resolveRoute(lane, request.model, { allowProbe: true });
     const startedAt = this.now();
-    const retry = this.retryOptions(lane, request.signal);
+    const retry = this.retryOptions(lane, request.signal, route.probing ? 1 : undefined);
 
     try {
       const core = await withRetry(async () => {
         const handle = this.createHandle('total', request.signal);
         try {
-          return await this.generateOnce(request, lane, model, handle);
+          return await this.generateOnce(request, route, handle);
         } finally {
           handle.dispose();
         }
       }, retry);
-      this.streak = 0;
+      this.noteDelivered(route);
       return { ...core, durationMs: this.now() - startedAt };
     } catch (error) {
-      throw this.trackFailure(this.adapterFailureOf(error));
+      throw this.trackFailure(this.adapterFailureOf(error), route);
+    } finally {
+      this.finishProbe(route);
     }
   }
 
-  /**
-   * 非流式的**一发**（含两道回退闸）：`!res.ok` 那道在 `exchange()` 里，**2xx 但没产出**那道在
-   * 这里——解析失败之后再问一次 registry（裁决与重发都在 {@link resendOnNoOutput}）。
-   *
-   * 为什么"解析"要包在 try 里再发一次：`parseResponse` 是协议实现，它对"200 但不是我要的形状"
-   * 抛的是 `DsClientError`（`bad_json` / `bad_shape` / `bad_status` / `empty_output`）。其中
-   * **前三个**正是"对端根本不是 Responses 端点"的证据，`empty_output` 不是（那是"支持 Responses
-   * 但这一拍没内容"，属于反判据，registry 自己会用 `DENIED_KINDS` 挡掉）。这一层不判断是谁，
-   * 只把**现场**（状态码 + 正文 + code/kind）递过去——判据的唯一实现留在 registry。
-   */
   private async generateOnce(
     request: DsRequest,
-    lane: ModelLane,
-    model: string,
+    route: ResolvedRoute,
     handle: RequestHandle,
   ): Promise<Omit<DsResponse, 'durationMs'> & { protocol: ModelProtocol }> {
+    const model = route.model;
     // 请求体由协议实现造（**键序即字节**），回退也在 `exchange()` 里（上限 1）
-    const exchange = await this.exchange(request, lane, model, false, handle);
-    // 非流式拿到响应头就已经是"有数据"了（body 还没读完，但连接是活的）：
-    // 重置一次静默计时器，让"响应头快、正文慢"这类请求走总时限那条判据而不是静默那条
+    const exchange = await this.exchange(request, route, false, handle);
     handle.noteData();
     const text = await this.readBody(exchange.res, handle);
-    // 协议随结果回去（`budget/consumed.protocol` 的唯一来源；`exchange()` 保证了它恒有值）
     try {
       return { ...exchange.transport.parseResponse(text, model), protocol: exchange.transport.protocol };
     } catch (error) {
       if (!(error instanceof DsClientError)) throw error;
       const second = await this.resendOnNoOutput(
-        request, lane, model, false, handle,
+        request, route, false, handle,
         { transport: exchange.transport, status: exchange.res.status }, error, text,
       );
       if (second === null) throw error;
@@ -1373,12 +1434,10 @@ export class DsClient {
         return { ...second.transport.parseResponse(secondText, model), protocol: second.transport.protocol };
       } catch (secondError) {
         if (!(secondError instanceof DsClientError)) throw secondError;
-        // **第二发也是同一形状** ⇒ chat 侧的证据同样要进 registry（否则 "两条路都不通" 只能靠
-        // 下一次调用再撞一次 HTTP 才判得出来）。命中 unavailable 就改成抛它。
         const next = this.noteFailureDecision(
-          lane, model, second.transport.protocol, this.evidenceOf(secondError, second.res.status, secondText),
+          route, second.transport.protocol, this.evidenceOf(secondError, second.res.status, secondText),
         );
-        if (next === 'unavailable') throw this.protocolUnavailableError(lane);
+        if (next === 'unavailable') throw this.protocolUnavailableError(route);
         throw secondError;
       }
     }
@@ -1389,101 +1448,66 @@ export class DsClient {
    * 收到过内容后发生中断/超时/网络断，返回已收部分（`interrupted: true`）；
    * 一个字都没收到就失败，则当作可重试错误抛出，与 generate 的错误语义一致。
    *
-   * **超时语义是"静默"不是"总耗时"**（2026-10-16 改，理由见 {@link DEFAULT_STREAM_SILENCE_MS}）：
-   * 每收到一片数据就重置静默计时器，另有一条很宽的硬顶兜"一直在吐字但永不结束"。
+   * **LINRE-002 A 半**：不在响应头处过早清零连续失败计数，而在 `pump` 结束后统一经
+   * {@link noteStreamOutcome} → {@link noteDelivered} 结算；零内容 `interrupted + failure !== null`
+   * 计入连续失败（`aborted` 不计），达阈值触发改道。
    */
   async stream(request: DsRequest, callbacks: DsStreamCallbacks = {}): Promise<DsStreamResult> {
     const lane = request.lane;
-    const model = request.model ?? this.modelFor(lane);
+    const route = this.resolveRoute(lane, request.model, { allowProbe: true });
+    const model = route.model;
     const startedAt = this.now();
     const handle = this.createHandle('silent', request.signal);
 
     try {
-      /**
-       * ⚠ **协议实现的调用一律在 `try` 里**（2026-10-21 修，评审 P1）。
-       *
-       * 原样：`parseStream(...)` 写在 `try` **之前**。今天没事（Responses 的 `parseStream`
-       * 只建一个 Map、不抛），但 **Chat 的 `parseStream` 按设计会抛**（B 阶段是
-       * `ChatAdapterFault`，C 阶段是它自己实现里的形状假设），而它在 `try` 外 ⇒
-       * `finally` 里的 `handle.dispose()` 不执行 ⇒ **静默计时器（`silenceMs`，默认 120s）与
-       * 硬顶（`hardCapMs`，默认 3h）两只闸都漏掉**；漏掉的那只 3h 定时器还会把进程多按住三小时。
-       *
-       * 判据：`test/model-transport.test.ts` 的"注入会抛的假传输"用例——
-       * ① 定时器数回到基线 ② 错误原样抛出 ③ 没有 unhandledRejection。
-       */
-      // 回退有两道：`!res.ok`（在 `exchange()` 里，一个 body 字节都还没解析）与
-      // **2xx 但一个字都没收到**（在下面 `pump` 之后）。后者同样满足 §5.4 的硬前置——
-      // 判据是累积器自己的 `hasDeliveredContent()`（"有没有可留存的内容"），不是"回调调没调过"。
-      const exchange = await this.exchange(request, lane, model, true, handle);
-      // ⚠ 累积器必须按**实际用的那个协议**造（2026-10-21 修，C-2 的漏网）：原来在 `exchange()`
-      // 之前就按"第一发"的协议造好了，于是换到 Chat 之后解析器仍是 Responses 那一套 ——
-      // 帧名对不上 ⇒ 一个字都收不到 ⇒ 一次本该成功的调用被记成空回包。
+      const exchange = await this.exchange(request, route, true, handle);
       const accumulator = exchange.transport.parseStream({
         fallbackModel: model,
         callbacks,
         startedAt,
         now: this.now,
       });
-      // **响应头到达 = 收到数据**：它是"连接活着、服务端已接手"的第一个证据。
-      // 少这一下，一个"记得住响应头、之后才慢慢想"的服务端会被静默闸在 120s 处掐掉——
-      // 而那恰恰是用户说的"超长思考"最典型的形状。
       handle.noteData();
       if (exchange.res.body === null) {
         throw new DsClientError({ kind: 'server', code: 'no_body', message: '流式响应缺少 body' });
       }
-      this.streak = 0;
       const streamed = await this.pump(exchange.res.body, accumulator, handle);
-      /**
-       * **2xx 但连一个 SSE 帧都没收到** ⇒ 它多半根本不是 SSE（HTML 兜底页 / JSON 错误体 / `{}`）。
-       *
-       * 判据三条一起（少一条都会误伤正常流）：
-       *   ① `interrupted`（没收到终态事件——收到 `response.failed` 那是上游的终态失败，属于反判据）；
-       *   ② `failure !== null`；
-       *   ③ `hasDeliveredContent() === false`（§5.4 的硬前置：一个字都没交付过才允许换协议）。
-       * 命中之后由 `resendOnNoOutput` 问判据并重发；**证据里的正文是 `pump` 顺手攒的原始片段**
-       * ——没有它，P2 认不出 HTML、P3 也解析不出形状。
-       */
       if (streamed.result.interrupted && streamed.result.failure !== null && !accumulator.hasDeliveredContent()) {
         const failure = streamed.result.failure;
         const firstError = new DsClientError({
-          kind: 'server',
+          kind: failure.code === 'aborted' ? 'aborted' : 'server',
           code: failure.code,
           message: failure.message,
         });
         const second = await this.resendOnNoOutput(
-          request, lane, model, true, handle,
+          request, route, true, handle,
           { transport: exchange.transport, status: exchange.res.status }, firstError, streamed.rawSnippet,
         );
         if (second !== null) {
-          return await this.pumpSwitched(lane, model, second, callbacks, startedAt, handle);
+          return await this.pumpSwitched(route, second, callbacks, startedAt, handle);
         }
+        this.noteStreamOutcome(route, streamed.result, false);
+        return { ...streamed.result, protocol: exchange.transport.protocol };
       }
+      this.noteStreamOutcome(route, streamed.result, accumulator.hasDeliveredContent());
       return { ...streamed.result, protocol: exchange.transport.protocol };
     } catch (error) {
-      throw this.trackFailure(this.adapterFailureOf(error));
+      throw this.trackFailure(this.adapterFailureOf(error), route);
     } finally {
+      this.finishProbe(route);
       handle.dispose();
     }
   }
 
-  /**
-   * 换协议重发之后的**那一发流**：造累积器（按新协议）→ 读流 → 结算。
-   *
-   * 与第一发同一套两步：`pump` 的返回要么是终态结果、要么（一个字都没收到时）交给 registry
-   * 再判一次——第二发也"2xx 没产出"就说明两条路都不通，落 `unavailable`（并抛
-   * `protocol_unavailable`）。不落这一步的话，`unavailable` 要等**下一次调用**再撞一次 HTTP
-   * 才判得出来，而那一次已经花掉了钱。
-   */
   private async pumpSwitched(
-    lane: ModelLane,
-    model: string,
+    route: ResolvedRoute,
     exchange: { res: Response; transport: ModelTransport },
     callbacks: DsStreamCallbacks,
     startedAt: number,
     handle: RequestHandle,
   ): Promise<DsStreamResult> {
     const accumulator = exchange.transport.parseStream({
-      fallbackModel: model,
+      fallbackModel: route.model,
       callbacks,
       startedAt,
       now: this.now,
@@ -1496,15 +1520,18 @@ export class DsClient {
     if (pumped.result.interrupted && pumped.result.failure !== null && !accumulator.hasDeliveredContent()) {
       const failure = pumped.result.failure;
       const next = this.noteFailureDecision(
-        lane, model, exchange.transport.protocol,
+        route, exchange.transport.protocol,
         this.evidenceOf(
-          new DsClientError({ kind: 'server', code: failure.code, message: failure.message }),
+          new DsClientError({ kind: failure.code === 'aborted' ? 'aborted' : 'server', code: failure.code, message: failure.message }),
           exchange.res.status,
           pumped.rawSnippet,
         ),
       );
-      if (next === 'unavailable') throw this.protocolUnavailableError(lane);
+      if (next === 'unavailable') throw this.protocolUnavailableError(route);
+      this.noteStreamOutcome(route, pumped.result, false);
+      return { ...pumped.result, protocol: exchange.transport.protocol };
     }
+    this.noteStreamOutcome(route, pumped.result, accumulator.hasDeliveredContent());
     return { ...pumped.result, protocol: exchange.transport.protocol };
   }
 
@@ -1558,9 +1585,9 @@ export class DsClient {
     }
   }
 
-  private retryOptions(lane: ModelLane, signal?: AbortSignal): RetryOptions {
+  private retryOptions(lane: ModelLane, signal?: AbortSignal, maxAttemptsOverride?: number): RetryOptions {
     const options: RetryOptions = {
-      maxAttempts: this.maxAttempts,
+      maxAttempts: maxAttemptsOverride ?? this.maxAttempts,
       lane,
       baseDelayMs: this.baseDelayMs,
       maxDelayMs: this.maxDelayMs,
@@ -1657,24 +1684,21 @@ export class DsClient {
     built: TransportRequest,
     transport: ModelTransport,
     handle: RequestHandle,
-    lane: ModelLane,
+    route: ResolvedRoute,
   ): Promise<Response> {
-    const endpoint = this.endpointFor(lane);
-    if (endpoint.apiKey === null) {
-      // 这一格没有可用密钥 ⇒ **不发请求**（尤其不能拿另一格的密钥顶上：两格指不同端点时
-      // 那是把 A 家的密钥发给 B 家）。`kind:'invalid'` ⇒ 不重试，错误里点名该设哪个环境变量。
+    if (route.apiKey === null) {
       throw new DsClientError({
         kind: 'invalid',
         code: 'missing_api_key',
-        message: `lane ${lane} 没有可用的 API key（端点 ${endpoint.baseUrl}）：`
-          + `设环境变量 models.${lane}.apiKeyEnv 或在设置页给这一格填密钥——`
+        message: `lane ${route.lane} 没有可用的 API key（端点 ${route.baseUrl}）：`
+          + `设环境变量 models.${route.lane}.apiKeyEnv 或在设置页给这一格填密钥——`
           + '它与 heavy 指向不同端点，不会借用 heavy 的密钥',
       });
     }
     try {
       return await transport.send(
-        { apiKey: endpoint.apiKey, fetchImpl: this.fetchImpl, signal: handle.signal },
-        { ...built, url: `${endpoint.baseUrl}${built.url}` },
+        { apiKey: route.apiKey, fetchImpl: this.fetchImpl, signal: handle.signal },
+        { ...built, url: `${route.baseUrl}${built.url}` },
       );
     } catch (error) {
       // fetch 只在传输层失败时抛：DNS/连接/中断都从这里出去并分类
@@ -1702,10 +1726,79 @@ export class DsClient {
     }
   }
 
+  /**
+   * 统一交付结算（LINRE-002 A 半）：
+   * - 清零全局 `streak`；
+   * - 主路由成功时清零该 lane 连续失败计数；若为探活成功，立即退出改道态并通知回切。
+   */
+  private noteDelivered(route: ResolvedRoute): void {
+    this.streak = 0;
+    if (route.degraded) return;
+    const state = this.laneDegraded[route.lane];
+    state.consecutiveFailures = 0;
+    if (route.probing && state.degraded) {
+      state.degraded = false;
+      state.probing = false;
+      const primary = this.endpointFor(route.lane);
+      this.notifyDegradedChange({
+        degraded: false,
+        lane: route.lane,
+        model: this.primaryModelFor(route.lane),
+        baseUrl: primary.baseUrl,
+      });
+    }
+  }
+
+  /**
+   * 流式 `pump` 结束后的统一结算：
+   * - 正常收尾或已交付部分内容 ⇒ {@link noteDelivered}；
+   * - 零内容失败（`interrupted + failure !== null` 或零内容 `response.failed`）：
+   *   `aborted` 不计入失败；其余计入连续失败并在达阈值时切入改道态。
+   */
+  private noteStreamOutcome(route: ResolvedRoute, result: DsStreamResult, hasDelivered: boolean): void {
+    if (result.failure === null || hasDelivered) {
+      this.noteDelivered(route);
+      return;
+    }
+    if (result.failure.code === 'aborted') return;
+    this.streak += 1;
+    this.recordDegradedFailure(route, `${result.failure.code}: ${result.failure.message}`);
+  }
+
+  private finishProbe(route: ResolvedRoute): void {
+    if (!route.probing) return;
+    this.laneDegraded[route.lane].probing = false;
+  }
+
+  private recordDegradedFailure(route: ResolvedRoute, reason: string): void {
+    if (this.degradedRoute === null) return;
+    if (route.degraded) return;
+    const state = this.laneDegraded[route.lane];
+    if (route.probing) {
+      state.lastProbeAtMs = this.now();
+      return;
+    }
+    state.consecutiveFailures += 1;
+    if (!state.degraded && state.consecutiveFailures >= this.degradedRoute.threshold) {
+      state.degraded = true;
+      state.lastProbeAtMs = this.now();
+      this.notifyDegradedChange({
+        degraded: true,
+        lane: route.lane,
+        reason,
+        model: this.degradedRoute.model,
+        baseUrl: this.degradedRoute.baseUrl,
+      });
+    }
+  }
+
   /** 连续失败计数外抛：只统计模型侧失败，中断不算失败 */
-  private trackFailure(error: unknown): unknown {
+  private trackFailure(error: unknown, route?: ResolvedRoute): unknown {
     if (error instanceof DsClientError && error.kind !== 'aborted') {
       this.streak += 1;
+      if (route !== undefined && error.kind !== 'invalid') {
+        this.recordDegradedFailure(route, `${error.code}: ${error.message}`);
+      }
       return error.withContext({ consecutiveFailures: this.streak });
     }
     return error;

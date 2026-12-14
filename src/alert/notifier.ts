@@ -41,6 +41,7 @@ import type { AppConfig } from '../config/config.js';
 import type { AppEvent, Visibility } from '../log/types.js';
 import { defaultVisibility } from '../log/types.ts';
 import type { Notifier as AdminNotifier, NotifyMessage, NotifyOutcome } from '../tools/admin.js';
+import { cancelResponse } from '../util/bounded-response.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -675,6 +676,8 @@ export class Notifier {
         body: payload,
         signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
       });
+      // 主动取消响应体，防止 undici / keep-alive 连接池因未消费 body 而泄漏连接
+      cancelResponse(response);
       if (!response.ok) return { ok: false, reason: `Webhook 返回 HTTP ${response.status}` };
       return { ok: true };
     } catch (err) {

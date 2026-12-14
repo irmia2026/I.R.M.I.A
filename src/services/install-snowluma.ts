@@ -142,25 +142,60 @@ export function parseRelease(raw: string): { tag: string; assets: SnowLumaAsset[
   return { tag, assets };
 }
 
-/** 默认的取文本：node:https，带 User-Agent（GitHub API 不给 UA 会 403） */
+/** GitHub Releases JSON 文本体积上限：2 MiB，防异常/恶意响应撑爆内存 */
+const MAX_RELEASE_TEXT_BYTES = 2 * 1024 * 1024;
+
+/** 默认的取文本：node:https，带 User-Agent（GitHub API 不给 UA 会 403）与体积上限 */
 async function defaultFetchText(url: string, timeoutMs: number): Promise<string> {
   const { get } = await import('node:https');
   return await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const done = (err: Error | null, value?: string): void => {
+      if (settled) return;
+      settled = true;
+      if (err !== null) reject(err);
+      else resolve(value ?? '');
+    };
     const req = get(url, { headers: { 'user-agent': 'irmia-agent', accept: 'application/vnd.github+json' } }, (res) => {
       const code = res.statusCode ?? 0;
       if (code < 200 || code >= 300) {
         res.resume();
-        reject(new Error(`HTTP ${code}`));
+        done(new Error(`HTTP ${code}`));
         return;
       }
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk: string) => { body += chunk; });
-      res.on('end', () => resolve(body));
+      const declared = Number.parseInt(String(res.headers['content-length'] ?? ''), 10);
+      if (Number.isFinite(declared) && declared > MAX_RELEASE_TEXT_BYTES) {
+        res.destroy();
+        done(new Error(`release 信息体积超过上限（${declared} > ${MAX_RELEASE_TEXT_BYTES} 字节）`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (chunk: Buffer | string) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+        total += buf.byteLength;
+        if (total > MAX_RELEASE_TEXT_BYTES) {
+          chunks.length = 0;
+          res.destroy();
+          done(new Error(`release 信息体积超过上限（>${MAX_RELEASE_TEXT_BYTES} 字节）`));
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on('end', () => done(null, Buffer.concat(chunks, total).toString('utf8')));
+      res.on('error', (err) => done(err));
     });
     req.setTimeout(timeoutMs, () => { req.destroy(new Error('取 release 信息超时')); });
-    req.on('error', reject);
+    req.on('error', (err) => done(err));
   });
+}
+
+function sanitizeReleaseAssetName(rawName: string): string | null {
+  const trimmed = rawName.trim();
+  if (trimmed === '' || /[\u0000-\u001f\u007f<>:"/\\|?*]/u.test(trimmed)) return null;
+  if (trimmed === '.' || trimmed === '..') return null;
+  return trimmed;
 }
 
 /**
@@ -207,9 +242,13 @@ export async function installSnowLuma(input: SnowLumaInstallInput): Promise<Snow
   say(`找到 ${release.tag} 的 ${asset.name}（${(asset.size / 1024 / 1024).toFixed(1)} MB）`);
 
   // ② 下载到缓存目录（失败留下的半截文件人能自己看）
+  const safeAssetName = sanitizeReleaseAssetName(asset.name);
+  if (safeAssetName === null) {
+    return { ok: false, detail: `发行包文件名不合法（拒绝写入缓存目录）：${asset.name}`, log };
+  }
   const cacheDir = join(input.dataDir, SERVICES_DIR_NAME, SERVICE_CACHE_DIR_NAME);
   await mkdir(cacheDir, { recursive: true });
-  const zipPath = join(cacheDir, asset.name);
+  const zipPath = join(cacheDir, safeAssetName);
   await rm(zipPath, { force: true }).catch(() => undefined);
   say('正在下载…');
   try {

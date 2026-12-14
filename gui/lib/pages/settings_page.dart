@@ -26,6 +26,7 @@ import '../ui_state.dart';
 // 「改密码」那张表单（三个框）在 account_security.dart 里：它是这一页的一个分区动作，
 // 但表单本身是一段自包含的东西（本地校验 + confirm + 就地换凭据）
 import 'account_security.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 // 「文案覆盖」那一格（i18n 覆盖层的设置入口）：独立文件，本页只放一行调用
 import 'settings_strings_section.dart';
@@ -65,7 +66,7 @@ class SettingsPage extends StatefulWidget {
 /// 标记——beta 只体现在这里与包名/说明里；后端那边对同一版号的口径是 `AGENT_VERSION`
 /// （不带 v，见 src/main.ts）。
 /// ⚠️ 别把具体版号抄进注释：出包脚本只改这一行的字面量、不改注释，抄一处就留一处对不上。
-const guiVersion = 'v0.1.0-beta.14-dev1';
+const guiVersion = 'v0.1.1';
 
 /// 锚点侧栏宽度（AstrBot 的左侧 section 导航）
 const _railWidth = 180.0;
@@ -908,6 +909,12 @@ class _SettingsPageState extends State<SettingsPage> {
   String _visionModelBase = '';
   bool _visionSaving = false;
 
+  /// 运行期引擎热切状态（GET /api/engine）：不阻塞首屏，读失败只影响这张卡。
+  Map<String, dynamic>? engineState;
+  String? engineError;
+  bool engineLoading = true;
+  bool engineSwitching = false;
+
   /// 右侧滚动区：锚点跳转与滚动联动都挂在它上面
   final _scroll = ScrollController();
 
@@ -974,9 +981,77 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> load() async {
     await Future.wait([
       _loadConfig(seed: true), _loadKeys(), _loadProjection(), _loadDeps(), _loadProtocolSide(),
-      _loadWebhookSecret(),
+      _loadWebhookSecret(), _loadEngine(),
     ]);
     if (mounted) setState(() => loading = false);
+  }
+
+  /// 运行期引擎状态（GET /api/engine）：读取当前 mode / desiredMode / pendingSwitch 等。
+  Future<void> _loadEngine() async {
+    if (mounted) setState(() => engineLoading = true);
+    try {
+      final data = await widget.state.api.get('/api/engine');
+      if (!mounted) return;
+      final map = data is Map ? data.cast<String, dynamic>() : null;
+      setState(() {
+        engineState = map;
+        engineError = map == null ? _s.settingsStateReadFailed : null;
+        engineLoading = false;
+      });
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          engineError = '$err';
+          engineLoading = false;
+        });
+      }
+    }
+  }
+
+  String _engineModeLabel(String mode) =>
+      mode == 'agy' ? _s.settingsEngineOptionAgy : _s.settingsEngineOptionNative;
+
+  Future<void> _switchEngine(String targetMode) async {
+    if (engineSwitching) return;
+    final currentMode = '${engineState?['mode'] ?? ''}';
+    final pendingSwitch = engineState?['pendingSwitch'] == true;
+    final desiredMode = '${engineState?['desiredMode'] ?? ''}';
+    if (targetMode == currentMode && !pendingSwitch) return;
+    if (pendingSwitch && targetMode == desiredMode) return;
+    final targetLabel = _engineModeLabel(targetMode);
+    final ok = await confirm(
+      context,
+      title: _s.settingsEngineConfirmTitle,
+      body: _s.settingsEngineConfirmBody(targetLabel),
+      confirmLabel: _s.settingsEngineConfirmAction,
+    );
+    if (!ok || !mounted) return;
+    setState(() => engineSwitching = true);
+    try {
+      final res = await widget.state.api.post(
+        '/api/commands/engine-switch',
+        {'mode': targetMode, 'persist': true},
+        confirm: 'engine-switch',
+      );
+      if (!mounted) return;
+      if (res is Map) {
+        setState(() {
+          engineState = res.cast<String, dynamic>();
+          engineError = null;
+        });
+      } else {
+        await _loadEngine();
+      }
+      if (mounted) {
+        _toast(_s.settingsEngineSwitchedToast(targetLabel), kind: ToastKind.success);
+      }
+    } catch (err) {
+      if (mounted) {
+        _toast(_s.settingsEngineSwitchFailed('$err'), kind: ToastKind.error);
+      }
+    } finally {
+      if (mounted) setState(() => engineSwitching = false);
+    }
   }
 
   /// webhook 专用凭据的状态（GET /api/webhook-secret）。与依赖/协议端同一条纪律：
@@ -1405,12 +1480,16 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PageHeader(title: s.settingsTitle, subtitle: s.settingsSubtitle),
-        Expanded(child: _pane()),
-      ],
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeader(title: s.settingsTitle, subtitle: s.settingsSubtitle),
+          Expanded(child: _pane()),
+        ],
+      ),
     );
   }
 
@@ -1472,6 +1551,8 @@ class _SettingsPageState extends State<SettingsPage> {
   List<Widget> _sections() {
     return [
       _sectionBlock('model', [
+        _engineCard(),
+        const SizedBox(height: 12),
         _laneCard('heavy'),
         const SizedBox(height: 12),
         _laneCard('light'),
@@ -1575,14 +1656,14 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _anchorTile(_Anchor anchor, bool active) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     // 标签走 i18n；id 与 icon 是布局判据，**不随语言变**
     final label = settingsNavLabel(IrmiaStrings.of(context), anchor.id);
-    final tone = active ? scheme.primary : scheme.onSurfaceVariant;
+    final tone = active ? mood.primary : mood.muted;
     return Padding(
       padding: const EdgeInsets.only(bottom: 2),
       child: Material(
-        color: active ? scheme.primary.withValues(alpha: 0.08) : Colors.transparent,
+        color: active ? mood.primarySoft : Colors.transparent,
         borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
         child: InkWell(
           onTap: () => _goTo(anchor.id),
@@ -1614,10 +1695,10 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _anchorChip(_Anchor anchor, bool active) {
-    final scheme = Theme.of(context).colorScheme;
-    final tone = active ? scheme.primary : scheme.onSurfaceVariant;
+    final mood = MoodPalette.of(context);
+    final tone = active ? mood.primary : mood.muted;
     return Material(
-      color: active ? scheme.primary.withValues(alpha: 0.08) : Colors.transparent,
+      color: active ? mood.primarySoft : Colors.transparent,
       borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
       child: InkWell(
         onTap: () => _goTo(anchor.id),
@@ -1645,6 +1726,167 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   // ── 分区一：模型（可写） ──
+
+  Widget _engineCard() {
+    final mood = MoodPalette.of(context);
+    final data = engineState;
+    final mode = '${data?['mode'] ?? ''}';
+    final desiredMode = '${data?['desiredMode'] ?? ''}';
+    final pendingSwitch = data?['pendingSwitch'] == true;
+    final lastError = '${data?['lastError'] ?? ''}'.trim();
+    final hasKnownMode = mode == 'agy' || mode == 'native';
+    final pendingTarget = desiredMode == 'agy' || desiredMode == 'native' ? desiredMode : '';
+
+    return _SectionCard(
+      key: const ValueKey('settings-engine-card'),
+      icon: Icons.swap_horiz_rounded,
+      title: _s.settingsEngineTitle,
+      note: _s.settingsEngineSubtitle,
+      trailing: hasKnownMode
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _badge(_engineModeLabel(mode), mood.primary),
+                if (pendingSwitch && pendingTarget.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  _badge(_engineModeLabel(pendingTarget), IrmiaTheme.warn),
+                ],
+              ],
+            )
+          : null,
+      children: [
+        if (engineLoading && data == null)
+          StateBlock.loading(hint: _s.settingsLoadingConfig)
+        else if (engineError != null && data == null)
+          StateBlock.error(
+            message: engineError!,
+            retryLabel: _s.retry,
+            onRetry: () => unawaited(_loadEngine()),
+          )
+        else ...[
+          _FieldPair(
+            cells: [
+              _engineOptionTile(
+                mode: 'agy',
+                title: _s.settingsEngineOptionAgy,
+                description: _s.settingsEngineOptionAgyDesc,
+                active: mode == 'agy',
+                queued: pendingSwitch && desiredMode == 'agy',
+              ),
+              _engineOptionTile(
+                mode: 'native',
+                title: _s.settingsEngineOptionNative,
+                description: _s.settingsEngineOptionNativeDesc,
+                active: mode == 'native',
+                queued: pendingSwitch && desiredMode == 'native',
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            _s.settingsEngineBoundaryNote,
+            style: TextStyle(fontSize: 12, height: 1.5, color: mood.muted),
+          ),
+          if (pendingSwitch && pendingTarget.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              key: const ValueKey('engine-pending-note'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: IrmiaTheme.warn.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+                border: Border.all(color: IrmiaTheme.warn.withValues(alpha: 0.35)),
+              ),
+              child: Text(
+                _s.settingsEnginePendingNote(_engineModeLabel(pendingTarget)),
+                style: TextStyle(fontSize: 12, height: 1.5, color: mood.ink),
+              ),
+            ),
+          ],
+          if (lastError.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              lastError,
+              style: TextStyle(fontSize: 12, height: 1.5, color: IrmiaTheme.danger),
+            ),
+          ],
+        ],
+      ],
+    );
+  }
+
+  Widget _engineOptionTile({
+    required String mode,
+    required String title,
+    required String description,
+    required bool active,
+    required bool queued,
+  }) {
+    final mood = MoodPalette.of(context);
+    final borderColor = active
+        ? mood.primary
+        : queued
+            ? IrmiaTheme.warn
+            : mood.edge;
+    final bgColor = active
+        ? mood.primarySoft
+        : queued
+            ? IrmiaTheme.warn.withValues(alpha: 0.08)
+            : mood.chipBg;
+    return Material(
+      color: bgColor,
+      borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+      child: InkWell(
+        key: ValueKey('engine-option-$mode'),
+        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+        onTap: engineSwitching ? null : () => unawaited(_switchEngine(mode)),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+            border: Border.all(color: borderColor, width: active || queued ? 1.5 : 1),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    active ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded,
+                    size: 16,
+                    color: active ? mood.primary : mood.muted,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                        color: mood.ink,
+                      ),
+                    ),
+                  ),
+                  if (engineSwitching)
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                description,
+                style: TextStyle(fontSize: 11.5, height: 1.5, color: mood.muted),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _laneCard(String lane) {
     final scheme = Theme.of(context).colorScheme;
@@ -2587,6 +2829,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final state = _protocolField('state');
     final stateText = _protocolField('stateText');
     final configured = data?['configured'] == true;
+    final canInstall = data?['oneClickInstallSupported'] != false;
     final install = protocolInstall;
 
     // 卡头汇总：读不到就**什么都不说**（没有数据时的"已就绪"就是撒谎，v30 同一条纪律）。
@@ -2630,14 +2873,16 @@ class _SettingsPageState extends State<SettingsPage> {
               message: _s.settingsProtocolEmpty,
               // 原来的后半句是"要收群里的全量消息，点下面的「一键安装」"——那建立在"官 bot 收不到
               // 群消息"的错判上（见 docs/review.md 的「已了结」）。现在这句只讲这条路自己。
-              hint: _s.settingsProtocolEmptyHint,
+              hint: canInstall ? _s.settingsProtocolEmptyHint : _s.settingsManualProtocolInstall,
             )
           else
             _protocolStatusRow(state),
           const SizedBox(height: 14),
           // 主路径（v35）：装 + 配一次点完。手填目录那条路留在它下面——它是备选，不是主路
-          _protocolInstallBlock(install),
-          const SizedBox(height: 14),
+          if (canInstall) ...[
+            _protocolInstallBlock(install),
+            const SizedBox(height: 14),
+          ],
           _FieldCell(
             label: _s.settingsProtocolEnabled,
             field: Switch(
@@ -2683,7 +2928,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             // 用户 ⑨：这段原来口语化（"以后的人就得先猜它相对谁""我自己下载解压"），
             // 改成技术说明——只留填这一格真正要知道的两件事：填哪一层、谁来填
-            note: _s.settingsInstallDirNote,
+            note: canInstall ? _s.settingsInstallDirNote : null,
           ),
           const SizedBox(height: 10),
           _protocolDownloadGuide(),
@@ -4790,42 +5035,39 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 }
 
-/// 分组卡片：一张卡一组（surface + outlineVariant 描边 + radiusCard），卡头 = 组名 + 一句说明。
-/// 参照 AstrBotConfigV4 的分组卡：描述与 hint 在卡头，字段在卡内。
+/// 分组卡片：全壳 19px 面板 + 发丝边 + 柔影 + MoodPanelTop 栏头。
 class _SectionCard extends StatelessWidget {
-  const _SectionCard({required this.title, required this.note, required this.children, this.trailing});
+  const _SectionCard({
+    super.key,
+    required this.title,
+    required this.note,
+    required this.children,
+    this.trailing,
+    this.icon = Icons.tune_rounded,
+  });
 
   final String title;
   final String note;
   final List<Widget> children;
   final Widget? trailing;
+  final IconData icon;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
+    final mood = MoodPalette.of(context);
+    return MoodPanelFrame(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-              ),
-              if (trailing != null) trailing!,
-            ],
+          MoodPanelTop(
+            icon: icon,
+            title: title,
+            trailing: trailing,
           ),
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: Text(note, style: TextStyle(fontSize: 12.5, height: 1.5, color: scheme.onSurfaceVariant)),
+            child: Text(note, style: TextStyle(fontSize: 12.5, height: 1.5, color: mood.muted)),
           ),
           const SizedBox(height: 14),
           ...children,

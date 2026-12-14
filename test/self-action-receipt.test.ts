@@ -45,6 +45,7 @@ import type { McpToolInfo } from '../src/mcp/client.ts';
 import type { ToolContext, ToolHandlerResult } from '../src/tools/types.ts';
 import type { DsClient } from '../src/model/ds-client.ts';
 import type { PersonaAssets } from '../src/persona/loader.ts';
+import { eventsOfType } from './helpers/events.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 const TZ = 'Asia/Shanghai';
@@ -128,11 +129,39 @@ async function makeBench(t: TestContext, options: {
     // 唯一的假件：那台 server 是别人的进程。清单与属性形状照真池给。
     client: {
       status: () => [{
-        name: 'onebot11-mcp', ready: true, disabled: false, tools,
-        starts: 1, consecutiveFailures: 0, backoffUntilMs: null, protocolErrors: 0,
+        name: 'onebot11-mcp',
+        disabled: false,
+        running: true,
+        pid: null,
+        ready: true,
+        protocolVersion: null,
+        tools: tools.map((item) => item.name),
+        inFlight: 0,
+        listCount: 1,
+        protocolErrors: 0,
+        starts: 1,
+        lastUsedAtMs: null,
+        lastStartMs: null,
+        rssMb: null,
+        rssSource: 'unavailable',
+        rssProcesses: null,
+        inFlightPeak: 0,
+        lastReclaimedAtMs: null,
+        lastStopReason: null,
+        consecutiveFailures: 0,
+        backoffUntilMs: null,
       }],
       listTools: async (_server, listOptions) => {
-        if (options.liveList !== false) listOptions?.onSource?.({ source: 'live' });
+        if (options.liveList !== false) {
+          listOptions?.onSource?.({
+            source: 'live',
+            fetchedAtMs: at,
+            ageMs: 0,
+            cachePath: null,
+            mayBeStale: false,
+            backoff: null,
+          });
+        }
         return tools;
       },
       resolveAttributes: () => ({ sideEffect: 'destructive' }),
@@ -216,17 +245,17 @@ test('正：一次真执行 ⇒ 恰好多一条事件，read_channel 里多那�
 
   let events: AppEvent[] = [];
   for await (const event of bench.log.readAll()) events.push(event);
-  const recorded = events.filter((event) => event.type === 'channel/self-action');
+  const recorded = eventsOfType(events, 'channel/self-action');
   assert.equal(recorded.length, 1, '**恰好多一条**（不多不少）');
 
-  const data = recorded[0]!.data as Record<string, unknown>;
-  assert.equal(data['sid'], SID, 'sid 由 group_id 算出来（她翻那个群时才对得上）');
-  assert.equal(data['action'], 'set_group_whole_ban');
-  assert.equal(data['server'], 'onebot11-mcp');
-  assert.equal(data['receipt'], 'ok', '回执体说 ok ⇒ ok');
-  assert.equal(data['turn'], 1318, 'turn 与 tool/call 同源（复盘用）');
-  assert.equal(data['callId'], 'call_ban');
-  assert.deepEqual(data['params'], { enable: true });
+  const data = recorded[0]!.data;
+  assert.equal(data.sid, SID, 'sid 由 group_id 算出来（她翻那个群时才对得上）');
+  assert.equal(data.action, 'set_group_whole_ban');
+  assert.equal(data.server, 'onebot11-mcp');
+  assert.equal(data.receipt, 'ok', '回执体说 ok ⇒ ok');
+  assert.equal(data.turn, 1318, 'turn 与 tool/call 同源（复盘用）');
+  assert.equal(data.callId, 'call_ban');
+  assert.deepEqual(data.params, { enable: true });
   assert.equal(recorded[0]!.visibility, 'internal', 'internal ⇒ 不进请求体、不唤醒、不计未读');
   // 落库走的就是宿主那条口（消费侧的原话：catalog 的 emit 与 admin 的 emit 是同一件事）
   assert.equal(defaultVisibility('channel/self-action'), 'internal');
@@ -338,11 +367,11 @@ test('失败如实：回执体 ok:false 与 status:error 都记 failed，行里�
 
   let events: AppEvent[] = [];
   for await (const event of bench.log.readAll()) events.push(event);
-  const recorded = events.filter((event) => event.type === 'channel/self-action');
+  const recorded = eventsOfType(events, 'channel/self-action');
   assert.equal(recorded.length, 1, '失败也要留痕（"我试过了"是事实）');
-  const data = recorded[0]!.data as Record<string, unknown>;
-  assert.equal(data['receipt'], 'failed', '回执体说 ok:false ⇒ failed');
-  assert.equal(data['detail'], '权限不足', '原因照抄平台给的那一句');
+  const data = recorded[0]!.data;
+  assert.equal(data.receipt, 'failed', '回执体说 ok:false ⇒ failed');
+  assert.equal(data.detail, '权限不足', '原因照抄平台给的那一句');
   assert.deepEqual(rowsOf(await bench.read()),
     [`${SELF_SPEAK_LABEL}：[全员禁言 · 开启 · ${GROUP_NAME}]（回执失败：权限不足）`]);
 
@@ -353,9 +382,9 @@ test('失败如实：回执体 ok:false 与 status:error 都记 failed，行里�
   await timedOut.entry.handler(BAN_ARGS, CTX);
   let timed: AppEvent[] = [];
   for await (const event of timedOut.log.readAll()) timed.push(event);
-  const timedData = timed.filter((event) => event.type === 'channel/self-action')[0]!.data as Record<string, unknown>;
-  assert.equal(timedData['receipt'], 'failed');
-  assert.match(String(timedData['detail']), /未返回/u, '原因就是回执正文（人话），照抄');
+  const timedData = eventsOfType(timed, 'channel/self-action')[0]!.data;
+  assert.equal(timedData.receipt, 'failed');
+  assert.match(String(timedData.detail), /未返回/u, '原因就是回执正文（人话），照抄');
   assert.deepEqual(rowsOf(await timedOut.read()),
     [`${SELF_SPEAK_LABEL}：[全员禁言 · 开启 · ${GROUP_NAME}]（回执失败：MCP 工具 set_group_whole_ban（server onebot11-mcp）超过 120000ms 未返回）`]);
 });
@@ -401,7 +430,8 @@ test('不认识的动作：**整条不记**；而万一落了库也只摆协议�
   // 渲染那一层的默认分支：真遇到没有词条的 action ⇒ **照摆协议原名**
   assert.equal(
     selfActionLineText({
-      channel: 'onebot', sid: SID, action: 'set_group_mystery', server: 'onebot11-mcp',
+      channel: 'onebot', sid: SID, chatId: GROUP, chatType: 'group',
+      action: 'set_group_mystery', server: 'onebot11-mcp',
       tool: 'set_group_mystery', receipt: 'ok',
     }, () => GROUP_NAME),
     `[set_group_mystery · ${GROUP_NAME}]（回执 ok）`,

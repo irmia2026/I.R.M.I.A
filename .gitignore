@@ -25,3 +25,8 @@ brand/_analysis/
 
 # Flutter 测试的 APPDATA/TEMP 重定向（不入库）
 /flutter-state/
+
+# Python 字节码缓存（防止污染内置插件包哈希与工作区）
+__pycache__/
+*.pyc
+*.pyo

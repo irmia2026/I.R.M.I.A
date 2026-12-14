@@ -370,7 +370,7 @@ test('M2-5 屏障生效：exclusive 执行期间没有其他工具在跑', async
   assert.ok(exclusive !== undefined);
   for (const [name, iv] of intervals) {
     if (name === 'ex') continue;
-    const overlaps = iv.start < exclusive.end && iv.end > exclusive.start;
+    const overlaps: boolean = iv.start < exclusive.end && iv.end > exclusive.start;
     assert.equal(overlaps, false, `${name} 的区间与 exclusive 重叠：${JSON.stringify({ iv, exclusive })}`);
   }
   // [p1,p2] → [ex] → [p3]：三组串行，至少 600ms；若被并行吞掉会明显更快

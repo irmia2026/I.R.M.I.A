@@ -20,6 +20,7 @@
 
 import { existsSync } from 'node:fs';
 import { mkdir, copyFile, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { get as httpGet } from 'node:http';
 import { get as httpsGet, type RequestOptions } from 'node:https';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
@@ -186,57 +187,71 @@ export const downloadWithNode: Downloader = (url, target) => {
         },
       };
 
-      const request = httpsGet(parsed.parts, options, (response) => {
-        const status = response.statusCode ?? 0;
-        const location = response.headers.location;
-        if (status >= 300 && status < 400 && typeof location === 'string' && location !== '') {
-          response.resume(); // 重定向响应体没有用，读完就丢，避免连接挂着
-          if (hops >= MAX_REDIRECTS) {
-            fail(`重定向超过 ${MAX_REDIRECTS} 跳（最后指向 ${location}）`);
+      const getter = parsed.parts.protocol === 'http:' ? httpGet : httpsGet;
+      let request: ReturnType<typeof httpsGet>;
+      try {
+        request = getter(parsed.parts, options, (response) => {
+          const status = response.statusCode ?? 0;
+          const location = response.headers.location;
+          if (status >= 300 && status < 400 && typeof location === 'string' && location !== '') {
+            response.resume(); // 重定向响应体没有用，读完就丢，避免连接挂着
+            if (hops >= MAX_REDIRECTS) {
+              fail(`重定向超过 ${MAX_REDIRECTS} 跳（最后指向 ${location}）`);
+              return;
+            }
+            let nextUrl: string;
+            try {
+              nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+              fail(`重定向地址不合法：${location}`);
+              return;
+            }
+            details.push(`重定向 ${status} → ${location}`);
+            currentUrl = nextUrl;
+            attempt(hops + 1);
             return;
           }
-          details.push(`重定向 ${status} → ${location}`);
-          currentUrl = new URL(location, currentUrl).toString();
-          attempt(hops + 1);
-          return;
-        }
-        if (status !== 200) {
-          response.resume();
-          fail(`HTTP ${status}（${currentUrl}）`);
-          return;
-        }
-
-        const declared = Number.parseInt(String(response.headers['content-length'] ?? ''), 10);
-        if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
-          response.destroy();
-          fail(`声明的体积 ${declared} 字节超过上限 ${MAX_DOWNLOAD_BYTES}`, currentUrl, 0);
-          return;
-        }
-
-        void (async (): Promise<void> => {
-          const chunks: Buffer[] = [];
-          let bytes = 0;
-          try {
-            await mkdir(dirname(target), { recursive: true });
-            // 逐个 chunk 累积到临时数组再一次性写：两个包都在 MB 级，分块写的收益抵不上
-            // 一次 writeFile 的原子性；上限由 MAX_DOWNLOAD_BYTES 兜住，内存有界
-            for await (const chunk of response) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-              bytes += buf.byteLength;
-              if (bytes > MAX_DOWNLOAD_BYTES) {
-                response.destroy();
-                fail(`下载体积超过上限 ${MAX_DOWNLOAD_BYTES} 字节`, currentUrl, bytes);
-                return;
-              }
-              chunks.push(buf);
-            }
-            await writeFile(target, Buffer.concat(chunks, bytes));
-            resolve({ ok: true, path: target, bytes, finalUrl: currentUrl, error: '' });
-          } catch (err) {
-            fail(`写盘失败：${err instanceof Error ? err.message : String(err)}`, currentUrl, bytes);
+          if (status !== 200) {
+            response.resume();
+            fail(`HTTP ${status}（${currentUrl}）`);
+            return;
           }
-        })();
-      });
+
+          const declared = Number.parseInt(String(response.headers['content-length'] ?? ''), 10);
+          if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+            response.destroy();
+            fail(`声明的体积 ${declared} 字节超过上限 ${MAX_DOWNLOAD_BYTES}`, currentUrl, 0);
+            return;
+          }
+
+          void (async (): Promise<void> => {
+            const chunks: Buffer[] = [];
+            let bytes = 0;
+            try {
+              await mkdir(dirname(target), { recursive: true });
+              // 逐个 chunk 累积到临时数组再一次性写：两个包都在 MB 级，分块写的收益抵不上
+              // 一次 writeFile 的原子性；上限由 MAX_DOWNLOAD_BYTES 兜住，内存有界
+              for await (const chunk of response) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+                bytes += buf.byteLength;
+                if (bytes > MAX_DOWNLOAD_BYTES) {
+                  response.destroy();
+                  fail(`下载体积超过上限 ${MAX_DOWNLOAD_BYTES} 字节`, currentUrl, bytes);
+                  return;
+                }
+                chunks.push(buf);
+              }
+              await writeFile(target, Buffer.concat(chunks, bytes));
+              resolve({ ok: true, path: target, bytes, finalUrl: currentUrl, error: '' });
+            } catch (err) {
+              fail(`写盘失败：${err instanceof Error ? err.message : String(err)}`, currentUrl, bytes);
+            }
+          })();
+        });
+      } catch (err) {
+        fail(`发起请求失败：${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
 
       request.on('error', (err: Error) => {
         fail(`网络错误：${err.message}`);
@@ -330,10 +345,21 @@ export function readZipEntries(buf: Buffer): ZipReadResult {
     }
     const raw = buf.subarray(dataStart, dataEnd);
 
+    const remaining = MAX_EXTRACT_BYTES - totalBytes;
+    if (method === METHOD_STORE && raw.byteLength > remaining) {
+      return { ok: false, entries: [], error: `解压总量超过上限 ${MAX_EXTRACT_BYTES} 字节（疑似解压炸弹）` };
+    }
+
     let data: Buffer;
     try {
-      data = method === METHOD_STORE ? Buffer.from(raw) : inflateRawSync(raw);
+      data = method === METHOD_STORE
+        ? Buffer.from(raw)
+        : inflateRawSync(raw, { maxOutputLength: remaining + 1 });
     } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'ERR_BUFFER_TOO_LARGE' || (err instanceof RangeError && /maxOutputLength|length/iu.test(err.message))) {
+        return { ok: false, entries: [], error: `解压总量超过上限 ${MAX_EXTRACT_BYTES} 字节（疑似解压炸弹）` };
+      }
       return {
         ok: false,
         entries: [],

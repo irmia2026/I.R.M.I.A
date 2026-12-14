@@ -601,11 +601,13 @@ function createStreamAccumulator(
       failure = terminal.failure;
     }
     if (status === 'completed' && !hasUsableOutput(outputItems)) status = 'incomplete';
+    // 剔除流式畸形空名 tool_call（避免无名半截调用流入上层执行器）
+    const validToolCalls = toolCalls.filter((call) => call.name.trim() !== '');
     return {
       status,
       text,
       reasoning,
-      toolCalls,
+      toolCalls: validToolCalls,
       outputItems,
       usage,
       // **对端一个 usage 字段都没给** ⇒ 四格是补出来的 0，不是真值（口径同 Responses）

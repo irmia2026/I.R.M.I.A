@@ -163,6 +163,11 @@ async function makeHarness(t: TestContext, options: { gate?: boolean; contacts?:
   const base = defaultConfig(dir);
   const config: AppConfig = {
     ...base,
+    channels: {
+      ...base.channels,
+      debounce: { ...base.channels.debounce, enabled: false },
+      qqOfficial: { ...base.channels.qqOfficial, groupBatchMinutes: 0 },
+    },
     persona: {
       ...base.persona,
       owner: '用户',

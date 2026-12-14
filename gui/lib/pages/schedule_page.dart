@@ -19,6 +19,7 @@ import '../i18n/strings_scope.dart';
 import '../theme.dart';
 import '../theme/design_tokens.dart';
 import '../ui_kit.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 /// 「日程」页（一级第三项）——设计稿 `Agent 近期安排 · 周历与清单.html` 那一页。
@@ -454,68 +455,72 @@ class _SchedulePageState extends State<SchedulePage> {
   @override
   Widget build(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PageHeader(
-          // 设计稿那条英文 eyebrow（小字）；标题按它的字号放大，副标题逐字
-          eyebrow: 'YOUR TIME, THOUGHTFULLY',
-          title: s.schedPageTitle,
-          titleSize: 26,
-          subtitle: s.schedPageSubtitle,
-          action: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              IconButton(
-                key: const ValueKey('schedule-search'),
-                onPressed: () => unawaited(_search()),
-                tooltip: s.schedSearchTitle,
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.search_rounded, size: 18),
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton(
-                key: const ValueKey('schedule-back-week'),
-                onPressed: () => setState(() {
-                  weekStart = _weekStartOf(scheduleNow());
-                  selectedDay = null;
-                }),
-                // ⑦ 用户 2026-10-25：「回到本周」现在是胶囊形 ⇒ 统一成卡片圆角那套的**控件档**
-                // （[IrmiaTheme.radiusCtl] = 10）。高度与隔壁「＋新建安排」逐像素一致：
-                // 内边距同一套栅格（16/12），字号同一份 buttonText（主题给的）。
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: Space.x4, vertical: Space.x3),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
-                  ),
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeader(
+            // 设计稿那条英文 eyebrow（小字）；标题按它的字号放大，副标题逐字
+            eyebrow: 'YOUR TIME, THOUGHTFULLY',
+            title: s.schedPageTitle,
+            titleSize: 26,
+            subtitle: s.schedPageSubtitle,
+            action: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  key: const ValueKey('schedule-search'),
+                  onPressed: () => unawaited(_search()),
+                  tooltip: s.schedSearchTitle,
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.search_rounded, size: 18),
                 ),
-                child: Text(s.schedBackToThisWeek),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.icon(
-                key: const ValueKey('schedule-propose'),
-                onPressed: () => unawaited(_newSchedule()),
-                icon: const Icon(Icons.add_rounded, size: 18),
-                label: Text(s.schedNewPlan),
-              ),
-            ],
+                const SizedBox(width: 6),
+                OutlinedButton(
+                  key: const ValueKey('schedule-back-week'),
+                  onPressed: () => setState(() {
+                    weekStart = _weekStartOf(scheduleNow());
+                    selectedDay = null;
+                  }),
+                  // ⑦ 用户 2026-10-25：「回到本周」现在是胶囊形 ⇒ 统一成卡片圆角那套的**控件档**
+                  // （[IrmiaTheme.radiusCtl] = 10）。高度与隔壁「＋新建安排」逐像素一致：
+                  // 内边距同一套栅格（16/12），字号同一份 buttonText（主题给的）。
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: Space.x4, vertical: Space.x3),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+                    ),
+                  ),
+                  child: Text(s.schedBackToThisWeek),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  key: const ValueKey('schedule-propose'),
+                  onPressed: () => unawaited(_newSchedule()),
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: Text(s.schedNewPlan),
+                ),
+              ],
+            ),
           ),
-        ),
-        Expanded(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(26, 14, 26, 12),
-            child: loading
-                ? StateBlock.loading(hint: s.schedLoading)
-                : error != null
-                    ? StateBlock.error(
-                        message: s.schedLoadFailed('$error'),
-                        hint: s.schedLoadHint,
-                        onRetry: () => unawaited(load()),
-                      )
-                    : _body(),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(26, 14, 26, 12),
+              child: loading
+                  ? StateBlock.loading(hint: s.schedLoading)
+                  : error != null
+                      ? StateBlock.error(
+                          message: s.schedLoadFailed('$error'),
+                          hint: s.schedLoadHint,
+                          onRetry: () => unawaited(load()),
+                        )
+                      : _body(),
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -653,10 +658,15 @@ class _SchedulePageState extends State<SchedulePage> {
           // 标题只剩一行了（① 删掉下面那行说明）：与右边那排小控件居中对齐
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
+            const MoodSectionBadge(icon: Icons.calendar_view_week_rounded),
+            const SizedBox(width: 9),
             Expanded(
               // ① 用户 2026-10-25：删掉标题下面那行「选择一个条目，查看具体安排」。
               // 周历本身就用星期行 + 刻度说清了自己是什么，那行只是复述。
-              child: Text(s.schedCalendarTitle, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+              child: Text(
+                s.schedCalendarTitle,
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: MoodPalette.of(context).title),
+              ),
             ),
             _miniButton('schedule-prev-week', Icons.chevron_left_rounded, s.schedPrevWeek,
                 () => setState(() {
@@ -1549,14 +1559,14 @@ class _Panel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       padding: padding ?? const EdgeInsets.fromLTRB(18, 16, 18, 14),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: mood.edge),
+        boxShadow: mood.cardShadow,
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
     );
@@ -1576,15 +1586,15 @@ class _Stat extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       key: ValueKey('schedule-stat-$label'),
       padding: const EdgeInsets.fromLTRB(13, 6, 10, 6),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        boxShadow: IrmiaTheme.hairline,
+        color: mood.card,
+        border: Border.all(color: mood.edge),
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        boxShadow: mood.cardShadow,
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1597,16 +1607,16 @@ class _Stat extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        fontSize: 10.5, fontWeight: FontWeight.w600, color: scheme.onSurfaceVariant)),
+                        fontSize: 10.5, fontWeight: FontWeight.w600, color: mood.muted)),
                 const SizedBox(height: 1),
                 Text(value,
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.4)),
+                    style: TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.4, color: mood.statValue)),
                 const SizedBox(height: 1),
                 Text(note,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 9.5, color: scheme.onSurfaceVariant)),
+                    style: TextStyle(fontSize: 9.5, color: mood.mutedSoft)),
               ],
             ),
           ),
@@ -1614,10 +1624,10 @@ class _Stat extends StatelessWidget {
             width: 22,
             height: 22,
             decoration: BoxDecoration(
-              color: scheme.primary.withValues(alpha: 0.13),
+              color: mood.primarySoft,
               borderRadius: BorderRadius.circular(7),
             ),
-            child: Icon(icon, size: 13, color: scheme.primary),
+            child: Icon(icon, size: 13, color: mood.primary),
           ),
         ],
       ),
@@ -1636,11 +1646,11 @@ class _ViewToggle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainer,
+        color: mood.tabBg,
         // 分段控件属于"控件"：圆角走 [Shape.radiusControl]（10），不再是写死的 10/7。
         borderRadius: BorderRadius.circular(Shape.radiusControl),
       ),
@@ -1655,7 +1665,7 @@ class _ViewToggle extends StatelessWidget {
   }
 
   Widget _segment(BuildContext context, String label, bool selected, Key key, VoidCallback onTap) {
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     return InkWell(
       key: key,
       onTap: onTap,
@@ -1664,15 +1674,15 @@ class _ViewToggle extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
         decoration: BoxDecoration(
-          color: selected ? scheme.surface : null,
+          color: selected ? mood.card : null,
           borderRadius: const BorderRadius.all(Radius.circular(Shape.radiusControl - 3)),
-          boxShadow: selected ? IrmiaTheme.hairline : null,
+          boxShadow: selected ? mood.tabShadow : null,
         ),
         child: Text(
           label,
           style: TextStyle(
             fontSize: 10.5,
-            color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+            color: selected ? mood.tabActive : mood.muted,
             fontWeight: selected ? FontWeight.w700 : null,
           ),
         ),

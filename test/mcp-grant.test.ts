@@ -32,7 +32,7 @@ import test from 'node:test';
 import { CONFIG_FILE_NAME } from '../src/config/config.ts';
 import {
   GRANT_REJECT_REASON_MAX, GRANT_WAKE_CARD_SENTENCE, applyGrant, grantContentHash, grantFileProblems,
-  grantPathOf, grantReceiptLine, grantWakeNoteOf, grantsDirOf, listGrants, parseGrantRequest,
+  grantPathOf, grantReceiptLine, grantWakeNoteOf, grantsDirOf, isMcpRequest, listGrants, parseGrantRequest,
   type GrantWakeFacts,
 } from '../src/grant/mcp-grant.ts';
 import type { AppEvent } from '../src/log/types.ts';
@@ -160,6 +160,8 @@ test('①b 合格的单子 ⇒ 规范化（desc 洗净成一行），指纹只�
   }));
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
+  assert.equal(isMcpRequest(parsed.request), true);
+  if (!isMcpRequest(parsed.request)) return;
   assert.equal(parsed.request.desc, '读本机浏览器 历史与当前标签页', '换行必须被压成一行（索引里一行一个 server）');
   assert.equal(parsed.request.reason, '想看看 她在浏览器里开着什么');
 
@@ -168,11 +170,15 @@ test('①b 合格的单子 ⇒ 规范化（desc 洗净成一行），指纹只�
   const same = parseGrantRequest(addFile({ desc: '读本机浏览器 历史与当前标签页', reason: '另一个理由' }));
   assert.equal(same.ok, true);
   if (!same.ok) return;
+  assert.equal(isMcpRequest(same.request), true);
+  if (!isMcpRequest(same.request)) return;
   assert.equal(grantContentHash(same.request), grantContentHash(parsed.request), 'reason 不进指纹');
   // 而 desc 变了 ⇒ 指纹必须变（那句话是要落地的东西的一部分）
   const changed = parseGrantRequest(addFile({ desc: '读本机浏览器历史，别的都不读' }));
   assert.equal(changed.ok, true);
   if (!changed.ok) return;
+  assert.equal(isMcpRequest(changed.request), true);
+  if (!isMcpRequest(changed.request)) return;
   assert.notEqual(grantContentHash(changed.request), grantContentHash(parsed.request));
 });
 
@@ -194,6 +200,8 @@ test('①d 删除只要名字：desc 可以不写', () => {
   const parsed = parseGrantRequest({ kind: 'mcp-remove', name: 'obscura', reason: '不用了' });
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
+  assert.equal(isMcpRequest(parsed.request), true);
+  if (!isMcpRequest(parsed.request)) return;
   assert.equal(parsed.request.desc, '');
   assert.equal(grantContentHash(parsed.request), '', '删除没有"内容"可言 ⇒ 指纹是空串');
 });
@@ -602,6 +610,8 @@ test('④c 删除那一支**不要求 desc**（现场那张 remove-obscura-mcp �
   });
   assert.equal(parsed.ok, true, `缺 desc 的删除单必须照常通过：${JSON.stringify(parsed)}`);
   if (parsed.ok) {
+    assert.equal(isMcpRequest(parsed.request), true);
+    if (!isMcpRequest(parsed.request)) return;
     assert.equal(parsed.request.name, 'obscura');
     assert.equal(parsed.request.desc, '', '删除单的 desc 一律是空串（它没有"它是干什么的"那一格）');
     assert.notEqual(parsed.request.reason, '', '理由照旧留着（界面用它兜底显示）');

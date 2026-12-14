@@ -1,16 +1,65 @@
-import { statSync } from 'node:fs';
-import { isAbsolute, win32 } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { isAbsolute, join, win32 } from 'node:path';
 
 import { compareVersions, parseVersion } from '../update/check.ts';
+import type {
+  PluginAdapterContribution,
+  PluginCommandDeclaration,
+  PluginManifest,
+  PluginRouteDeclaration,
+} from './manifest.js';
 import type { PluginManager, PluginView } from './manager.js';
+import { scanPluginPackage } from './package-store.ts';
+import type { PluginRouteTable } from './route-registry.js';
 
-export type PluginCommand = 'plugin-install' | 'plugin-confirm' | 'plugin-enable' | 'plugin-disable';
+export interface PluginAuditSummary {
+  readonly permissions: readonly string[];
+  readonly capabilities: readonly string[];
+  readonly routes: readonly PluginRouteDeclaration[];
+  readonly commands: readonly PluginCommandDeclaration[];
+  readonly hooks: string | null;
+  readonly mcp: string | null;
+  readonly adapters: readonly PluginAdapterContribution[];
+}
+
+export interface PluginListItem extends PluginView {
+  readonly audit: PluginAuditSummary;
+}
+
+export function buildPluginAuditSummary(manifest: PluginManifest): PluginAuditSummary {
+  if (manifest.apiVersion === 1) {
+    return {
+      permissions: manifest.permissions,
+      capabilities: [],
+      routes: [],
+      commands: [],
+      hooks: manifest.contributions.hooks ?? null,
+      mcp: manifest.contributions.mcp ?? null,
+      adapters: [],
+    };
+  }
+  const capabilitySet = new Set<string>();
+  for (const adapter of manifest.contributions.adapters) {
+    for (const cap of adapter.capabilities) capabilitySet.add(cap);
+  }
+  return {
+    permissions: manifest.permissions,
+    capabilities: [...capabilitySet],
+    routes: manifest.contributions.routes ?? [],
+    commands: manifest.contributions.commands ?? [],
+    hooks: manifest.contributions.hooks ?? null,
+    mcp: manifest.contributions.mcp ?? null,
+    adapters: manifest.contributions.adapters,
+  };
+}
+
+export type PluginCommand = 'plugin-install' | 'plugin-confirm' | 'plugin-enable' | 'plugin-disable' | 'plugin-reload';
 export interface PluginHttpResult {
   status: number;
   body: unknown;
 }
 /**
- * 启停命令后的**热重组装**口：宿主把 `applyPluginRuntime` 递进来，enable/disable 就不再
+ * 启停/重载命令后的**热重组装**口：宿主把 `applyPluginRuntime` 递进来，enable/disable/reload 就不再
  * 以「重启后生效」收尾。confirm/install 不改变运行组合，不触发。
  *
  * 为什么 optional：缺省时维持旧行为（requiresRestart=true）——CLI 与测试里没装配运行面
@@ -18,6 +67,8 @@ export interface PluginHttpResult {
  */
 export interface PluginCommandHooks {
   apply?: (() => Promise<void>) | undefined;
+  /** 内置插件源目录（如 `<cwd>/plugins/builtin`），供 `plugin-reload` 仅传 `id` 时定位源码目录 */
+  builtinPluginsDir?: string | undefined;
 }
 
 function unavailable(): PluginHttpResult {
@@ -78,10 +129,19 @@ export function listPlugins(manager: PluginManager | undefined): PluginHttpResul
       const existing = byId.get(id);
       byId.set(id, existing === undefined ? view : preferView(existing, view));
     }
-    return { status: 200, body: { items: [...byId.values()] } };
+    const items: PluginListItem[] = [...byId.values()].map((view) => ({
+      ...view,
+      audit: buildPluginAuditSummary(view.package.manifest),
+    }));
+    return { status: 200, body: { items } };
   } catch (error) {
     return failure('plugin-error', error);
   }
+}
+
+export function listPluginRoutes(routeTable: PluginRouteTable | undefined): PluginHttpResult {
+  if (routeTable === undefined) return unavailable();
+  return { status: 200, body: routeTable.toJSON() };
 }
 
 export async function runPluginCommand(
@@ -101,6 +161,83 @@ export async function runPluginCommand(
       return { status: 200, body: { ok: true, plugin: current(manager, {
         package: installed, state: 'untrusted', problems: [], requiresRestart: false,
       }) } };
+    }
+
+    if (command === 'plugin-reload') {
+      const requestedId = text(payload, 'id');
+      let sourceDir = text(payload, 'sourceDir');
+      if (sourceDir !== '') {
+        if (!isLocalAbsolutePath(sourceDir)) {
+          return failure('invalid-source', 'plugin-reload 的 sourceDir 必须是绝对本地目录');
+        }
+      } else {
+        if (requestedId === '') {
+          return failure('bad-request', 'plugin-reload 需要提供 sourceDir（绝对路径）或内置插件 id');
+        }
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(requestedId)) {
+          return failure('bad-request', `非法插件 id：${requestedId}`);
+        }
+        if (hooks.builtinPluginsDir === undefined || hooks.builtinPluginsDir.trim() === '') {
+          return failure('invalid-source', '当前实例未配置内置插件目录，请直接传 sourceDir');
+        }
+        const candidate = join(hooks.builtinPluginsDir, requestedId);
+        if (!existsSync(candidate)) {
+          return failure('invalid-source', `内置插件目录不存在：${candidate}`);
+        }
+        sourceDir = candidate;
+      }
+
+      if (requestedId !== '') {
+        const scanned = scanPluginPackage(sourceDir);
+        if (scanned.manifest.id !== requestedId) {
+          return failure('bad-request', `源目录插件 id 为「${scanned.manifest.id}」，与请求的「${requestedId}」不一致`);
+        }
+      }
+
+      const installed = manager.install(sourceDir);
+      const id = installed.manifest.id;
+      const newHash = installed.contentHash;
+      if (requestedId !== '' && requestedId !== id) {
+        return failure('bad-request', `源目录插件 id 为「${id}」，与请求的「${requestedId}」不一致`);
+      }
+
+      manager.confirm(id, newHash);
+      const previousHashes: string[] = [];
+      for (const view of manager.list()) {
+        if (view.package.manifest.id !== id) continue;
+        if (view.package.contentHash === newHash) continue;
+        if (view.state === 'enabled' || view.state === 'quarantined' || view.state === 'probing') {
+          manager.setEnabled(id, view.package.contentHash, false);
+          previousHashes.push(view.package.contentHash);
+        }
+      }
+      manager.setEnabled(id, newHash, true);
+
+      let applyError: string | undefined;
+      if (hooks.apply !== undefined) {
+        const snapshot = manager.appliedSnapshot();
+        manager.markApplied();
+        try {
+          await hooks.apply();
+        } catch (error) {
+          manager.restoreApplied(snapshot);
+          applyError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      const plugin = manager.list().find((item) => item.package.manifest.id === id && item.package.contentHash === newHash);
+      if (plugin === undefined) return failure('plugin-error', `Plugin ${id}@${newHash} not found after reload`);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          reloaded: true,
+          previousHashes,
+          plugin,
+          restartRequired: plugin.requiresRestart,
+          ...(applyError !== undefined ? { applyError } : {}),
+        },
+      };
     }
 
     const id = text(payload, 'id');

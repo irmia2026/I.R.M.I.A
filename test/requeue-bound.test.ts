@@ -17,10 +17,10 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
-import { DsClientError, type DsClient, type DsRequest, type DsStreamResult, type ModelLane } from '../src/model/ds-client.ts';
+import { DsClientError, type DsClient, type DsRequest, type DsStreamResult } from '../src/model/ds-client.ts';
 import { EventLog } from '../src/log/event-log.ts';
-import { defaultVisibility, type AppEvent, type InputClaimed, type InputDeadLetter, type InputRequeued } from '../src/log/types.ts';
-import { applyOne, fold, type Projection } from '../src/state/fold.ts';
+import { defaultVisibility, type AppEvent, type InputClaimed, type InputDeadLetter, type InputRequeued, type ModelLane, type Projection } from '../src/log/types.ts';
+import { applyOne, fold } from '../src/state/fold.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
 import { runTurn, type AgentLoopDeps, type AgentLoopPersona } from '../src/runtime/agent-loop.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';

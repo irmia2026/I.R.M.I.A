@@ -32,19 +32,43 @@ void main() {
     expect(IrmiaTheme.danger, const Color(0xFFE03131));
   });
 
-  test('一级入口六项：运行情况在首位、日程排在聊天与人格配置之间', () {
-    // 条数从五项变六项的由来：用户 2026-10 要一页「日程」，推翻了 docs/gui-design.md §3
-    // 原来那句"保持五项"（见 app.dart 里 navPages 上方的注释）。
+  test('一级入口七项 + 二级更多五项：顺序与 id 锁定', () {
     expect(navPages.map((p) => p.id).toList(), [
       'overview',
       'chat',
       'schedule',
+      'mood',
       'persona',
-      'channels',
       'extensions',
+      'channels',
     ]);
-    expect(morePages.map((p) => p.id).toList(), ['memory', 'logs', 'settings']);
+    expect(morePages.map((p) => p.id).toList(), [
+      'subagents',
+      'plugin-views',
+      'memory',
+      'logs',
+      'settings',
+    ]);
+    expect(pageEntryById('persona')?.label, '人格');
     expect(allPages.length, navPages.length + morePages.length);
+  });
+
+  test('AppState 新增字段缺省值与子代理概览回写', () {
+    final state = AppState(api: IrmiaApi(baseUrl: 'http://127.0.0.1:1'));
+    expect(state.subagentsEnabled, isFalse);
+    expect(state.subagentActiveCount, 0);
+    expect(state.affectRevision, 0);
+    expect(state.engineMode, 'native');
+    expect(state.enginePhase, isNull);
+
+    state.applySubagentOverview(enabled: true, activeCount: 2);
+    expect(state.subagentsEnabled, isTrue);
+    expect(state.subagentActiveCount, 2);
+
+    state.applySubagentOverview(enabled: false, activeCount: 5);
+    expect(state.subagentsEnabled, isFalse);
+    expect(state.subagentActiveCount, 0, reason: '未启用时活跃数应归零');
+    state.dispose();
   });
 
   test('注册表按 id 唯一定位，默认页在表内', () {

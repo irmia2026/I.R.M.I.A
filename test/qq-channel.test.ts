@@ -21,11 +21,12 @@ import { createServer, type Server, type Socket } from 'node:net';
 import test, { type TestContext } from 'node:test';
 
 import type { WakeChannel } from '../src/log/types.js';
+import { mentionsKeyword } from '../src/channel/inbox.ts';
 import {
   QQ_CHANNEL_NAME, QQ_INTENTS_GROUP_AND_C2C, QQ_OP, QqAccessToken, QqGateway, QqMessageSender,
   QqOfficialChannel, createChannelReplyPoster, defaultHttpJson, mapDispatchToWakeChannel,
   messagesPathOf, parseReplyUrl, reconnectDelayMs, replyUrlOf,
-  type HttpJsonFn, type HttpJsonResponse,
+  type HttpJsonFn, type HttpJsonRequest, type HttpJsonResponse,
 } from '../src/channel/qq-official.ts';
 import {
   OPCODE, acceptKeyOf, connect as wsConnect, encodeFrame, parseFrame, parseWsUrl, unmask,
@@ -277,9 +278,9 @@ test('ws-client：握手（Key/Accept 校验）、文本与 JSON 收发', async 
 test('ws-client：服务端帧带掩码必须被拒（协议错误）', async (t) => {
   // 这一条刻意**不用**共享假网关：它要精确控制"握手响应之后单独再发一个非法帧"的节奏，
   // 用最小服务器把字节序列钉死在测试自己手里（共享夹具的队列会把时序问题藏起来）。
-  let serverSide: Socket | null = null;
+  const serverSideRef: { socket: Socket | null } = { socket: null };
   const server = createServer((socket) => {
-    serverSide = socket;
+    serverSideRef.socket = socket;
     socket.on('error', () => { /* 断线是测试的一部分 */ });
     let buf = Buffer.alloc(0);
     socket.on('data', (chunk) => {
@@ -303,7 +304,7 @@ test('ws-client：服务端帧带掩码必须被拒（协议错误）', async (t
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('监听失败');
   t.after(async () => {
-    serverSide?.destroy();
+    serverSideRef.socket?.destroy();
     await new Promise<void>((resolve) => { server.close(() => { resolve(); }); });
   });
 
@@ -320,7 +321,8 @@ test('ws-client：服务端帧带掩码必须被拒（协议错误）', async (t
   const mask = Buffer.from([1, 2, 3, 4]);
   const masked = Buffer.alloc(payload.length);
   for (let i = 0; i < payload.length; i += 1) masked[i] = payload[i]! ^ mask[i % 4]!;
-  serverSide?.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+  assert.ok(serverSideRef.socket !== null);
+  serverSideRef.socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
 
   await waitFor(() => closes.length === 1, 10_000, '协议错误后连接收尾');
   assert.equal(errors.length >= 1, true, '必须报出协议错误');
@@ -478,7 +480,7 @@ interface FakeHttp {
   }>;
 }
 
-function makeFakeHttp(responder: (input: { url: string; jsonBody: unknown }) => HttpJsonResponse): FakeHttp {
+function makeFakeHttp(responder: (input: HttpJsonRequest) => HttpJsonResponse): FakeHttp {
   const requests: FakeHttp['requests'] = [];
   const fn: HttpJsonFn = async (input) => {
     requests.push({
@@ -489,7 +491,7 @@ function makeFakeHttp(responder: (input: { url: string; jsonBody: unknown }) => 
       ...(input.rawBody === undefined ? {} : { rawBody: input.rawBody }),
       headers: input.headers ?? {},
     });
-    return responder({ url: input.url, jsonBody: input.jsonBody });
+    return responder(input);
   };
   return { fn, requests };
 }
@@ -1598,6 +1600,52 @@ test('事件映射：全量群消息（GROUP_MESSAGE_CREATE）不再被丢掉', 
   // 缺 id / 缺 group_openid 照样丢——不伪造
   assert.equal(mapDispatchToWakeChannel('GROUP_MESSAGE_CREATE', { content: 'x', group_openid: 'G1' }), null);
   assert.equal(mapDispatchToWakeChannel('GROUP_MESSAGE_CREATE', { id: 'M', content: 'x', author: {} }), null);
+});
+
+test('事件映射：GROUP_AT_MESSAGE_CREATE 空 mentions 仍落 mentionsMe:true；GROUP_MESSAGE_CREATE 不写多余 mentionsMe:false', () => {
+  const atWithEmptyMentions = mapDispatchToWakeChannel('GROUP_AT_MESSAGE_CREATE', {
+    id: 'M-AT-EMPTY',
+    content: '在吗',
+    group_openid: 'G1',
+    author: { member_openid: 'P1' },
+    mentions: [],
+  });
+  assert.ok(atWithEmptyMentions !== null);
+  assert.equal(atWithEmptyMentions.chatType, 'group-at');
+  assert.equal(atWithEmptyMentions.mentionsMe, true);
+
+  for (const [label, payload] of [
+    ['无 mentions', { id: 'M-G-NONE', content: '早', group_openid: 'G1', author: { member_openid: 'P1' } }],
+    ['空 mentions', { id: 'M-G-EMPTY', content: '早', group_openid: 'G1', author: { member_openid: 'P1' }, mentions: [] }],
+    [
+      'mentions 含非 bot 成员',
+      { id: 'M-G-USER', content: '早', group_openid: 'G1', author: { member_openid: 'P1' }, mentions: [{ id: 'P2', bot: false }] },
+    ],
+  ] as Array<[string, Record<string, unknown>]>) {
+    const mapped = mapDispatchToWakeChannel('GROUP_MESSAGE_CREATE', payload);
+    assert.ok(mapped !== null, label);
+    assert.equal(mapped.chatType, 'group', label);
+    assert.equal('mentionsMe' in mapped, false, `${label} 不应写多余的 mentionsMe 字段`);
+    assert.equal(mapped.mentionsMe, undefined, label);
+  }
+});
+
+test('事件映射：GROUP_MESSAGE_CREATE 引用原文含半角 ] 时转义为全角 ］，防止 mentionsKeyword 误唤醒', () => {
+  const mapped = mapDispatchToWakeChannel('GROUP_MESSAGE_CREATE', {
+    id: 'M-QUOTE-BRACKET',
+    group_openid: 'G1',
+    author: { member_openid: 'P1' },
+    content: '大家早上好',
+    message_type: 103,
+    msg_elements: [
+      { message_type: 0, content: '[表情] linre 很可爱', author: { member_openid: 'P2' } },
+    ],
+  });
+  assert.ok(mapped !== null);
+  assert.equal(mapped.chatType, 'group');
+  assert.equal(mapped.text.startsWith('[引用 '), true);
+  assert.equal(mapped.text.includes('[表情］ linre 很可爱] 大家早上好'), true);
+  assert.equal(mentionsKeyword(mapped.text, ['linre']), false);
 });
 
 // ──────────────────────────────── 回投接线 ────────────────────────────────

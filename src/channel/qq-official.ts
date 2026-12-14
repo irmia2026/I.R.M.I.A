@@ -535,7 +535,6 @@ export function mapDispatchToWakeChannel(
     // 按它分流会让同一个群出现两套说法（见 channel/inbox.ts 那段）。
     // 群里要 @ 才算点到你；频道 @ 事件本身就是 @；**频道私信**是点对点，天然算。
     ...(isGroupAt || isGuild || isDm || (mentions?.some((m) => m.bot === true) ?? false) ? { mentionsMe: true } : {}),
-    ...(mentions === undefined ? {} : { mentionsMe: mentions.some((m) => m.bot === true) }),
     ...(mentions === undefined ? {} : { mentions }),
     /**
      * 幂等键：**带通道命名空间**，与 OneBot 那条同形（`onebot:<messageId>`）。
@@ -589,8 +588,9 @@ function quotedPrefix(payload: Record<string, unknown>): string {
     const id = author === null
       ? ''
       : (readString(author, 'member_openid') || readString(author, 'id'));
-    const who = id === '' ? '' : `${atLabel(id)} `;
-    const clip = [...quoted].length <= 80 ? quoted : `${[...quoted].slice(0, 80).join('')}…`;
+    const who = id === '' ? '' : `${atLabel(id).replace(/\]/gu, '］')} `;
+    const rawClip = [...quoted].length <= 80 ? quoted : `${[...quoted].slice(0, 80).join('')}…`;
+    const clip = rawClip.replace(/\]/gu, '］');
     return `[引用 ${who}${clip}] `;
   }
   return '';
@@ -814,6 +814,7 @@ export class QqGateway {
   private heartbeatTimer: TimerHandle | null = null;
   private reconnectTimer: TimerHandle | null = null;
   private reconnectAttempts = 0;
+  private generation = 0;
   private lastReadyAt: number | null = null;
 
   /**
@@ -950,12 +951,14 @@ export class QqGateway {
     if (this.started) return;
     this.started = true;
     this.stopping = false;
-    void this.openOnce();
+    this.generation += 1;
+    void this.openOnce(this.generation);
   }
 
   stop(): void {
     this.stopping = true;
     this.started = false;
+    this.generation += 1;
     if (this.reconnectTimer !== null) {
       this.clearTimeout(this.reconnectTimer.id);
       this.reconnectTimer = null;
@@ -974,6 +977,7 @@ export class QqGateway {
   requestReconnect(reason: string): void {
     if (this.stopping) return;
     this.log.warn(`[QQ/网关] 要求重连：${reason}`);
+    this.generation += 1;
     this.connected = false;
     this.stopHeartbeat();
     const client = this.client;
@@ -984,16 +988,18 @@ export class QqGateway {
 
   // ── 连接 ──
 
-  private async openOnce(): Promise<void> {
-    if (this.stopping) return;
+  private async openOnce(generation = this.generation): Promise<void> {
+    if (this.stopping || generation !== this.generation) return;
     let url: string;
     try {
       url = await this.resolveGatewayUrl();
     } catch (err) {
+      if (this.stopping || generation !== this.generation) return;
       this.log.warn(`[QQ/网关] 取网关地址失败：${messageOf(err)}`);
       this.scheduleReconnect();
       return;
     }
+    if (this.stopping || generation !== this.generation) return;
     let client: WsClient;
     try {
       client = await this.connectFn(url, {
@@ -1003,20 +1009,28 @@ export class QqGateway {
         onDebug: (line) => { this.log.info(`[QQ/网关] ${line}`); },
       });
     } catch (err) {
+      if (this.stopping || generation !== this.generation) return;
       this.log.warn(`[QQ/网关] 连接失败（${url}）：${messageOf(err)}`);
       this.scheduleReconnect();
       return;
     }
 
+    if (this.stopping || generation !== this.generation) {
+      client.close(1000, 'connection superseded');
+      return;
+    }
     this.client = client;
-    client.onMessage((message) => { this.handleMessage(message.text); });
+    client.onMessage((message) => {
+      if (this.stopping || generation !== this.generation || this.client !== client) return;
+      this.handleMessage(message.text);
+    });
     client.onError((err) => { this.log.warn(`[QQ/网关] 传输层错误：${err.message}`); });
     client.onClose((info) => {
       if (this.client !== client) return; // 已被替换（重连/停止）的旧连接，忽略它的收尾
       this.client = null;
       this.connected = false;
       this.stopHeartbeat();
-      if (this.stopping) return;
+      if (this.stopping || generation !== this.generation) return;
       this.log.warn(
         `[QQ/网关] 连接断开（code=${info.code ?? '无'}，${info.byLocal ? '本地发起' : '对端/超时'}`
         + `${info.reason === '' ? '' : `，${info.reason}`}），准备重连`,
@@ -1233,10 +1247,12 @@ export class QqGateway {
     const human = delay < 1000 ? `${delay}ms` : `${Math.round(delay / 1000)}s`;
     const maxHuman = max < 1000 ? `${max}ms` : `${Math.round(max / 1000)}s`;
     this.log.warn(`[QQ/网关] ${human} 后重连（第 ${this.reconnectAttempts} 次，退避上限 ${maxHuman}）`);
+    const generation = this.generation;
     this.reconnectTimer = {
       id: this.timeout(() => {
+        if (this.stopping || generation !== this.generation) return;
         this.reconnectTimer = null;
-        void this.openOnce();
+        void this.openOnce(generation);
       }, delay),
     };
   }
@@ -1280,6 +1296,8 @@ export interface SendTextOptions {
   msgId?: string;
   /** 被动回复序号；不给则按本适配器的递增器取（官方要求同一 msg_id 每次回复都要换值） */
   msgSeq?: number;
+  /** 引用回复的消息 id（OneBot 使用；QQ 官方通道显式忽略，保持接口同形） */
+  replyTo?: string;
 }
 
 export type SendOutcome =
@@ -1502,6 +1520,8 @@ export class QqMessageSender {
     text: string,
     options: SendTextOptions = {},
   ): Promise<SendOutcome> {
+    // QQ 官方通道不支持 OneBot 的引用回复字段，显式忽略以保持接口同形
+    void options.replyTo;
     const msgId = options.msgId ?? '';
     const passive = msgId !== '';
     const msgSeq = options.msgSeq ?? (passive ? this.nextSeqFn(msgId) : 1);
@@ -2482,7 +2502,7 @@ export function createChannelMediaPoster(
 export function createChannelReplyPoster(
   channels: ReadonlyMap<string, ChannelAdapter>,
   options: { timeoutMs?: number } = {},
-): { post(target: { url: string; idempotencyKey: string; msgId?: string }, text: string): Promise<{ ok: true; status: number; note?: string; messageId?: string } | { ok: false; reason: string }> } {
+): { post(target: { url: string; idempotencyKey: string; msgId?: string; replyTo?: string }, text: string): Promise<{ ok: true; status: number; note?: string; messageId?: string } | { ok: false; reason: string }> } {
   const timeoutMs = options.timeoutMs ?? 15_000;
   return {
     // 返回"带 post 的对象"而不是裸函数：admin 的 ReplyPoster 是接口（post 方法），
@@ -2500,8 +2520,10 @@ export function createChannelReplyPoster(
           // **带上 msg_id 才是被动回复**：那是"回复那条消息"，不是"主动找他"。
           // 少了它，平台一律按主动消息处理——而群聊的主动消息要额外权限与配额
           // （实测 40034105），被动回复本来就免费。事故经过见 admin.ts 的 ReplyTarget.msgId。
-          channel.sendText(parsed.chatType, parsed.chatId, text,
-            target.msgId === undefined ? {} : { msgId: target.msgId }),
+          channel.sendText(parsed.chatType, parsed.chatId, text, {
+            ...(target.msgId === undefined ? {} : { msgId: target.msgId }),
+            ...(target.replyTo === undefined ? {} : { replyTo: target.replyTo }),
+          }),
           new Promise<never>((_resolve, reject) => {
             timerRef.handle = setTimeout(() => { reject(new Error(`回投超时（${timeoutMs}ms）`)); }, timeoutMs);
           }),

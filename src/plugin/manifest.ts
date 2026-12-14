@@ -33,6 +33,31 @@ export interface PluginViewDeclaration {
   readonly subtitle?: string;
 }
 
+export type PluginHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
+export type PluginRouteBodyKind = 'json' | 'binary' | 'multipart' | 'any';
+export type PluginRouteResponseMode = 'json' | 'binary' | 'auto';
+
+export const DEFAULT_PLUGIN_ROUTE_MAX_BODY_BYTES = 64 * 1024;
+export const MAX_PLUGIN_ROUTE_BODY_BYTES = 16 * 1024 * 1024;
+
+export interface PluginRouteDeclaration {
+  readonly path: string;
+  readonly match: 'exact' | 'prefix';
+  readonly methods: readonly PluginHttpMethod[];
+  readonly maxBodyBytes?: number;
+  readonly bodyKind?: PluginRouteBodyKind;
+  readonly responseMode?: PluginRouteResponseMode;
+  readonly confirm?: string | Readonly<Partial<Record<PluginHttpMethod, string>>>;
+  readonly description?: string;
+}
+
+export interface PluginCommandDeclaration {
+  readonly name: string;
+  readonly method?: 'POST' | 'DELETE';
+  readonly confirm: string | null;
+  readonly description?: string;
+}
+
 export interface PluginManifestV2 {
   readonly apiVersion: 2;
   readonly id: string;
@@ -46,6 +71,8 @@ export interface PluginManifestV2 {
     readonly events?: { readonly namespace: string };
     readonly adapters: readonly PluginAdapterContribution[];
     readonly views?: readonly PluginViewDeclaration[];
+    readonly routes?: readonly PluginRouteDeclaration[];
+    readonly commands?: readonly PluginCommandDeclaration[];
   };
   /** Kept for compatibility; it is declaration input, not an authorization grant. */
   readonly permissions: readonly string[];
@@ -126,7 +153,9 @@ export function parsePluginManifest(raw: unknown, where = 'plugin.json'): Plugin
   if (typeof engine.irmia !== 'string') throw new Error(`${where}.engine.irmia: expected a version requirement`);
   isPluginEngineCompatible(engine.irmia, '0.0.0');
   const contributions = record(value.contributions, `${where}.contributions`);
-  const contributionKeys = apiVersion === 2 ? ['skills', 'hooks', 'mcp', 'adapters', 'tools', 'events', 'views'] : ['skills', 'hooks', 'mcp'];
+  const contributionKeys = apiVersion === 2
+    ? ['skills', 'hooks', 'mcp', 'adapters', 'tools', 'events', 'views', 'routes', 'commands']
+    : ['skills', 'hooks', 'mcp'];
   exactKeys(contributions, contributionKeys, `${where}.contributions`);
   if (!Array.isArray(contributions.skills)) throw new Error(`${where}.contributions.skills: expected an array`);
   const skills = Object.freeze(contributions.skills.map((path, i) => pluginContributionPath(path, `${where}.contributions.skills[${i}]`)));
@@ -154,6 +183,12 @@ export function parsePluginManifest(raw: unknown, where = 'plugin.json'): Plugin
   const viewsContribution = contributions.views === undefined
     ? undefined
     : parseViewsContribution(contributions.views, `${where}.contributions.views`);
+  const routesContribution = contributions.routes === undefined
+    ? undefined
+    : parseRoutesContribution(contributions.routes, `${where}.contributions.routes`);
+  const commandsContribution = contributions.commands === undefined
+    ? undefined
+    : parseCommandsContribution(contributions.commands, `${where}.contributions.commands`);
   return Object.freeze({
     apiVersion: 2,
     id: value.id,
@@ -164,6 +199,8 @@ export function parsePluginManifest(raw: unknown, where = 'plugin.json'): Plugin
       adapters,
       ...(eventsContribution === undefined ? {} : { events: eventsContribution }),
       ...(viewsContribution === undefined ? {} : { views: viewsContribution }),
+      ...(routesContribution === undefined ? {} : { routes: routesContribution }),
+      ...(commandsContribution === undefined ? {} : { commands: commandsContribution }),
     }),
     permissions,
     declaredCapabilities: permissionsToCapabilityDeclarations(permissions),
@@ -245,6 +282,175 @@ function parseAdapterContributions(value: unknown, where: string): readonly Plug
   if (value === undefined) return Object.freeze([]);
   if (!Array.isArray(value) || value.length === 0) throw new Error(`${where}: expected a non-empty array`);
   return Object.freeze(value.map((adapter, index) => parseAdapterContribution(adapter, `${where}[${index}]`)));
+}
+
+const HTTP_METHODS: readonly PluginHttpMethod[] = ['GET', 'POST', 'PATCH', 'DELETE'];
+const ROUTE_BODY_KINDS: readonly PluginRouteBodyKind[] = ['json', 'binary', 'multipart', 'any'];
+const ROUTE_RESPONSE_MODES: readonly PluginRouteResponseMode[] = ['json', 'binary', 'auto'];
+const ROUTE_PATH = /^\/api\/[A-Za-z0-9._~/-]+$/;
+const CONFIRM_PHRASE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const COMMAND_NAME = /^[a-z][a-z0-9-]{1,47}$/;
+
+function parseRoutePath(value: unknown, match: 'exact' | 'prefix', where: string): string {
+  if (typeof value !== 'string' || !value.startsWith('/api/')) {
+    throw new Error(`${where}: path must start with /api/`);
+  }
+  if (value.includes('\0') || value.includes('\\') || value.includes('*') || value.includes('?') || value.includes('#') || value.includes('//')) {
+    throw new Error(`${where}: path contains disallowed characters`);
+  }
+  if (!ROUTE_PATH.test(value)) {
+    throw new Error(`${where}: invalid route path`);
+  }
+  const segments = value.slice('/api/'.length).split('/');
+  if (segments.some((segment) => segment === '.' || segment === '..')) {
+    throw new Error(`${where}: path escapes /api/`);
+  }
+  if (match === 'exact' && value.endsWith('/')) {
+    throw new Error(`${where}: exact route path must not end with /`);
+  }
+  return value;
+}
+
+function parseConfirmPhrase(value: unknown, where: string): string {
+  if (typeof value !== 'string') throw new Error(`${where}: expected a confirm phrase string`);
+  const trimmed = value.trim();
+  if (!CONFIRM_PHRASE.test(trimmed)) throw new Error(`${where}: invalid confirm phrase`);
+  return trimmed;
+}
+
+function parseRouteConfirm(
+  value: unknown,
+  methods: readonly PluginHttpMethod[],
+  where: string,
+): string | Readonly<Partial<Record<PluginHttpMethod, string>>> | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string') return parseConfirmPhrase(value, where);
+  const map = record(value, where);
+  const keys = Object.keys(map);
+  if (keys.length === 0) throw new Error(`${where}: expected a non-empty confirm object`);
+  const parsed: Partial<Record<PluginHttpMethod, string>> = {};
+  for (const key of keys) {
+    if (!HTTP_METHODS.includes(key as PluginHttpMethod)) {
+      throw new Error(`${where}.${key}: unsupported HTTP method`);
+    }
+    const method = key as PluginHttpMethod;
+    if (!methods.includes(method)) {
+      throw new Error(`${where}.${key}: method is not declared in methods`);
+    }
+    parsed[method] = parseConfirmPhrase(map[key], `${where}.${key}`);
+  }
+  return Object.freeze(parsed);
+}
+
+function parseRoutesContribution(value: unknown, where: string): readonly PluginRouteDeclaration[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error(`${where}: expected a non-empty array`);
+  const seen = new Set<string>();
+  return Object.freeze(value.map((entry, index) => {
+    const at = `${where}[${index}]`;
+    const route = record(entry, at);
+    exactKeys(route, ['path', 'match', 'methods', 'maxBodyBytes', 'bodyKind', 'responseMode', 'confirm', 'description'], at);
+    if (route.match !== 'exact' && route.match !== 'prefix') {
+      throw new Error(`${at}.match: expected "exact" or "prefix"`);
+    }
+    const match = route.match;
+    const path = parseRoutePath(route.path, match, `${at}.path`);
+    const dedupeKey = `${match}:${path}`;
+    if (seen.has(dedupeKey)) throw new Error(`${at}: duplicate route declaration ${dedupeKey}`);
+    seen.add(dedupeKey);
+
+    if (!Array.isArray(route.methods) || route.methods.length === 0) {
+      throw new Error(`${at}.methods: expected a non-empty array`);
+    }
+    const methodSet = new Set<PluginHttpMethod>();
+    const methods: PluginHttpMethod[] = [];
+    for (const [mIdx, rawMethod] of route.methods.entries()) {
+      if (typeof rawMethod !== 'string' || !HTTP_METHODS.includes(rawMethod as PluginHttpMethod)) {
+        throw new Error(`${at}.methods[${mIdx}]: unsupported HTTP method`);
+      }
+      const method = rawMethod as PluginHttpMethod;
+      if (methodSet.has(method)) throw new Error(`${at}.methods[${mIdx}]: duplicate HTTP method ${method}`);
+      methodSet.add(method);
+      methods.push(method);
+    }
+
+    let maxBodyBytes: number | undefined;
+    if (route.maxBodyBytes !== undefined) {
+      if (typeof route.maxBodyBytes !== 'number' || !Number.isInteger(route.maxBodyBytes) || route.maxBodyBytes < 1 || route.maxBodyBytes > MAX_PLUGIN_ROUTE_BODY_BYTES) {
+        throw new Error(`${at}.maxBodyBytes: expected an integer between 1 and ${MAX_PLUGIN_ROUTE_BODY_BYTES}`);
+      }
+      maxBodyBytes = route.maxBodyBytes;
+    }
+
+    let bodyKind: PluginRouteBodyKind | undefined;
+    if (route.bodyKind !== undefined) {
+      if (typeof route.bodyKind !== 'string' || !ROUTE_BODY_KINDS.includes(route.bodyKind as PluginRouteBodyKind)) {
+        throw new Error(`${at}.bodyKind: unsupported bodyKind`);
+      }
+      bodyKind = route.bodyKind as PluginRouteBodyKind;
+    }
+
+    let responseMode: PluginRouteResponseMode | undefined;
+    if (route.responseMode !== undefined) {
+      if (typeof route.responseMode !== 'string' || !ROUTE_RESPONSE_MODES.includes(route.responseMode as PluginRouteResponseMode)) {
+        throw new Error(`${at}.responseMode: unsupported responseMode`);
+      }
+      responseMode = route.responseMode as PluginRouteResponseMode;
+    }
+
+    const confirm = parseRouteConfirm(route.confirm, methods, `${at}.confirm`);
+    const description = optionalText(route.description, `${at}.description`, 120);
+
+    return Object.freeze({
+      path,
+      match,
+      methods: Object.freeze(methods),
+      ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }),
+      ...(bodyKind === undefined ? {} : { bodyKind }),
+      ...(responseMode === undefined ? {} : { responseMode }),
+      ...(confirm === undefined ? {} : { confirm }),
+      ...(description === undefined ? {} : { description }),
+    });
+  }));
+}
+
+function parseCommandsContribution(value: unknown, where: string): readonly PluginCommandDeclaration[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error(`${where}: expected a non-empty array`);
+  const seen = new Set<string>();
+  return Object.freeze(value.map((entry, index) => {
+    const at = `${where}[${index}]`;
+    const command = record(entry, at);
+    exactKeys(command, ['name', 'method', 'confirm', 'description'], at);
+    if (typeof command.name !== 'string' || !COMMAND_NAME.test(command.name)) {
+      throw new Error(`${at}.name: invalid command name`);
+    }
+    if (seen.has(command.name)) throw new Error(`${at}.name: duplicate command ${command.name}`);
+    seen.add(command.name);
+
+    let method: 'POST' | 'DELETE' | undefined;
+    if (command.method !== undefined) {
+      if (command.method !== 'POST' && command.method !== 'DELETE') {
+        throw new Error(`${at}.method: expected "POST" or "DELETE"`);
+      }
+      method = command.method;
+    }
+
+    let confirm: string | null;
+    if (command.confirm === null) {
+      confirm = null;
+    } else if (typeof command.confirm === 'string') {
+      confirm = parseConfirmPhrase(command.confirm, `${at}.confirm`);
+    } else {
+      throw new Error(`${at}.confirm: expected string or null`);
+    }
+
+    const description = optionalText(command.description, `${at}.description`, 120);
+    return Object.freeze({
+      name: command.name,
+      ...(method === undefined ? {} : { method }),
+      confirm,
+      ...(description === undefined ? {} : { description }),
+    });
+  }));
 }
 
 function permissionsArray(value: unknown): value is string[] {

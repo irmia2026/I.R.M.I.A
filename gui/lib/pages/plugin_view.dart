@@ -1,9 +1,9 @@
-import 'dart:convert';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../app.dart';
 import '../theme.dart';
+import '../widgets/smart_image.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 IconData pluginViewIcon(String? name) => switch (name) {
@@ -96,6 +96,7 @@ class _PluginViewPageState extends State<PluginViewPage> {
   String? error;
   Map<String, dynamic>? doc;
   final Map<String, String> _query = <String, String>{};
+  int _loadEpoch = 0;
 
   String get _postPath => '/api/plugin/${widget.pluginId}/ui/${widget.viewId}';
 
@@ -111,19 +112,20 @@ class _PluginViewPageState extends State<PluginViewPage> {
   }
 
   Future<void> _load() async {
+    final epoch = ++_loadEpoch;
     setState(() {
       loading = doc == null;
       error = null;
     });
     try {
       final raw = await widget.state.api.get(_getPath);
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         doc = (raw as Map).cast<String, dynamic>();
         loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         error = e.toString();
         loading = false;
@@ -188,47 +190,51 @@ class _PluginViewPageState extends State<PluginViewPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        PageHeader(
-          title: widget.title ?? '${doc?['title'] ?? ''}'.ifEmpty('插件页'),
-          subtitle: widget.subtitle ?? '来自 ${widget.pluginId}',
-          action: IconButton(
-            onPressed: _submitting ? null : _load,
-            icon: _submitting
-                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.refresh_rounded, size: 18),
-            tooltip: '刷新',
+    final m = MoodPalette.of(context);
+    return ColoredBox(
+      color: m.shell,
+      child: Column(
+        children: [
+          PageHeader(
+            title: widget.title ?? '${doc?['title'] ?? ''}'.ifEmpty('插件页'),
+            subtitle: widget.subtitle ?? '来自 ${widget.pluginId}',
+            action: IconButton(
+              onPressed: _submitting ? null : _load,
+              icon: _submitting
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.refresh_rounded, size: 18),
+              tooltip: '刷新',
+            ),
           ),
-        ),
-        Expanded(
-          child: loading
-              ? const Center(child: CircularProgressIndicator())
-              : error != null
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text('读取失败：$error', textAlign: TextAlign.center),
-                            const SizedBox(height: 12),
-                            FilledButton.tonal(onPressed: _load, child: const Text('重试')),
-                          ],
+          Expanded(
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : error != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text('读取失败：$error', textAlign: TextAlign.center),
+                              const SizedBox(height: 12),
+                              FilledButton.tonal(onPressed: _load, child: const Text('重试')),
+                            ],
+                          ),
                         ),
+                      )
+                    : PluginViewRenderer(
+                        blocks: _blocks,
+                        apiBaseUrl: widget.state.api.baseUrl,
+                        apiToken: widget.state.api.token,
+                        busy: _submitting,
+                        onRefresh: _load,
+                        onQuery: _applyQuery,
+                        onInvoke: _invokeAction,
                       ),
-                    )
-                  : PluginViewRenderer(
-                      blocks: _blocks,
-                      apiBaseUrl: widget.state.api.baseUrl,
-                      apiToken: widget.state.api.token,
-                      busy: _submitting,
-                      onRefresh: _load,
-                      onQuery: _applyQuery,
-                      onInvoke: _invokeAction,
-                    ),
-        ),
-      ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -324,7 +330,21 @@ class PluginViewRenderer extends StatelessWidget {
         'warn' => IrmiaTheme.warn,
         'danger' || 'err' => IrmiaTheme.danger,
         'muted' => m.muted,
-        'joy' || 'distress' || 'concern' || 'irritation' || 'warmth' || 'shyness' => m.emotionColor(tone!),
+        'joy' ||
+        'sadness' ||
+        'anger' ||
+        'anxiety' ||
+        'longing' ||
+        'trust' ||
+        'pride' ||
+        'shame' ||
+        'curiosity' ||
+        'distress' ||
+        'concern' ||
+        'irritation' ||
+        'warmth' ||
+        'shyness' =>
+          m.emotionColor(tone!),
         _ => m.primary,
       };
 
@@ -359,26 +379,25 @@ class PluginViewRenderer extends StatelessWidget {
     return out;
   }
 
-  Widget _card(MoodPalette m, Widget child) => Container(
+  Widget _card(MoodPalette m, Widget child) => MoodPanelFrame(
         padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(
-          color: m.card,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: m.edge),
-        ),
+        skin: MoodPanelSkin.fromPalette(m),
         child: child,
       );
 
-  Widget _title(MoodPalette m, String text, {String? note}) => Padding(
+  Widget _title(
+    MoodPalette m,
+    String text, {
+    String? note,
+    IconData icon = Icons.widgets_outlined,
+  }) =>
+      Padding(
         padding: const EdgeInsets.only(bottom: 12),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(text, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: m.title)),
-            ),
-            if (note != null && note.isNotEmpty)
-              Text(note, style: TextStyle(fontSize: 11, color: m.muted)),
-          ],
+        child: MoodPanelTop(
+          icon: icon,
+          title: text,
+          skin: MoodPanelSkin.fromPalette(m),
+          caption: note != null && note.isNotEmpty ? note : null,
         ),
       );
 
@@ -489,7 +508,8 @@ class PluginViewRenderer extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (_str(block, 'title').isNotEmpty) _title(m, _str(block, 'title')),
+        if (_str(block, 'title').isNotEmpty)
+          _title(m, _str(block, 'title'), icon: Icons.analytics_outlined),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -520,7 +540,8 @@ class PluginViewRenderer extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (_str(block, 'title').isNotEmpty) _title(m, _str(block, 'title')),
+        if (_str(block, 'title').isNotEmpty)
+          _title(m, _str(block, 'title'), icon: Icons.bar_chart_rounded),
         if (items.isEmpty) Text('没有数据', style: TextStyle(fontSize: 12, color: m.mutedSoft)),
         for (final item in items)
           Padding(
@@ -597,7 +618,8 @@ class PluginViewRenderer extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (_str(block, 'title').isNotEmpty) _title(m, _str(block, 'title')),
+        if (_str(block, 'title').isNotEmpty)
+          _title(m, _str(block, 'title'), icon: Icons.track_changes_rounded),
         Row(
           children: [
             Expanded(child: Text(_str(block, 'label'), style: TextStyle(fontSize: 12.5, color: m.ink))),
@@ -693,7 +715,8 @@ class PluginViewRenderer extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (_str(block, 'title').isNotEmpty) _title(m, _str(block, 'title')),
+        if (_str(block, 'title').isNotEmpty)
+          _title(m, _str(block, 'title'), icon: Icons.grid_view_rounded),
         if (items.isEmpty) Text('没有条目', style: TextStyle(fontSize: 12, color: m.mutedSoft)),
         if (items.isNotEmpty)
           LayoutBuilder(
@@ -748,7 +771,7 @@ class PluginViewRenderer extends StatelessWidget {
                   m,
                   image,
                   BoxFit.contain,
-                  cacheWidth: 320,
+                  cacheEdge: 168,
                   pauseGifUntilHover: true,
                   animatedHint: item['animated'] == true,
                   previewTitle: _str(item, 'title'),
@@ -1161,16 +1184,18 @@ class PluginViewRenderer extends StatelessWidget {
     MoodPalette m,
     String src,
     BoxFit fit, {
+    double? cacheEdge,
     int? cacheWidth,
     bool pauseGifUntilHover = false,
     bool animatedHint = false,
     String previewTitle = '',
   }) {
-    return _SmartPluginImage(
+    return SmartMediaImage(
       src: src,
       fit: fit,
       apiBaseUrl: apiBaseUrl,
       apiToken: apiToken,
+      cacheEdge: cacheEdge,
       cacheWidth: cacheWidth,
       pauseGifUntilHover: pauseGifUntilHover,
       animatedHint: animatedHint,
@@ -1203,360 +1228,6 @@ class PluginViewRenderer extends StatelessWidget {
               const SizedBox(height: 4),
               Text(subText, style: TextStyle(fontSize: 11.5, color: m.mutedSoft)),
             ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SmartPluginImage extends StatefulWidget {
-  const _SmartPluginImage({
-    required this.src,
-    required this.fit,
-    this.apiBaseUrl,
-    this.apiToken,
-    this.cacheWidth,
-    this.pauseGifUntilHover = false,
-    this.animatedHint = false,
-    this.previewTitle = '',
-  });
-
-  final String src;
-  final BoxFit fit;
-  final String? apiBaseUrl;
-  final String? apiToken;
-  final int? cacheWidth;
-  final bool pauseGifUntilHover;
-  final bool animatedHint;
-  final String previewTitle;
-
-  @override
-  State<_SmartPluginImage> createState() => _SmartPluginImageState();
-}
-
-class _SmartPluginImageState extends State<_SmartPluginImage> {
-  ImageProvider<Object>? _provider;
-  ImageStream? _stream;
-  ImageStreamListener? _listener;
-  ImageInfo? _firstFrame;
-  bool _failed = false;
-  bool _hovered = false;
-
-  bool get _isGif {
-    if (widget.animatedHint) return true;
-    final lower = widget.src.toLowerCase();
-    if (lower.startsWith('data:image/gif')) return true;
-    final qIdx = lower.indexOf('?');
-    final clean = qIdx >= 0 ? lower.substring(0, qIdx) : lower;
-    return clean.endsWith('.gif');
-  }
-
-  bool get _useStaticFirstFrame => widget.pauseGifUntilHover && _isGif;
-
-  @override
-  void initState() {
-    super.initState();
-    _rebuildProvider();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_useStaticFirstFrame && _firstFrame == null && !_failed && _listener == null) {
-      _resolveFirstFrame();
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant _SmartPluginImage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.src != widget.src ||
-        oldWidget.apiBaseUrl != widget.apiBaseUrl ||
-        oldWidget.apiToken != widget.apiToken ||
-        oldWidget.cacheWidth != widget.cacheWidth ||
-        oldWidget.animatedHint != widget.animatedHint ||
-        oldWidget.pauseGifUntilHover != widget.pauseGifUntilHover) {
-      _stopStream();
-      _disposeFirstFrame();
-      _failed = false;
-      _hovered = false;
-      _rebuildProvider();
-      if (_useStaticFirstFrame) {
-        _resolveFirstFrame();
-      }
-    }
-  }
-
-  void _rebuildProvider() {
-    final src = widget.src;
-    if (src.isEmpty) {
-      _provider = null;
-      return;
-    }
-    ImageProvider<Object>? base;
-    if (src.startsWith('data:image/')) {
-      final comma = src.indexOf(',');
-      if (comma > 0) {
-        try {
-          final Uint8List bytes = base64Decode(src.substring(comma + 1));
-          base = MemoryImage(bytes);
-        } catch (_) {
-          _failed = true;
-          _provider = null;
-          return;
-        }
-      } else {
-        _failed = true;
-        _provider = null;
-        return;
-      }
-    } else {
-      final hasToken = widget.apiToken != null && widget.apiToken!.isNotEmpty;
-      if (src.startsWith('/')) {
-        final fullUrl = '${widget.apiBaseUrl ?? ''}$src';
-        final headers = hasToken ? <String, String>{'Authorization': 'Bearer ${widget.apiToken}'} : null;
-        base = NetworkImage(fullUrl, headers: headers);
-      } else {
-        final isSameOrigin = widget.apiBaseUrl != null && widget.apiBaseUrl!.isNotEmpty && src.startsWith(widget.apiBaseUrl!);
-        final headers = (isSameOrigin && hasToken) ? <String, String>{'Authorization': 'Bearer ${widget.apiToken}'} : null;
-        base = NetworkImage(src, headers: headers);
-      }
-    }
-    _provider = widget.cacheWidth != null ? ResizeImage.resizeIfNeeded(widget.cacheWidth, null, base) : base;
-  }
-
-  void _resolveFirstFrame() {
-    _stopStream();
-    final provider = _provider;
-    if (provider == null) return;
-    final stream = provider.resolve(createLocalImageConfiguration(context));
-    _stream = stream;
-    late final ImageStreamListener listener;
-    listener = ImageStreamListener(
-      (ImageInfo info, bool syncCall) {
-        final cloned = info.clone();
-        if (!mounted) {
-          cloned.dispose();
-          return;
-        }
-        final prev = _firstFrame;
-        _firstFrame = cloned;
-        prev?.dispose();
-        _failed = false;
-        if (syncCall) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (_stream == stream && _listener == listener) {
-              stream.removeListener(listener);
-              _listener = null;
-            }
-          });
-        } else {
-          stream.removeListener(listener);
-          if (_listener == listener) _listener = null;
-          setState(() {});
-        }
-      },
-      onError: (Object error, StackTrace? stackTrace) {
-        if (!mounted) return;
-        if (_listener == listener) {
-          stream.removeListener(listener);
-          _listener = null;
-        }
-        if (!_failed) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) setState(() => _failed = true);
-          });
-        }
-      },
-    );
-    _listener = listener;
-    stream.addListener(listener);
-  }
-
-  void _stopStream() {
-    if (_stream != null && _listener != null) {
-      _stream!.removeListener(_listener!);
-    }
-    _listener = null;
-    _stream = null;
-  }
-
-  void _disposeFirstFrame() {
-    _firstFrame?.dispose();
-    _firstFrame = null;
-  }
-
-  @override
-  void dispose() {
-    _stopStream();
-    _disposeFirstFrame();
-    super.dispose();
-  }
-
-  void _openPreview(BuildContext context) {
-    if (widget.src.isEmpty) return;
-    final m = MoodPalette.of(context);
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: m.card,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520, maxHeight: 560),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        widget.previewTitle.ifEmpty('原图预览'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: m.title),
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: () => Navigator.of(ctx).pop(),
-                      icon: const Icon(Icons.close_rounded, size: 18),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Flexible(
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 200, maxHeight: 440),
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: m.track,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: _SmartPluginImage(
-                        src: widget.src,
-                        fit: BoxFit.contain,
-                        apiBaseUrl: widget.apiBaseUrl,
-                        apiToken: widget.apiToken,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final m = MoodPalette.of(context);
-    Widget fallback(String text) => ColoredBox(
-          color: m.track,
-          child: Center(child: Text(text, style: TextStyle(fontSize: 12, color: m.mutedSoft))),
-        );
-    if (widget.src.isEmpty) return fallback('没有图片');
-    final provider = _provider;
-    if (_failed || provider == null) return fallback('加载失败');
-
-    if (!_useStaticFirstFrame) {
-      final img = Image(
-        image: provider,
-        fit: widget.fit,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.low,
-        errorBuilder: (c, e, s) => fallback('加载失败'),
-      );
-      if (!widget.pauseGifUntilHover) return img;
-      return MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: GestureDetector(
-          onTap: () => _openPreview(context),
-          child: img,
-        ),
-      );
-    }
-
-    Widget content;
-    if (_hovered) {
-      content = Image(
-        image: provider,
-        fit: widget.fit,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.low,
-        frameBuilder: (ctx, child, frame, syncLoaded) {
-          if (frame == null && _firstFrame != null) {
-            return SizedBox.expand(
-              child: RawImage(
-                image: _firstFrame!.image,
-                scale: _firstFrame!.scale,
-                fit: widget.fit,
-                filterQuality: FilterQuality.low,
-              ),
-            );
-          }
-          return SizedBox.expand(child: child);
-        },
-        errorBuilder: (c, e, s) => fallback('加载失败'),
-      );
-    } else if (_firstFrame != null) {
-      content = SizedBox.expand(
-        child: RawImage(
-          image: _firstFrame!.image,
-          scale: _firstFrame!.scale,
-          fit: widget.fit,
-          filterQuality: FilterQuality.low,
-        ),
-      );
-    } else {
-      content = ColoredBox(
-        color: m.track,
-        child: Center(
-          child: SizedBox(
-            width: 18,
-            height: 18,
-            child: CircularProgressIndicator(strokeWidth: 2, color: m.mutedSoft),
-          ),
-        ),
-      );
-    }
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onTap: () => _openPreview(context),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            content,
-            Positioned(
-              top: 6,
-              right: 6,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: (_hovered ? m.primary : Colors.black).withValues(alpha: _hovered ? 0.85 : 0.58),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  _hovered ? 'GIF 播放中' : 'GIF',
-                  style: const TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                    height: 1.2,
-                  ),
-                ),
-              ),
-            ),
           ],
         ),
       ),
@@ -1654,12 +1325,15 @@ List<Widget> _buildFormControls(
       out.add(
         Padding(
           padding: const EdgeInsets.only(bottom: 8),
-          child: SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: Text(label, style: TextStyle(fontSize: 12.5, color: m.ink)),
-            value: val,
-            onChanged: (v) => update(() => values[key] = v),
+          child: Material(
+            type: MaterialType.transparency,
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Text(label, style: TextStyle(fontSize: 12.5, color: m.ink)),
+              value: val,
+              onChanged: (v) => update(() => values[key] = v),
+            ),
           ),
         ),
       );
@@ -1789,7 +1463,11 @@ class _PluginFormBlockState extends State<_PluginFormBlock> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (title.isNotEmpty) ...[
-          Text(title, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: m.title)),
+          MoodPanelTop(
+            icon: Icons.tune_rounded,
+            title: title,
+            skin: MoodPanelSkin.fromPalette(m),
+          ),
           const SizedBox(height: 12),
         ],
         ..._buildFormControls(context, _fields, _values, _controllers, setState),
@@ -1815,6 +1493,7 @@ class _PluginViewsPageState extends State<PluginViewsPage> {
   bool loading = true;
   String? error;
   List<PluginViewEntry> entries = const [];
+  int _loadEpoch = 0;
 
   MoodPalette get _m => MoodPalette.of(context);
 
@@ -1825,13 +1504,14 @@ class _PluginViewsPageState extends State<PluginViewsPage> {
   }
 
   Future<void> _load() async {
+    final epoch = ++_loadEpoch;
     setState(() {
       loading = entries.isEmpty;
       error = null;
     });
     try {
       final raw = await widget.state.api.get('/api/plugin/views');
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       final payload = (raw as Map).cast<String, dynamic>();
       final list = ((payload['views'] as List?) ?? const [])
           .whereType<Map>()
@@ -1843,7 +1523,7 @@ class _PluginViewsPageState extends State<PluginViewsPage> {
         loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         error = e.toString();
         loading = false;
@@ -1896,79 +1576,78 @@ class _PluginViewsPageState extends State<PluginViewsPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        PageHeader(
-          title: '插件页',
-          subtitle: '由插件自己声明的界面；新增插件不用重新编译',
-          action: IconButton(
-            onPressed: _load,
-            icon: const Icon(Icons.refresh_rounded, size: 18),
-            tooltip: '刷新',
+    return ColoredBox(
+      color: _m.shell,
+      child: Column(
+        children: [
+          PageHeader(
+            title: '插件页',
+            subtitle: '由插件自己声明的界面；新增插件不用重新编译',
+            action: IconButton(
+              onPressed: _load,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              tooltip: '刷新',
+            ),
           ),
-        ),
-        Expanded(
-          child: loading
-              ? const Center(child: CircularProgressIndicator())
-              : error != null
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text('读取失败：$error', textAlign: TextAlign.center),
-                            const SizedBox(height: 12),
-                            FilledButton.tonal(onPressed: _load, child: const Text('重试')),
-                          ],
-                        ),
-                      ),
-                    )
-                  : entries.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(28),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.extension_outlined, size: 32, color: _m.mutedSoft),
-                                const SizedBox(height: 12),
-                                Text(
-                                  '还没有插件声明界面',
-                                  style: TextStyle(fontSize: 13, color: _m.muted),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  '在 plugin.json 的 contributions.views 里加一条就会出现在这里',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(fontSize: 11.5, color: _m.mutedSoft),
-                                ),
-                              ],
-                            ),
+          Expanded(
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : error != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text('读取失败：$error', textAlign: TextAlign.center),
+                              const SizedBox(height: 12),
+                              FilledButton.tonal(onPressed: _load, child: const Text('重试')),
+                            ],
                           ),
-                        )
-                      : ListView.separated(
-                          padding: const EdgeInsets.fromLTRB(18, 6, 18, 28),
-                          itemCount: entries.length,
-                          separatorBuilder: (context, index) => const SizedBox(height: 10),
-                          itemBuilder: (context, index) => _tile(entries[index]),
                         ),
-        ),
-      ],
+                      )
+                    : entries.isEmpty
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(28),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.extension_outlined, size: 32, color: _m.mutedSoft),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    '还没有插件声明界面',
+                                    style: TextStyle(fontSize: 13, color: _m.muted),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '在 plugin.json 的 contributions.views 里加一条就会出现在这里',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(fontSize: 11.5, color: _m.mutedSoft),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.fromLTRB(18, 6, 18, 28),
+                            itemCount: entries.length,
+                            separatorBuilder: (context, index) => const SizedBox(height: 12),
+                            itemBuilder: (context, index) => _tile(entries[index]),
+                          ),
+          ),
+        ],
+      ),
     );
   }
 
   Widget _tile(PluginViewEntry entry) {
     return InkWell(
       onTap: () => _open(entry),
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
+      borderRadius: BorderRadius.circular(MoodPalette.radius),
+      child: MoodPanelFrame(
         padding: const EdgeInsets.all(15),
-        decoration: BoxDecoration(
-          color: _m.card,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: _m.edge),
-        ),
+        skin: MoodPanelSkin.fromPalette(_m),
         child: Row(
           children: [
             Container(

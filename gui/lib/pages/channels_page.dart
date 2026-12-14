@@ -16,6 +16,7 @@ import '../i18n/app_strings.dart';
 import '../i18n/strings_scope.dart';
 import '../theme.dart';
 import '../ui_kit.dart';
+import 'mood_kit.dart';
 import 'page_chrome.dart';
 
 // 消息适配器页 —— 与 Web 端 web/pages/channels.js 同构，版式对标 AstrBot `PlatformPage.vue:82-167`：
@@ -213,6 +214,11 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 密钥输入框：值只写不读，提交后立刻清空（掩码以服务端为准）
   final Map<String, TextEditingController> _secretCtls = {};
 
+  /// Ingress Bridge 事件来源（GET /api/ingress-sources）：不经过 config.json。
+  List<Map<String, dynamic>> ingressSources = const [];
+  String? ingressError;
+  bool ingressBusy = false;
+
   /// 会话联系人（GET /api/sessions）：她拿到的是一串 openid（QQ 不给昵称），
   /// 所以得由人在这里告诉系统"那个会话是谁"。
   List<Map<String, dynamic>> sessions = const [];
@@ -279,6 +285,12 @@ class _ChannelsPageState extends State<ChannelsPage> {
       ctl.removeListener(_onFormChanged);
       ctl.dispose();
     }
+    for (final ctl in _contactCtls.values) {
+      ctl.dispose();
+    }
+    for (final ctl in _memberCtls.values) {
+      ctl.dispose();
+    }
     super.dispose();
   }
 
@@ -288,8 +300,33 @@ class _ChannelsPageState extends State<ChannelsPage> {
 
   Future<void> load() async {
     if (mounted) setState(() => refreshing = true);
-    await Future.wait([_loadConfig(), _loadEvents(), _loadKeys(), _loadSessions()]);
+    await Future.wait([
+      _loadConfig(),
+      _loadEvents(),
+      _loadKeys(),
+      _loadSessions(),
+      _loadIngressSources(),
+    ]);
     if (mounted) setState(() { firstLoad = false; refreshing = false; });
+  }
+
+  /// Ingress Bridge 来源：只读视图；token/hash 不经过这里。
+  Future<void> _loadIngressSources() async {
+    try {
+      final data = await widget.state.api.get('/api/ingress-sources');
+      if (!mounted) return;
+      final list = data is Map
+          ? (data['items'] ?? data['sources'])
+          : (data is List ? data : null);
+      setState(() {
+        ingressSources = list is List
+            ? list.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList()
+            : const [];
+        ingressError = null;
+      });
+    } catch (err) {
+      if (mounted) setState(() => ingressError = '$err');
+    }
   }
 
   /// 会话联系人（她见过的会话 + 现在给它们起的名字）。
@@ -760,46 +797,49 @@ class _ChannelsPageState extends State<ChannelsPage> {
   @override
   Widget build(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PageHeader(title: s.chanPageTitle, subtitle: s.chanPageSubtitle),
-        // 列表加载走顶部 2px 进度线，不占位、不转圈（docs/astrbot-ux-interaction.md §五）
-        _progressLine(_loading),
-        if (cfg != null && !_anyChannelEnabled)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(26, 12, 26, 0),
-            child: GuideBar(
-              icon: Icons.swap_horiz_rounded,
-              text: s.chanGuideText,
-              actionLabel: s.chanGuideAction,
-              onAction: () => _openConfig(_qqChannelId),
-              hint: s.chanGuideHint,
+    final mood = MoodPalette.of(context);
+    return ColoredBox(
+      color: mood.shell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeader(title: s.chanPageTitle, subtitle: s.chanPageSubtitle),
+          // 列表加载走顶部 2px 进度线，不占位、不转圈（docs/astrbot-ux-interaction.md §五）
+          _progressLine(_loading),
+          if (cfg != null && !_anyChannelEnabled)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(26, 12, 26, 0),
+              child: GuideBar(
+                icon: Icons.swap_horiz_rounded,
+                text: s.chanGuideText,
+                actionLabel: s.chanGuideAction,
+                onAction: () => _openConfig(_qqChannelId),
+                hint: s.chanGuideHint,
+              ),
+            ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // 宽窗：左列表 + 右详情并排；窄窗：一次只摆一个视图
+                if (constraints.maxWidth >= _wideBreakpoint) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        width: _sidebarWidth,
+                        child: _listPane(context, narrow: false),
+                      ),
+                      Container(width: 1, color: mood.edge),
+                      Expanded(child: _detailPane(context, narrow: false)),
+                    ],
+                  );
+                }
+                return narrowDetail ? _detailPane(context, narrow: true) : _listPane(context, narrow: true);
+              },
             ),
           ),
-        Expanded(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // 宽窗：左列表 + 右详情并排；窄窗：一次只摆一个视图
-              if (constraints.maxWidth >= _wideBreakpoint) {
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SizedBox(
-                      width: _sidebarWidth,
-                      child: _listPane(context, narrow: false),
-                    ),
-                    Container(width: 1, color: scheme.outlineVariant),
-                    Expanded(child: _detailPane(context, narrow: false)),
-                  ],
-                );
-              }
-              return narrowDetail ? _detailPane(context, narrow: true) : _listPane(context, narrow: true);
-            },
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -837,13 +877,13 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 列表行：图标 + 名称 + 状态点 + 一行副标题，行尾 icon-only「配置」
   Widget _channelTile(BuildContext context, _ChannelDef def) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final status = _statusOf(def);
     final selected = def.id == selectedId;
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: Material(
-        color: selected ? scheme.surfaceContainerHighest : Colors.transparent,
+        color: selected ? mood.primarySoft : Colors.transparent,
         borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
         child: InkWell(
           borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
@@ -852,7 +892,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
             padding: const EdgeInsets.fromLTRB(10, 9, 6, 9),
             child: Row(
               children: [
-                Icon(def.icon, size: 18, color: selected ? scheme.primary : scheme.onSurfaceVariant),
+                Icon(def.icon, size: 18, color: selected ? mood.primary : mood.muted),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -864,7 +904,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                             child: Text(def.title,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: selected ? scheme.primary : scheme.onSurface)),
+                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: selected ? mood.primary : mood.ink)),
                           ),
                           const SizedBox(width: 6),
                           BreathDot(kind: status.kind, size: 7),
@@ -874,7 +914,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                       Text('${status.label} · ${def.blurb}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11.5, height: 1.4, color: scheme.onSurfaceVariant)),
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: mood.muted)),
                     ],
                   ),
                 ),
@@ -947,6 +987,11 @@ class _ChannelsPageState extends State<ChannelsPage> {
       children: [
         _detailCard(context, def: def, status: status, rows: rows),
         const SizedBox(height: 16),
+        // 外部脚本的事件来源（Ingress Bridge）：只挂在事件与告警这一项下，放在告警配置之前。
+        if (def.id == _hookChannelId) ...[
+          _ingressSourcesCard(context),
+          const SizedBox(height: 16),
+        ],
         // 配置卡挂 _configKey：行尾齿轮滚到这张卡（状态卡上那枚「编辑配置」已按用户 ③ 去掉）
         KeyedSubtree(key: _configKey, child: _configCard(context, def)),
         const SizedBox(height: 20),
@@ -958,14 +1003,13 @@ class _ChannelsPageState extends State<ChannelsPage> {
           _contactsCard(context, def),
           const SizedBox(height: 20),
         ],
-        const SizedBox(height: 20),
         // 「她怎么被称呼」：名单是**跨通道**的（谁喊她名字都算），所以放在通道相关的那几卡
         // 之后、与「最近活动」之前——它是"外面的人怎么叫她"，不是某一条通道的属性
         _mentionCard(context),
         const SizedBox(height: 20),
         // 用户 ④：这一段原来是"裸"在页面底上的——一个光标题加一列横贯整页的行，
-        // 跟上面三张卡不是一个形态。现在它有同一套壳（surface / outlineVariant /
-        // radiusCard / hairline / 18-16 内边距），标题也升到与「通道配置」同一档。
+        // 跟上面三张卡不是一个形态。现在它有同一套壳（MoodPanelFrame / 19px / 柔影），
+        // 标题也升到与「通道配置」同一档。
         _activityCard(context, feed),
       ],
     );
@@ -975,31 +1019,22 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// （卡片里标题已经把上面隔开了，第一行再顶一条线就多了一道）
   Widget _activityCard(BuildContext context, List<Map<String, dynamic>> feed) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
+    final mood = MoodPalette.of(context);
+    return MoodPanelFrame(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(s.chanRecentActivity, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-              ),
-              _iconAction(context, icon: Icons.refresh_rounded, tooltip: s.chanReloadAction, onPressed: () => unawaited(load())),
-            ],
+          MoodPanelTop(
+            icon: Icons.history_rounded,
+            title: s.chanRecentActivity,
+            trailing: _iconAction(context, icon: Icons.refresh_rounded, tooltip: s.chanReloadAction, onPressed: () => unawaited(load())),
           ),
           const SizedBox(height: 12),
           _feed(context, feed),
           const SizedBox(height: 4),
           // 脚注收进卡里：与「会话联系人」的尾注同一档字号，卡片自带说明，不留孤零零一行在卡外
-          Text(_footnote(s), style: TextStyle(fontSize: 11, height: 1.6, color: scheme.onSurfaceVariant)),
+          Text(_footnote(s), style: TextStyle(fontSize: 11, height: 1.6, color: mood.muted)),
         ],
       ),
     );
@@ -1022,34 +1057,25 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 首次使用还会由 [MentionPromptHost] 主动问一次。
   Widget _mentionCard(BuildContext context) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final words = _mentionKeywords;
-    return Container(
+    return MoodPanelFrame(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Text(s.chanMentionTitle, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurface)),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  s.chanMentionNote,
-                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-                ),
-              ),
-              TextButton(
-                onPressed: () => unawaited(_editMentionKeywords()),
-                child: Text(s.settingsEdit),
-              ),
-            ],
+          MoodPanelTop(
+            icon: Icons.alternate_email_rounded,
+            title: s.chanMentionTitle,
+            trailing: TextButton(
+              onPressed: () => unawaited(_editMentionKeywords()),
+              child: Text(s.settingsEdit),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            s.chanMentionNote,
+            style: TextStyle(fontSize: 11.5, color: mood.muted),
           ),
           const SizedBox(height: 10),
           if (words.isEmpty)
@@ -1061,12 +1087,12 @@ class _ChannelsPageState extends State<ChannelsPage> {
               children: [
                 // 用现成的徽章形态（12% 淡底 + radiusCtl）：与同页那些「已配置/已启用」同一族，
                 // 不为这一处再养一种"标签"的样式
-                for (final word in words) _badge(word, scheme.primary),
+                for (final word in words) _badge(word, mood.primary),
               ],
             ),
           const SizedBox(height: 6),
           Text(s.chanMentionHint,
-              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant)),
+              style: TextStyle(fontSize: 11, color: mood.muted)),
         ],
       ),
     );
@@ -1106,43 +1132,19 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 口径与「最近活动」一致：都按 `def.channel` 过一遍。
   Widget _contactsCard(BuildContext context, _ChannelDef def) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     // **只列本通道的会话**：sid 里就带着通道名（`qq:` 对官 bot、`onebot:` 对协议端），
     // 所以这张卡天然就是"这条通道里的谁是谁"——两台手机互相独立（用户 2026-10-02）。
     final mine = sessions.where((sess) => '${sess['channel']}' == def.channel).toList();
-    return Container(
+    return MoodPanelFrame(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Text(s.chanContactsTitle, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurface)),
-              const SizedBox(width: 8),
-              // **短标签 + 一行要点，长解释收进「说明」折叠**（用户 2026-10-05 定的文案规则）。
-              //
-              // 原来这里是**一整段散文**（四句、占四五行的口语说明挂在一行标题右边），
-              // 用户点名的反面样本就是它。现在这一行只说"这里能干什么"，
-              // 下面两个『说明』折叠各收一组细节：口径与边界一组、字段各归谁管一组。
-              //
-              // 事实一个字都没丢，只是换了地方——尤其是"其余能不能收到取决于官方 Bot 的
-              // 消息权限"（2026-10-04 改准的那半句）：它仍逐字在，`channels_contact_note_test`
-              // 钉着它（那是"我们侧单方面做不到一句一条不丢"的如实口径，不许再退回去）。
-              Expanded(
-                child: Text(
-                  s.chanContactsNote,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-                ),
-              ),
-            ],
+          MoodPanelTop(
+            icon: Icons.people_outline_rounded,
+            title: s.chanContactsTitle,
+            caption: s.chanContactsNote,
           ),
           const SizedBox(height: 6),
           Align(
@@ -1157,7 +1159,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                 children: [
                   Text(
                     s.chanContactsDetail,
-                    style: TextStyle(fontSize: 11.5, height: 1.6, color: scheme.onSurfaceVariant),
+                    style: TextStyle(fontSize: 11.5, height: 1.6, color: mood.muted),
                   ),
                 ],
               ),
@@ -1174,7 +1176,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
           //（与上面那张联系人表不同：那个要重启）。
           Row(
             children: [
-              Text(s.chanGroupSceneLabel, style: TextStyle(fontSize: 12, color: scheme.onSurface)),
+              Text(s.chanGroupSceneLabel, style: TextStyle(fontSize: 12, color: mood.ink)),
               const SizedBox(width: 8),
               _warnChip(
                 context,
@@ -1186,7 +1188,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
           ),
           const SizedBox(height: 4),
           Text(s.chanContactsRestartNote,
-              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant)),
+              style: TextStyle(fontSize: 11, color: mood.muted)),
         ],
       ),
     );
@@ -1542,41 +1544,299 @@ class _ChannelsPageState extends State<ChannelsPage> {
     }
   }
 
+  // ── Ingress Bridge：外部事件来源卡 ──
+
+  String _wakePolicyLabel(AppStrings s, Object? value) => switch (value) {
+        'critical' => s.ingressWakeCritical,
+        'never' => s.ingressWakeNever,
+        _ => s.ingressWakeAlways,
+      };
+
+  /// Ingress Bridge：外部脚本的事件来源。token 只在创建/轮换的响应里出现一次。
+  Widget _ingressSourcesCard(BuildContext context) {
+    final s = IrmiaStrings.of(context);
+    final mood = MoodPalette.of(context);
+    return MoodPanelFrame(
+      key: const ValueKey('ingress-sources-card'),
+      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          MoodPanelTop(
+            icon: Icons.bolt_outlined,
+            title: s.ingressTitle,
+            trailing: TextButton.icon(
+              key: const ValueKey('ingress-create-button'),
+              onPressed: ingressBusy ? null : () => unawaited(_createIngressSource()),
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: Text(s.ingressCreate),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            s.ingressIntro,
+            style: TextStyle(fontSize: 12, height: 1.5, color: mood.muted),
+          ),
+          const SizedBox(height: 12),
+          if (ingressError != null)
+            Text(ingressError!, style: TextStyle(fontSize: 12, color: IrmiaTheme.danger))
+          else if (ingressSources.isEmpty)
+            Text(s.ingressEmpty, style: TextStyle(fontSize: 12, color: mood.muted))
+          else
+            for (final source in ingressSources) _ingressSourceRow(context, s, source),
+          const SizedBox(height: 10),
+          Text(
+            s.ingressLegacyNote,
+            style: TextStyle(fontSize: 11, color: mood.muted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _ingressSourceRow(BuildContext context, AppStrings s, Map<String, dynamic> source) {
+    final mood = MoodPalette.of(context);
+    final id = '${source['id'] ?? ''}';
+    final name = '${source['name'] ?? id}';
+    final enabled = source['enabled'] == true;
+    return Container(
+      key: ValueKey('ingress-source-$id'),
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: mood.chipBg,
+        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+        border: Border.all(color: mood.edge),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: mood.ink),
+                ),
+                Text(
+                  '$id · ${_wakePolicyLabel(s, source['wake'])}',
+                  style: TextStyle(fontSize: 11, color: mood.muted),
+                ),
+              ],
+            ),
+          ),
+          Switch(
+            key: ValueKey('ingress-toggle-$id'),
+            value: enabled,
+            onChanged: ingressBusy ? null : (value) => unawaited(_toggleIngressSource(id, value)),
+          ),
+          IconButton(
+            key: ValueKey('ingress-rotate-$id'),
+            tooltip: s.ingressRotate,
+            onPressed: ingressBusy ? null : () => unawaited(_rotateIngressSource(id)),
+            icon: const Icon(Icons.autorenew_rounded, size: 18),
+          ),
+          IconButton(
+            key: ValueKey('ingress-delete-$id'),
+            tooltip: s.ingressDelete,
+            onPressed: ingressBusy ? null : () => unawaited(_deleteIngressSource(id, name)),
+            icon: Icon(Icons.delete_outline_rounded, size: 18, color: IrmiaTheme.danger),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _createIngressSource() async {
+    final s = IrmiaStrings.read(context);
+    final nameCtl = TextEditingController();
+    var wake = 'always';
+    final result = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(s.ingressCreateTitle),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                key: const ValueKey('ingress-name-input'),
+                controller: nameCtl,
+                autofocus: true,
+                decoration: InputDecoration(
+                  labelText: s.ingressNameLabel,
+                  hintText: s.ingressNameHint,
+                ),
+              ),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                key: const ValueKey('ingress-wake-select'),
+                initialValue: wake,
+                decoration: InputDecoration(labelText: s.ingressWakeLabel),
+                items: [
+                  DropdownMenuItem(value: 'always', child: Text(s.ingressWakeAlways)),
+                  DropdownMenuItem(value: 'critical', child: Text(s.ingressWakeCritical)),
+                  DropdownMenuItem(value: 'never', child: Text(s.ingressWakeNever)),
+                ],
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => wake = value);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: Text(s.ingressCancel)),
+            FilledButton(
+              key: const ValueKey('ingress-create-submit'),
+              onPressed: () => Navigator.of(dialogContext).pop({
+                'name': nameCtl.text.trim(),
+                'wake': wake,
+              }),
+              child: Text(s.ingressCreateAction),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtl.dispose();
+    if (result == null || result['name']!.isEmpty) return;
+    await _runIngressCommand(
+      'ingress-source-create',
+      result,
+      tokenFromResponse: true,
+    );
+  }
+
+  Future<void> _rotateIngressSource(String id) async {
+    await _runIngressCommand(
+      'ingress-source-rotate',
+      {'id': id},
+      tokenFromResponse: true,
+    );
+  }
+
+  Future<void> _toggleIngressSource(String id, bool enabled) async {
+    await _runIngressCommand(
+      'ingress-source-toggle',
+      {'id': id, 'enabled': enabled},
+      tokenFromResponse: false,
+    );
+  }
+
+  Future<void> _deleteIngressSource(String id, String name) async {
+    final s = IrmiaStrings.read(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(s.ingressDeleteTitle),
+        content: Text(s.ingressDeleteBody(name)),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: Text(s.ingressCancel)),
+          FilledButton(
+            key: const ValueKey('ingress-delete-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: IrmiaTheme.danger,
+              foregroundColor: Colors.white,
+            ),
+            child: Text(s.ingressDeleteAction),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _runIngressCommand('ingress-source-delete', {'id': id}, tokenFromResponse: false);
+  }
+
+  Future<void> _runIngressCommand(
+    String command,
+    Map<String, dynamic> body, {
+    required bool tokenFromResponse,
+  }) async {
+    if (ingressBusy) return;
+    setState(() => ingressBusy = true);
+    try {
+      final response = await widget.state.api.post(
+        '/api/commands/$command',
+        body,
+        confirm: command,
+      );
+      final token = response is Map ? response['token'] : null;
+      await _loadIngressSources();
+      if (!mounted) return;
+      if (tokenFromResponse && token is String && token.isNotEmpty) {
+        await _showIngressToken(token);
+      }
+    } catch (err) {
+      if (mounted) {
+        final s = IrmiaStrings.read(context);
+        _toast(s.ingressOperationFailed(_clip('$err', 80)), kind: ToastKind.error);
+      }
+    } finally {
+      if (mounted) setState(() => ingressBusy = false);
+    }
+  }
+
+  Future<void> _showIngressToken(String token) async {
+    final s = IrmiaStrings.read(context);
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(s.ingressTokenTitle),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(s.ingressTokenIntro),
+            const SizedBox(height: 10),
+            SelectableText(
+              token,
+              key: const ValueKey('ingress-token-value'),
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(s.ingressTokenClose),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ── 就地配置卡：开关 + 字段 + 保存 / 重新加载 ──
 
   /// 一张卡装下该渠道的全部可写项。脏 = 与生效值逐字段比较，因此改回原值就自动干净——
   /// 不额外维护草稿状态机，也不存在 Web 端「改回原值仍显示 N 项改动」那种假脏。
   Widget _configCard(BuildContext context, _ChannelDef def) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
+    final mood = MoodPalette.of(context);
     final dirty = _dirty(def);
     final count = _dirtyFields(def).length;
     return AnimatedContainer(
       duration: IrmiaTheme.durCard,
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
       decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        border: Border.all(color: _configPulse ? scheme.primary : scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
+        color: mood.card,
+        borderRadius: BorderRadius.circular(MoodPalette.radius),
+        border: Border.all(color: _configPulse ? mood.primary : mood.edge),
+        boxShadow: mood.cardShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Text(s.chanConfigTitle, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-              ),
-              _badge(s.chanNeedsRestart, IrmiaTheme.warn),
-            ],
+          MoodPanelTop(
+            icon: Icons.tune_rounded,
+            title: def.id == _hookChannelId ? s.chanHookConfigTitle : s.chanConfigTitle,
+            trailing: _badge(s.chanNeedsRestart, IrmiaTheme.warn),
           ),
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text(
               s.chanConfigNote,
-              style: TextStyle(fontSize: 12.5, height: 1.5, color: scheme.onSurfaceVariant),
+              style: TextStyle(fontSize: 12.5, height: 1.5, color: mood.muted),
             ),
           ),
           Align(
@@ -1585,7 +1845,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
               label: s.chanDetailsLabel,
               child: Text(
                 s.chanConfigDetail,
-                style: TextStyle(fontSize: 11.5, height: 1.6, color: scheme.onSurfaceVariant),
+                style: TextStyle(fontSize: 11.5, height: 1.6, color: mood.muted),
               ),
             ),
           ),
@@ -1833,31 +2093,28 @@ class _ChannelsPageState extends State<ChannelsPage> {
 /// 这枚按钮只是同页滚动，去掉。行尾那枚齿轮仍然滚到配置卡（见 `_configKey`）。
 Widget _detailCard(BuildContext context, {required _ChannelDef def, required _Status status, required List<_Row> rows}) {
   final s = IrmiaStrings.of(context);
-  final scheme = Theme.of(context).colorScheme;
+  final mood = MoodPalette.of(context);
   final tone = _toneColor(context, status.tone);
-  return Container(
-    padding: const EdgeInsets.fromLTRB(18, 14, 12, 16),
-    decoration: BoxDecoration(
-      color: scheme.surface,
-      borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-      border: Border.all(color: scheme.outlineVariant),
-      boxShadow: IrmiaTheme.hairline,
-    ),
+  return MoodPanelFrame(
+    padding: const EdgeInsets.fromLTRB(18, 14, 14, 16),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            BreathDot(kind: status.kind, size: 8),
-            const SizedBox(width: 8),
-            Flexible(child: Text(def.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600))),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(color: tone.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl)),
-              child: Text(status.label, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: tone)),
-            ),
-          ],
+        MoodPanelTop(
+          icon: def.icon,
+          title: def.title,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              BreathDot(kind: status.kind, size: 8),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(color: tone.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl)),
+                child: Text(status.label, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: tone)),
+              ),
+            ],
+          ),
         ),
         Padding(
           padding: const EdgeInsets.only(right: 6),
@@ -1865,7 +2122,7 @@ Widget _detailCard(BuildContext context, {required _ChannelDef def, required _St
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const SizedBox(height: 8),
-              Text('${status.note}\n${def.hint}', style: TextStyle(fontSize: 12, height: 1.65, color: scheme.onSurfaceVariant)),
+              Text('${status.note}\n${def.hint}', style: TextStyle(fontSize: 12, height: 1.65, color: mood.muted)),
               if (rows.isNotEmpty)
                 // 配置点路径属技术字段：默认收在「详情」里（§3.4）；可写字段在下面的配置卡
                 DetailFold(

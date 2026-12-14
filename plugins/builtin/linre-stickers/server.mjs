@@ -1,10 +1,19 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 
+import {
+  atomicWriteFileSync,
+  isPathWithinRoot,
+  withFileLockSync,
+} from './lib/file-lock-atomic.mjs';
+import { resolveUnifiedMediaCacheDir } from './lib/media-cache-gc.mjs';
+import { assertSafeLocalFilePath } from './lib/net-guard.mjs';
 import {
   createEmptyCatalog,
   loadCatalogRaw,
   normalizeItem,
+  readCatalogIfChanged,
   resolveItemFilePath,
   resolvePluginDataDir,
   saveCatalogAtomic,
@@ -12,12 +21,17 @@ import {
 import { inspectImageBuffer, isDuplicateOrBlocked, MAX_IMAGE_BYTES } from './lib/image-fp.mjs';
 import { EMOTIONS, keywordsOf, normalizeEmotion } from './lib/picker.mjs';
 
-const PROTOCOL_VERSION = '2025-06-18';
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+
+let cachedCatalogDir = '';
+let cachedCatalogMtimeMs = -1;
+let cachedCatalogObj = createEmptyCatalog();
 
 const TOOLS = [
   {
     name: 'sticker_find',
-    description: '检索已审核入库的表情包，返回可直接交给 send_media 的路径与标签。',
+    description: '检索已审核入库的表情包，返回本地文件路径、标签与情绪元数据。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -53,7 +67,14 @@ const TOOLS = [
 ];
 
 function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  try {
+    process.stdout.write(`${JSON.stringify(message)}\n`);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'EPIPE') {
+      process.exit(0);
+    }
+    throw err;
+  }
 }
 
 function textResult(text, isError = false) {
@@ -68,15 +89,55 @@ function dataDirPath() {
   return resolvePluginDataDir('', true);
 }
 
-function readCatalog() {
+function resolveAllowedStealRoots() {
+  const home = homedir();
+  const roots = [
+    resolveUnifiedMediaCacheDir(),
+    dataDirPath(),
+    join(home, 'Downloads'),
+    join(home, 'Desktop'),
+    join(home, 'Pictures'),
+  ];
+  if (typeof process.env.IRMIA_DATA_DIR === 'string' && process.env.IRMIA_DATA_DIR.trim() !== '') {
+    roots.push(resolve(process.env.IRMIA_DATA_DIR.trim()));
+  }
+  const extraRaw = (process.env.LINRE_STICKERS_ALLOWED_DIRS || '').trim();
+  if (extraRaw) {
+    for (const part of extraRaw.split(delimiter)) {
+      if (part.trim()) roots.push(resolve(part.trim()));
+    }
+  }
+  return [...new Set(roots.filter(Boolean))];
+}
+
+function readCatalogCached() {
+  const dir = dataDirPath();
+  if (!dir) return { dir: '', catalog: createEmptyCatalog() };
+  if (dir !== cachedCatalogDir || cachedCatalogMtimeMs < 0) {
+    const loaded = loadCatalogRaw(dir);
+    cachedCatalogDir = dir;
+    cachedCatalogMtimeMs = loaded.mtimeMs;
+    cachedCatalogObj = loaded.catalog;
+    return { dir, catalog: cachedCatalogObj };
+  }
+  const checked = readCatalogIfChanged(dir, cachedCatalogMtimeMs, cachedCatalogObj);
+  cachedCatalogMtimeMs = checked.mtimeMs;
+  cachedCatalogObj = checked.catalog;
+  return { dir, catalog: cachedCatalogObj };
+}
+
+function readCatalogFresh() {
   const dir = dataDirPath();
   if (!dir) return { dir: '', catalog: createEmptyCatalog() };
   const loaded = loadCatalogRaw(dir);
+  cachedCatalogDir = dir;
+  cachedCatalogMtimeMs = loaded.mtimeMs;
+  cachedCatalogObj = loaded.catalog;
   return { dir, catalog: loaded.catalog };
 }
 
 function stickerFind(args) {
-  const { catalog } = readCatalog();
+  const { catalog } = readCatalogCached();
   const query = typeof args.query === 'string' ? args.query.trim() : '';
   const emotion = typeof args.emotion === 'string' && args.emotion.trim() !== ''
     ? normalizeEmotion(args.emotion, '')
@@ -130,82 +191,110 @@ function stickerFind(args) {
 function stickerSteal(args) {
   const rawPath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
   if (!rawPath) return fail('需要提供 filePath');
-  const absInput = resolve(rawPath);
-  if (!existsSync(absInput)) return fail(`文件不存在: ${rawPath}`);
-  const st = statSync(absInput);
-  if (!st.isFile()) return fail('filePath 不是文件');
-  if (st.size > MAX_IMAGE_BYTES) return fail('图片超过 16 MB 限制');
 
-  const buf = readFileSync(absInput);
+  // 白名单目录校验 + 阻断 UNC / 设备路径 / symlink 越权读取
+  const safePath = assertSafeLocalFilePath(rawPath, resolveAllowedStealRoots(), {
+    maxBytes: MAX_IMAGE_BYTES,
+    mustExist: true,
+  });
+  if (!safePath.ok) return fail(safePath.error);
+
+  const buf = readFileSync(safePath.realPath);
   const info = inspectImageBuffer(buf);
   if (!info) return fail('图片格式不受支持或尺寸/比例不符合表情包要求');
 
-  const { dir, catalog } = readCatalog();
-  const dup = isDuplicateOrBlocked(info, catalog.items, catalog.blocked);
-  if (dup.matched) {
-    if (dup.kind === 'blocked') return fail('该图片已被拉黑，禁止收录');
+  const dir = dataDirPath();
+  if (!dir) return fail('未解析到有效表情包数据目录');
+  const catalogPath = join(dir, 'catalog.json');
+
+  return withFileLockSync(catalogPath, () => {
+    const { catalog } = readCatalogFresh();
+    const dup = isDuplicateOrBlocked(info, catalog.items, catalog.blocked);
+    if (dup.matched) {
+      if (dup.kind === 'blocked') return fail('该图片已被拉黑，禁止收录');
+      return textResult(JSON.stringify({
+        ok: true,
+        duplicate: true,
+        id: dup.entry.id,
+        status: dup.entry.status,
+        path: dup.entry.path,
+      }, null, 2));
+    }
+
+    const imagesDir = resolve(join(dir, 'images'));
+    mkdirSync(imagesDir, { recursive: true });
+    const storedPath = join(imagesDir, `${info.sha256}${info.ext}`);
+    if (!existsSync(storedPath)) {
+      atomicWriteFileSync(storedPath, buf, { durable: false });
+    }
+
+    const maxPending = catalog.settings.maxPending || 200;
+    const evicted = [];
+    let pendingList = catalog.items.filter((x) => x.status === 'pending');
+    while (pendingList.length >= maxPending) {
+      pendingList.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const victim = pendingList[0];
+      if (!victim) break;
+      evicted.push(victim);
+      catalog.items = catalog.items.filter((x) => x.id !== victim.id);
+      pendingList = pendingList.slice(1);
+    }
+
+    const caption = typeof args.caption === 'string' ? args.caption.trim().slice(0, 80) : '';
+    const emotion = normalizeEmotion(args.emotion, '开心');
+    const tags = Array.isArray(args.tags)
+      ? args.tags.filter((t) => typeof t === 'string' && t.trim() !== '').map((t) => t.trim().slice(0, 24)).slice(0, 12)
+      : [];
+
+    const item = normalizeItem({
+      id: info.sha256.slice(0, 16),
+      sha256: info.sha256,
+      fp64: info.fp64,
+      path: storedPath,
+      mediaUrl: '',
+      mimeType: info.mimeType,
+      sizeBytes: info.sizeBytes,
+      status: 'pending',
+      emotion,
+      tags: tags.length > 0 ? tags : [emotion],
+      caption: caption || emotion,
+      intensity: 3,
+      confidence: 1,
+      sourceChatId: 'mcp-steal',
+      createdAt: new Date().toISOString(),
+      reviewedAt: null,
+    });
+
+    catalog.items.unshift(item);
+    cachedCatalogMtimeMs = saveCatalogAtomic(dir, catalog);
+    cachedCatalogObj = catalog;
+
+    // 清理被淘汰 pending 条目的孤儿图片文件（前提是不再被其余条目引用且位于自有 images/ 目录内）
+    if (evicted.length > 0) {
+      const stillReferenced = new Set(
+        catalog.items.map((x) => (x?.path ? resolve(x.path).toLowerCase() : '')).filter(Boolean),
+      );
+      for (const victim of evicted) {
+        if (!victim?.path) continue;
+        const absVictim = resolve(victim.path);
+        if (stillReferenced.has(absVictim.toLowerCase())) continue;
+        if (isPathWithinRoot(imagesDir, absVictim) && existsSync(absVictim)) {
+          try { rmSync(absVictim, { force: true }); } catch {}
+        }
+      }
+    }
+
     return textResult(JSON.stringify({
       ok: true,
-      duplicate: true,
-      id: dup.entry.id,
-      status: dup.entry.status,
-      path: dup.entry.path,
+      duplicate: false,
+      id: item.id,
+      status: item.status,
+      path: item.path,
+      emotion: item.emotion,
+      caption: item.caption,
+      tags: item.tags,
     }, null, 2));
-  }
-
-  const imagesDir = join(dir, 'images');
-  mkdirSync(imagesDir, { recursive: true });
-  const storedPath = join(imagesDir, `${info.sha256}${info.ext}`);
-  if (!existsSync(storedPath)) writeFileSync(storedPath, buf);
-
-  const maxPending = catalog.settings.maxPending || 200;
-  let pendingList = catalog.items.filter((x) => x.status === 'pending');
-  while (pendingList.length >= maxPending) {
-    pendingList.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-    const victim = pendingList[0];
-    if (!victim) break;
-    catalog.items = catalog.items.filter((x) => x.id !== victim.id);
-    pendingList = pendingList.slice(1);
-  }
-
-  const caption = typeof args.caption === 'string' ? args.caption.trim().slice(0, 80) : '';
-  const emotion = normalizeEmotion(args.emotion, '开心');
-  const tags = Array.isArray(args.tags)
-    ? args.tags.filter((t) => typeof t === 'string' && t.trim() !== '').map((t) => t.trim().slice(0, 24)).slice(0, 12)
-    : [];
-
-  const item = normalizeItem({
-    id: info.sha256.slice(0, 16),
-    sha256: info.sha256,
-    fp64: info.fp64,
-    path: storedPath,
-    mediaUrl: '',
-    mimeType: info.mimeType,
-    sizeBytes: info.sizeBytes,
-    status: 'pending',
-    emotion,
-    tags: tags.length > 0 ? tags : [emotion],
-    caption: caption || emotion,
-    intensity: 3,
-    confidence: 1,
-    sourceChatId: 'mcp-steal',
-    createdAt: new Date().toISOString(),
-    reviewedAt: null,
   });
-
-  catalog.items.unshift(item);
-  saveCatalogAtomic(dir, catalog);
-
-  return textResult(JSON.stringify({
-    ok: true,
-    duplicate: false,
-    id: item.id,
-    status: item.status,
-    path: item.path,
-    emotion: item.emotion,
-    caption: item.caption,
-    tags: item.tags,
-  }, null, 2));
 }
 
 function callTool(name, args) {
@@ -216,20 +305,32 @@ function callTool(name, args) {
 }
 
 function handle(message) {
-  if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return;
+  if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+    if (message && typeof message === 'object' && message.id !== undefined) {
+      send({ jsonrpc: '2.0', id: message.id, error: { code: -32600, message: 'Invalid Request' } });
+    }
+    return;
+  }
   if (message.method === 'initialize') {
+    const reqVersion = typeof message.params?.protocolVersion === 'string' ? message.params.protocolVersion : '';
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(reqVersion) ? reqVersion : DEFAULT_PROTOCOL_VERSION;
     send({
       jsonrpc: '2.0',
       id: message.id,
       result: {
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'linre-stickers', version: '0.2.0' },
+        serverInfo: { name: 'linre-stickers', version: '0.3.0' },
       },
     });
     return;
   }
   if (message.method === 'notifications/initialized' || message.method === 'notifications/cancelled') return;
+  if (message.id === undefined) return;
+  if (message.method === 'ping') {
+    send({ jsonrpc: '2.0', id: message.id, result: {} });
+    return;
+  }
   if (message.method === 'tools/list') {
     send({ jsonrpc: '2.0', id: message.id, result: { tools: TOOLS } });
     return;
@@ -243,10 +344,18 @@ function handle(message) {
     }
     return;
   }
-  if (message.id !== undefined) {
-    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
-  }
+  send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
 }
+
+process.stdout.on('error', (err) => {
+  if (err && typeof err === 'object' && err.code === 'EPIPE') {
+    process.exit(0);
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  process.stderr.write(`linre-stickers unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}\n`);
+});
 
 let input = '';
 process.stdin.setEncoding('utf8');
@@ -260,7 +369,10 @@ process.stdin.on('data', (chunk) => {
     try {
       handle(JSON.parse(line));
     } catch (error) {
-      process.stderr.write(`invalid MCP message: ${error instanceof Error ? error.message : String(error)}\n`);
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${error instanceof Error ? error.message : String(error)}` } });
     }
   }
 });
+
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('close', () => process.exit(0));

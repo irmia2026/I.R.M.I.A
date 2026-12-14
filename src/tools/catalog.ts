@@ -25,7 +25,7 @@ import type { WakeChannel, MemoryRead } from '../log/types.js';
 import { defaultVisibility } from '../log/types.ts';
 import type { DepsManager } from '../deps/manager.js';
 import type { DsClient, DsResponse } from '../model/ds-client.js';
-import type { MediaPoster, AdminEventEmitter, ChannelNameResolver, ChannelNoticeReader, ChannelReader, ChannelSelfActionReader, ChannelSessionRow, ChannelSpokenReader, InputNotifyPoster, Notifier, PersonaUpdatedPayload, ReplyPoster } from './admin.js';
+import type { MediaPoster, AdminEventEmitter, ChannelNameResolver, ChannelNoticeReader, ChannelReader, ChannelSelfActionReader, ChannelSessionRow, ChannelSpokenReader, InputNotifyPoster, Notifier, PersonaUpdatedPayload, ReplyPoster, SpeakStickerAdvisor } from './admin.js';
 import type { ToolDefinition } from './types.js';
 import type { ListForModelOptions, ToolModelSpec } from './registry.js';
 import type { IsolationConfig, ToolPlanGate } from './executor.js';
@@ -34,6 +34,7 @@ import type { HookRunner } from '../hook/hooks.js';
 import type { VisionModelClient } from './vision.js';
 import type { AgentLoopPersona } from '../runtime/agent-loop.js';
 import type { TaskBudgetGuard, TaskToolDeps } from '../runtime/subagent.js';
+import type { SubagentRegistry } from '../runtime/subagent-registry.js';
 import { createTaskTool, TASK_TOOL_NAME } from '../runtime/subagent.ts';
 import { createAdminTools } from './admin.ts';
 import { createNetTools } from './net.ts';
@@ -254,7 +255,12 @@ export interface ToolCatalogOptions {
    * 用回调而不是快照——打断发生在 speak 执行途中，那一刻的值才是要用的值。
    * 一并给出那条唤醒的 `wakeSeq`（speak 据此销账，见 `ToolContext.claimInterruption`）。
    */
-  userSpoke?: () => { text: string; wakeSeq: number } | null;
+  userSpoke?: (scope?: string | null) => { text: string; wakeSeq: number } | null;
+  /**
+   * 消费某作用域自 `sinceEpoch` 之后到达的所有新插话（`epoch > sinceEpoch`）：
+   * 返回最新一句正文与全部待销账 `wakeSeqs`，透传至 `createAdminTools` 供 `speak` 连续插话全量销账。
+   */
+  userSpokeSince?: (scope: string | null | undefined, sinceEpoch: number) => { text: string; wakeSeqs: number[] } | null;
   /**
    * IM 消息读取口（`read_channel` 用）：工具层不读日志，所以由宿主把它递进来。
    * 不传时 read_channel 照常注册，但一调就如实报"宿主没接线"（而不是假装读到空）。
@@ -310,6 +316,8 @@ export interface ToolCatalogOptions {
   mentionMessage?: () => { sid: string; messageId: string } | null;
   /** 媒体投递口（`send_media` 用）：宿主注入 */
   mediaPoster?: MediaPoster;
+  /** 可选表情包钩子（透传至 `createAdminTools` 的 `speak.sticker`） */
+  stickerAdvisor?: SpeakStickerAdvisor;
   /** 发言人（openid）→ 名字：read_channel 每行那个"谁"（不是会话名） */
   resolvePersonName?: (person: string) => string | null;
   /**
@@ -355,6 +363,7 @@ export interface TaskToolRuntimeDeps {
   hooks?: HookRunner | undefined;
   isolation?: IsolationConfig | undefined;
   skillCatalog?: string | null | undefined;
+  subagentRegistry?: SubagentRegistry | undefined;
   /**
    * 单条工具回执的上限（2026-10-06 加）：子代理和父循环**必须用同一把尺**。
    *
@@ -418,6 +427,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
     // 发言节奏与"他刚说了什么"：都只服务 speak（见 admin.ts）
     ...(options.speakTyping === undefined ? {} : { speakTyping: options.speakTyping }),
     ...(options.userSpoke === undefined ? {} : { userSpoke: options.userSpoke }),
+    ...(options.userSpokeSince === undefined ? {} : { userSpokeSince: options.userSpokeSince }),
     // read_channel 的两个注入点（v32）：消息从日志里来、名字从她的别名表与人的联系人表来。
     // 两样都在宿主的视野里，工具层只接收结论。
     ...(options.channelReader === undefined ? {} : { channelReader: options.channelReader }),
@@ -441,6 +451,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
     ...(options.timezone === undefined ? {} : { timezone: options.timezone }),
     ...(options.mentionMessage === undefined ? {} : { mentionMessage: options.mentionMessage }),
     ...(options.mediaPoster === undefined ? {} : { mediaPoster: options.mediaPoster }),
+    ...(options.stickerAdvisor === undefined ? {} : { stickerAdvisor: options.stickerAdvisor }),
     ...(options.resolvePersonName === undefined ? {} : { resolvePersonName: options.resolvePersonName }),
     // ask_human 的回执要说清"多久之后你会得知他可能不在"：这个数字与 real-loop 落 human/expired
     // 用的是同一个配置值，两处各写一个数必然漂移
@@ -651,6 +662,7 @@ function buildTaskTools(options: ToolCatalogOptions): ToolDefinition[] {
           ...(rt.hooks === undefined ? {} : { hooks: rt.hooks }),
           ...(rt.isolation === undefined ? {} : { isolation: rt.isolation }),
           ...(rt.skillCatalog === undefined ? {} : { skillCatalog: rt.skillCatalog }),
+          ...(rt.subagentRegistry === undefined ? {} : { subagentRegistry: rt.subagentRegistry }),
           // 单条回执上限与父同一把尺（见 TaskToolRuntimeDeps.blobOffload）。
           // 装配点给得出 dataDir（本函数的 options 里就有），所以这里兜一层：
           // 循环那半格子没给时也仍然有界——**"没配就没有界"正是子代理那条路原来的洞**。

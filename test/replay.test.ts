@@ -33,6 +33,7 @@ import { SkillManager } from '../src/skill/skills.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import type { ToolDefinition } from '../src/tools/types.ts';
+import { assertDsInputItems, contentText, isDsMessageItem } from './helpers/render-assert.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 const NOW = '2026-03-01T09:00:00.000Z';
@@ -47,6 +48,16 @@ const PERSONA_FILES: Record<string, string> = {
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
 
+interface HarnessDepsExtra {
+  assetsLine?: string | undefined;
+  stateBudgetBytes?: number | undefined;
+  /** 技能索引（P1-16）：运行期那一份由 real-loop 从 `SkillManager.catalogText()` 现取 */
+  skillCatalog?: string | null | undefined;
+  /** 运行期那两刀（P1-17）：顶层 eventFilter 与框架唤醒判据 */
+  eventFilter?: ((event: AppEvent) => boolean) | undefined;
+  isFrameworkWake?: ((event: AppEvent) => boolean) | undefined;
+}
+
 interface Harness {
   dir: string;
   log: EventLog;
@@ -54,7 +65,7 @@ interface Harness {
   registry: ToolRegistry;
   persona: AgentLoopPersona;
   append: (type: string, data: unknown) => AppEvent;
-  depsOf: (ds: DsClient) => AgentLoopDeps;
+  depsOf: (ds: DsClient, extra?: HarnessDepsExtra) => AgentLoopDeps;
 }
 
 /** 假模型：按脚本返回结果，并把**真实下发的请求**原样记下来供比对 */
@@ -170,15 +181,9 @@ async function makeHarness(
     registry: makeRegistry(),
     persona,
     append,
-    depsOf: (ds, extra: {
-      assetsLine?: string;
-      stateBudgetBytes?: number;
-      /** 技能索引（P1-16）：运行期那一份由 real-loop 从 `SkillManager.catalogText()` 现取 */
-      skillCatalog?: string | null;
-      /** 运行期那两刀（P1-17）：顶层 eventFilter 与框架唤醒判据 */
-      eventFilter?: (event: AppEvent) => boolean;
-      isFrameworkWake?: (event: AppEvent) => boolean;
-    } = {}) => ({
+    depsOf: (ds, extra: HarnessDepsExtra = {}) => {
+      const assetsLine = extra.assetsLine;
+      return {
       log,
       ds,
       registry: makeRegistry(),
@@ -219,17 +224,17 @@ async function makeHarness(
       // 但这里**一个字都没改**：这条用例造的是**旧日志**（v34–v44 那些轮真的记过 `assets`），
       // 要钉的正是"旧日志仍然逐字节重建得回来"——删掉这一格或那个渲染分支就等于改写历史。
       // "新的一轮里没有那一行"另有判据：`test/digital-assets.test.ts` ①（真链路跑一轮）。
-      ...(extra.assetsLine === undefined ? {} : { assetsLine: extra.assetsLine }),
+      ...(assetsLine === undefined ? {} : { assetsLine }),
       // 记忆索引注入账（v34 起顺带带那一行）：**运行期由 real-loop 提供**（`planMemorySelection`），
       // 重放要逐字节重建就得有这条账——所以 v34 那条用例按生产的形状给一份。
-      ...(extra.assetsLine === undefined
+      ...(assetsLine === undefined
         ? {}
         : {
           memorySelector: () => ({
             injection: 'human' as const,
             indexHash: 'test-index-hash',
             entries: 2,
-            assets: extra.assetsLine,
+            assets: assetsLine,
           }),
         }),
       // 技能索引（P1-16）：不给 = 本轮没有可用技能（该段整体不出现）
@@ -237,7 +242,8 @@ async function makeHarness(
       // 运行期的上下文两刀（P1-17）：与 real-loop 的 `contextEventFilter` / `isFrameworkWake` 同形
       ...(extra.eventFilter === undefined ? {} : { eventFilter: extra.eventFilter }),
       ...(extra.isFrameworkWake === undefined ? {} : { isFrameworkWake: extra.isFrameworkWake }),
-    }),
+      };
+    },
   };
 }
 
@@ -382,18 +388,21 @@ test('v69 多步基线：三步里"没变就不发"的那几行，重建与当�
   assert.equal(model.requests.length, 3, '两次工具调用 = 三次模型请求');
   h.log.close();
 
-  const nowTextOf = (input: readonly unknown[]): string => {
-    for (let i = input.length - 1; i >= 0; i -= 1) {
-      const item = input[i] as { type?: string; role?: string; content?: unknown };
-      if (item.type === 'message' && item.role === 'developer'
-        && typeof item.content === 'string' && item.content.startsWith(NOW_LAYER_BANNER)) return item.content;
+  const nowTextOf = (input: DsRequest['input']): string => {
+    const items = assertDsInputItems(input);
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i]!;
+      if (isDsMessageItem(item) && item.role === 'developer') {
+        const text = contentText(item.content);
+        if (text.startsWith(NOW_LAYER_BANNER)) return text;
+      }
     }
     return '';
   };
   // 第 1 步：提醒在（不然下面"第 2/3 步没有"就是空断言）
   assert.ok(nowTextOf(model.requests[0]!.input).includes('预算提醒：'), '第 1 步：提醒在');
 
-  for (const step of [2, 3]) {
+  for (const step of [1, 2, 3]) {
     const actual = model.requests[step - 1]!;
     const built = await buildReplayReport(h.dir, 1, step, {
       cwd: h.dir,
@@ -408,7 +417,11 @@ test('v69 多步基线：三步里"没变就不发"的那几行，重建与当�
       JSON.stringify(actual.input),
       `第 ${step} 步重建必须与当时逐字节一致（基线口径不一致就会在这里分叉）`,
     );
-    assert.ok(!nowTextOf(actual.input).includes('预算提醒：'), `第 ${step} 步：提醒不该再发（整轮一次）`);
+    if (step === 1) {
+      assert.ok(nowTextOf(built.report.request.input).includes('预算提醒：'), '第 1 步：重建中也含预算提醒');
+    } else {
+      assert.ok(!nowTextOf(actual.input).includes('预算提醒：'), `第 ${step} 步：提醒不该再发（整轮一次）`);
+    }
   }
 });
 
@@ -629,9 +642,9 @@ test('P1-16 技能索引：重建拿到的就是运行期那一份（逐字节�
   const live = model.requests[0]!;
   // ⚠ 比的是**渲染进 content 的原文**，不是 `JSON.stringify(input)`：后者会把换行转义成
   // `\n` 两个字符，多行的 catalog 在里面永远比不中（这条用例第一版就栽在这里）。
-  const messageTextOf = (input: readonly unknown[]): string => input
-    .map((item) => (item as { content?: unknown }).content)
-    .filter((content): content is string => typeof content === 'string')
+  const messageTextOf = (input: DsRequest['input']): string => assertDsInputItems(input)
+    .filter(isDsMessageItem)
+    .map((item) => contentText(item.content))
     .join('\n');
   assert.ok(
     messageTextOf(live.input).includes(catalogText),

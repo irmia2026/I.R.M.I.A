@@ -6,6 +6,14 @@
     "desc": "进频道待着：进屋看最近 20 条、等一阵子新消息（≤120 秒）、退屋。想跟着听某个群聊天而不只是被 @ 时用它。",
     "requestTimeoutMs": 150000,
     "maxInFlight": 2,
-    "toolsCache": false
+    "toolsCache": false,
+    "toolDefaults": {
+      "timeoutMs": 150000
+    },
+    "tools": {
+      "enter_channel": { "sideEffect": "idempotent", "executionMode": "exclusive" },
+      "wait_messages": { "sideEffect": "none", "executionMode": "exclusive", "timeoutMs": 150000 },
+      "leave_channel": { "sideEffect": "idempotent", "executionMode": "exclusive" }
+    }
   }
 ]

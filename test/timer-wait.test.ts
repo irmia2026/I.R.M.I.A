@@ -30,7 +30,6 @@ import {
   TIMER_WAIT_MAX_MINUTES,
   TIMER_WAIT_PAYLOAD_KIND,
   timerWaitPayloadOf,
-  type TimerStore as TimerStoreType,
 } from '../src/tools/admin.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { TimerWakeSource } from '../src/wake/sources.ts';
@@ -147,7 +146,7 @@ function fakeDs(requests: unknown[]): DsClient {
 
 interface WaitRig {
   clock: VirtualClock;
-  timers: TimerStoreType;
+  timers: TimerStore;
   log: EventLog;
   /** 她这一拍所在的那个会话（不传 = 本机那一拍，没有可回投的会话） */
   wait: (args: Record<string, unknown>) => Promise<ToolHandlerResult>;

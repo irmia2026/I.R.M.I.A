@@ -217,6 +217,23 @@ export class AuthStore {
   /** 连续登录失败次数与最后一次失败时刻（退避与衰减都靠这两个数） */
   private failures = 0;
   private lastFailureAt = 0;
+  /**
+   * 进程内串行互斥链：让 `setup` / `login` / `changePassword` 严格排队执行。
+   *
+   * 两个安全理由：
+   *   ① 阻止并发登录请求在同一拍读到同一个 `failures=0` 而集体绕过退避；
+   *   ② 阻止并发请求同时发起大量 16 MiB 的 scrypt 计算把事件循环或内存打爆。
+   */
+  private opChain: Promise<void> = Promise.resolve();
+
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.opChain.then(task, task);
+    this.opChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   constructor(options: AuthStoreOptions) {
     this.dataDir = options.dataDir;
@@ -307,9 +324,8 @@ export class AuthStore {
     return { v: 1, scrypt: { salt, N, r, p }, hash, sessions };
   }
 
-  private save(): void {
-    if (this.file === null) return;
-    writeFileAtomicSync(join(this.dataDir, AUTH_FILE_NAME), `${JSON.stringify(this.file, null, 2)}\n`);
+  private writeFile(next: AuthFileV1): void {
+    writeFileAtomicSync(join(this.dataDir, AUTH_FILE_NAME), `${JSON.stringify(next, null, 2)}\n`);
   }
 
   // ── 状态 ──
@@ -395,36 +411,39 @@ export class AuthStore {
    * 而重置密码必须物理接触那份文件（删掉重启），不能是一个网络请求。
    */
   async setup(password: string, label?: string): Promise<AuthIssue> {
-    if (this.file !== null) {
-      return {
-        ok: false, status: 409, code: 'already-initialized',
-        message: '这台实例已经设过密码了。忘记密码的处理办法：删掉 data/.auth.json 后重启进程，再设一次。',
-      };
-    }
-    const problem = passwordProblem(password);
-    if (problem !== null) return { ok: false, status: 400, code: 'password-too-weak', message: problem };
+    return await this.serialize(async () => {
+      if (this.file !== null) {
+        return {
+          ok: false, status: 409, code: 'already-initialized',
+          message: '这台实例已经设过密码了。忘记密码的处理办法：删掉 data/.auth.json 后重启进程，再设一次。',
+        };
+      }
+      const problem = passwordProblem(password);
+      if (problem !== null) return { ok: false, status: 400, code: 'password-too-weak', message: problem };
 
-    const salt = randomBytes(SCRYPT_SALT_BYTES);
-    const derived = await scryptAsync(password, salt, SCRYPT_PARAMS);
-    if (this.file !== null) {
-      return {
-        ok: false, status: 409, code: 'already-initialized',
-        message: '这台实例已经设过密码了。忘记密码的处理办法：删掉 data/.auth.json 后重启进程，再设一次。',
+      const salt = randomBytes(SCRYPT_SALT_BYTES);
+      const derived = await scryptAsync(password, salt, SCRYPT_PARAMS);
+      if (this.file !== null) {
+        return {
+          ok: false, status: 409, code: 'already-initialized',
+          message: '这台实例已经设过密码了。忘记密码的处理办法：删掉 data/.auth.json 后重启进程，再设一次。',
+        };
+      }
+      const created = this.createSession(label);
+      const nextFile: AuthFileV1 = {
+        v: 1,
+        scrypt: { salt: salt.toString('hex'), ...SCRYPT_PARAMS },
+        hash: derived.toString('hex'),
+        sessions: [created.record],
       };
-    }
-    this.file = {
-      v: 1,
-      scrypt: { salt: salt.toString('hex'), ...SCRYPT_PARAMS },
-      hash: derived.toString('hex'),
-      sessions: [],
-    };
-    // 旧 token 在这一刻作废：先作废再签发，免得中间那一刹那两条路都在
-    const disabled = this.disableLegacyToken('已设置密码');
-    const issued = this.issue(label);
-    this.save();
-    this.noteSuccess();
-    this.write(`[认证] 已设置密码（会话 ${issued.ok ? issued.sessionId : '?'}）；旧 token ${disabled ? '已作废' : '本来就不存在'}`);
-    return issued.ok ? issued : { ok: false, status: 500, code: 'internal', message: '签发会话失败' };
+      // 先原子落盘，落盘成功后再提交内存态并作废旧 token：写盘失败时绝不留下内存/磁盘撕裂态
+      this.writeFile(nextFile);
+      this.file = nextFile;
+      const disabled = this.disableLegacyToken('已设置密码');
+      this.noteSuccess();
+      this.write(`[认证] 已设置密码（会话 ${created.issue.sessionId}）；旧 token ${disabled ? '已作废' : '本来就不存在'}`);
+      return created.issue;
+    });
   }
 
   /**
@@ -432,50 +451,57 @@ export class AuthStore {
    * 并让调用方**先等完退避再验**——退避放在验之前，攻击者连"这次猜得对不对"都要等。
    */
   async login(password: string, label?: string): Promise<AuthIssue> {
-    const file = this.file;
-    if (file === null) {
-      return {
-        ok: false, status: 401, code: 'auth-uninitialized',
-        message: '这台实例还没设密码。请先在界面里设置一个密码。',
-      };
-    }
+    return await this.serialize(async () => {
+      const file = this.file;
+      if (file === null) {
+        return {
+          ok: false, status: 401, code: 'auth-uninitialized',
+          message: '这台实例还没设密码。请先在界面里设置一个密码。',
+        };
+      }
 
-    const wait = this.backoffMs();
-    // 一律过一遍 wait（含 0）：测试注入的记账函数要看到**完整**的时间表，sleep(0) 本身是空操作
-    await this.wait(wait);
+      const wait = this.backoffMs();
+      // 一律过一遍 wait（含 0）：测试注入的记账函数要看到**完整**的时间表，sleep(0) 本身是空操作
+      await this.wait(wait);
 
-    const params = file.scrypt;
-    const derived = await scryptAsync(password, Buffer.from(params.salt, 'hex'), params);
-    if (this.file !== file) {
-      return { ok: false, status: 401, code: 'bad-password', message: '密码不对。' };
-    }
-    if (!equalHex(derived.toString('hex'), file.hash)) {
-      this.noteFailure();
-      const next = this.backoffMs();
-      return {
-        ok: false, status: 401, code: 'bad-password',
-        message: next > 0
-          ? `密码不对。连续失败后会退避：下一次尝试前要等约 ${Math.ceil(next / 1000)} 秒。`
-          : '密码不对。',
-      };
-    }
+      const params = file.scrypt;
+      const derived = await scryptAsync(password, Buffer.from(params.salt, 'hex'), params);
+      if (this.file !== file) {
+        return { ok: false, status: 401, code: 'bad-password', message: '密码不对。' };
+      }
+      if (!equalHex(derived.toString('hex'), file.hash)) {
+        this.noteFailure();
+        const next = this.backoffMs();
+        return {
+          ok: false, status: 401, code: 'bad-password',
+          message: next > 0
+            ? `密码不对。连续失败后会退避：下一次尝试前要等约 ${Math.ceil(next / 1000)} 秒。`
+            : '密码不对。',
+        };
+      }
 
-    this.noteSuccess();
-    const issued = this.issue(label);
-    this.save();
-    this.write(`[认证] 登录成功（会话 ${issued.ok ? issued.sessionId : '?'}）`);
-    return issued.ok ? issued : { ok: false, status: 500, code: 'internal', message: '签发会话失败' };
+      const created = this.createSession(label);
+      const nextSessions = [...file.sessions, created.record];
+      const capped = nextSessions.length > SESSION_MAX ? nextSessions.slice(-SESSION_MAX) : nextSessions;
+      const nextFile: AuthFileV1 = { ...file, sessions: capped };
+      this.writeFile(nextFile);
+      this.file = nextFile;
+      this.noteSuccess();
+      this.write(`[认证] 登录成功（会话 ${created.issue.sessionId}）`);
+      return created.issue;
+    });
   }
 
   /** 登出：撤销这条会话。找不到也算成功（本来就不在，结果一致）——幂等比报错好用 */
   logout(token: string): boolean {
     if (this.file === null) return false;
     const hash = sha256Hex(token.trim());
-    const before = this.file.sessions.length;
-    this.file.sessions = this.file.sessions.filter((session) => !equalHex(session.hash, hash));
-    const removed = this.file.sessions.length !== before;
+    const nextSessions = this.file.sessions.filter((session) => !equalHex(session.hash, hash));
+    const removed = nextSessions.length !== this.file.sessions.length;
     if (removed) {
-      this.save();
+      const nextFile: AuthFileV1 = { ...this.file, sessions: nextSessions };
+      this.writeFile(nextFile);
+      this.file = nextFile;
       this.write('[认证] 已登出并撤销该会话');
     }
     return removed;
@@ -486,54 +512,60 @@ export class AuthStore {
    * "知道密码的人"），随后给调用方签发一条**新**会话——那不是"旧会话"，人不必重新登录一次。
    */
   async changePassword(oldPassword: string, newPassword: string, label?: string): Promise<AuthIssue> {
-    const file = this.file;
-    if (file === null) {
-      return {
-        ok: false, status: 401, code: 'auth-uninitialized',
-        message: '这台实例还没设密码，请走「设置密码」。',
+    return await this.serialize(async () => {
+      const file = this.file;
+      if (file === null) {
+        return {
+          ok: false, status: 401, code: 'auth-uninitialized',
+          message: '这台实例还没设密码，请走「设置密码」。',
+        };
+      }
+      const wait = this.backoffMs();
+      // 一律过一遍 wait（含 0）：测试注入的记账函数要看到**完整**的时间表，sleep(0) 本身是空操作
+      await this.wait(wait);
+
+      const params = file.scrypt;
+      const derived = await scryptAsync(oldPassword, Buffer.from(params.salt, 'hex'), params);
+      if (this.file !== file) {
+        return { ok: false, status: 401, code: 'bad-password', message: '当前密码不对。' };
+      }
+      if (!equalHex(derived.toString('hex'), file.hash)) {
+        this.noteFailure();
+        return { ok: false, status: 401, code: 'bad-password', message: '当前密码不对。' };
+      }
+      const problem = passwordProblem(newPassword);
+      if (problem !== null) return { ok: false, status: 400, code: 'password-too-weak', message: problem };
+
+      const salt = randomBytes(SCRYPT_SALT_BYTES);
+      const next = await scryptAsync(newPassword, salt, SCRYPT_PARAMS);
+      if (this.file !== file) {
+        return { ok: false, status: 401, code: 'bad-password', message: '当前密码不对。' };
+      }
+      const revoked = file.sessions.length;
+      const created = this.createSession(label);
+      const nextFile: AuthFileV1 = {
+        v: 1,
+        scrypt: { salt: salt.toString('hex'), ...SCRYPT_PARAMS },
+        hash: next.toString('hex'),
+        sessions: [created.record],
       };
-    }
-    const wait = this.backoffMs();
-    // 一律过一遍 wait（含 0）：测试注入的记账函数要看到**完整**的时间表，sleep(0) 本身是空操作
-    await this.wait(wait);
-
-    const params = file.scrypt;
-    const derived = await scryptAsync(oldPassword, Buffer.from(params.salt, 'hex'), params);
-    if (this.file !== file) {
-      return { ok: false, status: 401, code: 'bad-password', message: '当前密码不对。' };
-    }
-    if (!equalHex(derived.toString('hex'), file.hash)) {
-      this.noteFailure();
-      return { ok: false, status: 401, code: 'bad-password', message: '当前密码不对。' };
-    }
-    const problem = passwordProblem(newPassword);
-    if (problem !== null) return { ok: false, status: 400, code: 'password-too-weak', message: problem };
-
-    const salt = randomBytes(SCRYPT_SALT_BYTES);
-    const next = await scryptAsync(newPassword, salt, SCRYPT_PARAMS);
-    if (this.file !== file) {
-      return { ok: false, status: 401, code: 'bad-password', message: '当前密码不对。' };
-    }
-    const revoked = file.sessions.length;
-    this.file = {
-      v: 1,
-      scrypt: { salt: salt.toString('hex'), ...SCRYPT_PARAMS },
-      hash: next.toString('hex'),
-      sessions: [],
-    };
-    const disabled = this.disableLegacyToken('已改密码');
-    const issued = this.issue(label);
-    this.save();
-    this.noteSuccess();
-    this.write(`[认证] 已改密码：${revoked} 条旧会话全部失效；旧 token ${disabled ? '已作废' : '本来就不存在'}`);
-    return issued.ok ? issued : { ok: false, status: 500, code: 'internal', message: '签发会话失败' };
+      // 先原子写盘再切换内存态与作废旧 token：写盘失败时原密码与旧会话保持完好
+      this.writeFile(nextFile);
+      this.file = nextFile;
+      const disabled = this.disableLegacyToken('已改密码');
+      this.noteSuccess();
+      this.write(`[认证] 已改密码：${revoked} 条旧会话全部失效；旧 token ${disabled ? '已作废' : '本来就不存在'}`);
+      return created.issue;
+    });
   }
 
   // ── 会话签发与旧 token 作废 ──
 
-  /** 签发一条会话：高熵随机串给调用方，盘上只留 sha256 与一个非密钥的 id */
-  private issue(label?: string): AuthIssue {
-    if (this.file === null) return { ok: false, status: 500, code: 'internal', message: '凭据库还没初始化' };
+  /** 构造一条新会话（纯数据，不直接改动 this.file，便于落盘成功后再提交） */
+  private createSession(label?: string): {
+    record: AuthSessionRecord;
+    issue: Extract<AuthIssue, { ok: true }>;
+  } {
     const token = randomBytes(SESSION_BYTES).toString('base64url');
     const record: AuthSessionRecord = {
       id: randomBytes(8).toString('hex'),
@@ -542,14 +574,10 @@ export class AuthStore {
     };
     const clean = label?.trim();
     if (clean !== undefined && clean !== '') record.label = clean.slice(0, 40);
-
-    this.file.sessions.push(record);
-    // FIFO 淘汰：会话不设过期（本地长期无人值守，隔三差五被踢出去比多留几条凭据更烦人），
-    // 所以必须有个上限兜住"越登越多"
-    if (this.file.sessions.length > SESSION_MAX) {
-      this.file.sessions = this.file.sessions.slice(-SESSION_MAX);
-    }
-    return { ok: true, token, sessionId: record.id, createdAt: record.createdAt };
+    return {
+      record,
+      issue: { ok: true, token, sessionId: record.id, createdAt: record.createdAt },
+    };
   }
 
   /**

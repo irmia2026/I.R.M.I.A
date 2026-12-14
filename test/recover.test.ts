@@ -16,6 +16,7 @@ import { PROJECTION_CACHE_FILE } from '../src/state/projection-cache.ts';
 import { acquireInstanceLock, LockHeldError } from '../src/runtime/instance-lock.ts';
 import { EVENT_LOG_DIR_NAME, MAX_CLAIM_COUNT, recover, type RecoverResult } from '../src/runtime/recover.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { eventsOfType, firstEventOfType } from './helpers/events.ts';
 
 /** 固定基准时刻：事件内容可重复构造 */
 const EPOCH_MS = 1_780_000_000_000;
@@ -166,7 +167,8 @@ test('② 末行写了一半：启动后截断残行并写 log/repaired', async 
   await withRecover(t, fixture, (result) => {
     const events = fixture.readEvents();
     assert.deepEqual(events.map(e => e.type), ['wake/manual', 'log/repaired']);
-    const repaired = events[1]!;
+    const repaired = firstEventOfType(events, 'log/repaired');
+    assert.ok(repaired !== undefined);
     assert.equal(repaired.visibility, 'internal');
     assert.equal(repaired.data.lastGoodSeq, 1);
     assert.ok(repaired.data.truncatedBytes > 0);
@@ -198,12 +200,14 @@ test('③ 开放 turn：补写 turn/end{interrupted}，认领输入退回队列'
       'wake/manual', 'turn/start', 'step/start', 'input/claimed', 'turn/end', 'input/requeued',
     ]);
 
-    const end = events[4]!;
+    const end = firstEventOfType(events, 'turn/end');
+    assert.ok(end !== undefined);
     assert.equal(end.data.turn, 7);
     assert.deepEqual(end.data.reason, { kind: 'interrupted' });
     assert.equal(end.data.spoke, false);
 
-    const requeued = events[5]!;
+    const requeued = firstEventOfType(events, 'input/requeued');
+    assert.ok(requeued !== undefined);
     assert.deepEqual(requeued.data.wakeSeqs, [1]);
     assert.deepEqual(requeued.data.claimCounts, [1]);
     assert.deepEqual(requeued.data.sources, ['manual']);
@@ -249,7 +253,8 @@ test('④ 悬空 destructive 调用：写 tool/result{unknown} 且进入待确�
 
   await withRecover(t, fixture, (result) => {
     const events = fixture.readEvents();
-    const unknownResults = events.filter(e => e.type === 'tool/result' && e.data.status === 'unknown');
+    const toolResults = eventsOfType(events, 'tool/result');
+    const unknownResults = toolResults.filter(e => e.data.status === 'unknown');
     assert.equal(unknownResults.length, 1, '只有 destructive 调用应被标记 unknown');
     const unknown = unknownResults[0]!;
     assert.equal(unknown.data.callId, 'c1');
@@ -265,7 +270,7 @@ test('④ 悬空 destructive 调用：写 tool/result{unknown} 且进入待确�
     // 原设计刻意不写（怕"假结果污染上下文"，且 tool/zombie 清不掉开放项）——但写 `tool/result`
     // 恰恰是**收尾**：折叠一见 result 就把它从 openTools 摘掉，"那次调用没跑完"这件事也第一次
     // 落进了日志（以前只有渲染层每次现补一句占位，日志里查不到）。措辞说实话：没跑完、结果未知。
-    const unfinished = events.filter(e => e.type === 'tool/result' && e.data.callId === 'c2');
+    const unfinished = toolResults.filter(e => e.data.callId === 'c2');
     assert.equal(unfinished.length, 1, '可重试调用也要有一条终态，否则 openTools 永远挂着它');
     assert.equal(unfinished[0]!.data.status, 'error', '不许写成 ok：结果未知');
     assert.match(String(unfinished[0]!.data.content), /没有跑完/u);

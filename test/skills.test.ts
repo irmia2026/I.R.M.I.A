@@ -24,6 +24,7 @@ import test, { describe, type TestContext } from 'node:test';
 
 import type { AppEvent, SkillInstalled } from '../src/log/types.ts';
 import { buildSkillList, confirmSkill, formatSkillList } from '../src/cli.ts';
+import { inputContentText } from '../src/model/render.ts';
 import { deriveRequest } from '../src/runtime/agent-loop.ts';
 import {
   CATALOG_ENTRY_TOKEN_BUDGET,
@@ -496,16 +497,18 @@ describe('渐进披露', () => {
       now: '2026-03-01T00:00:00.000Z',
       model: 'm',
       skillCatalog: catalogText,
+      channelRender: null,
     });
 
     const stateLayer = rendered.input[0];
     assert.ok(stateLayer !== undefined && stateLayer.type === 'message' && stateLayer.role === 'developer');
-    assert.ok(stateLayer.content.includes('可用技能'));
-    assert.ok(stateLayer.content.includes('- alpha: '));
+    const stateText = inputContentText(stateLayer.content);
+    assert.ok(stateText.includes('可用技能'));
+    assert.ok(stateText.includes('- alpha: '));
 
     const bytes = [
       rendered.instructions,
-      ...rendered.input.map((item) => (item.type === 'message' ? item.content : JSON.stringify(item))),
+      ...rendered.input.map((item) => (item.type === 'message' ? inputContentText(item.content) : JSON.stringify(item))),
     ].join('\n');
     assert.ok(!bytes.includes(BODY_MARKER), '正文不得出现在任何请求字节里');
   });
@@ -522,10 +525,11 @@ describe('渐进披露', () => {
       now: '2026-03-01T00:00:00.000Z',
       model: 'm',
       skillCatalog: null,
+      channelRender: null,
     });
     const stateLayer = rendered.input[0];
     assert.ok(stateLayer !== undefined && stateLayer.type === 'message');
-    assert.ok(!stateLayer.content.includes('可用技能'));
+    assert.ok(!inputContentText(stateLayer.content).includes('可用技能'));
   });
 });
 

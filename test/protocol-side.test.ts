@@ -23,7 +23,7 @@ import { CONFIG_FILE_NAME, defaultConfig, loadConfig, type AppConfig, type JsonO
 import { EventLog } from '../src/log/event-log.ts';
 import { emptyProjection } from '../src/log/types.ts';
 import type { AppEvent, Projection } from '../src/log/types.js';
-import type { ManagedServiceReport, ManagedServiceState, ManagedServiceStatus } from '../src/services/snowluma.ts';
+import type { ManagedServiceReport, ManagedServiceState, ManagedServiceStatus, WebuiCredential } from '../src/services/snowluma.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { startWebServer, type ProtocolSideHost, type WebServer } from '../src/web/server.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
@@ -65,12 +65,12 @@ class FakeHost implements ProtocolSideHost {
   processPid: number | undefined;
   processManaged: 'spawned' | 'discovered' | 'unmanaged' = 'discovered';
   configPresent = false;
-  credential: { user: string; password: string; source: 'stdout' | 'console-log' | 'none' } | undefined;
+  credential: WebuiCredential | undefined;
 
   /** 真正的 report 形状（视图读它，所以假的也必须给全） */
   private report(): ManagedServiceReport {
     const webuiUrl = this.processRunning ? 'http://127.0.0.1:5099' : undefined;
-    const credential = this.credential ?? { source: 'none' as const };
+    const credential: WebuiCredential = this.credential ?? { mustChangePassword: true, source: 'none' };
     return {
       state: this.state,
       detail: this.detail,

@@ -38,7 +38,7 @@ export interface ToolContext {
    * 只有基准之后又来插话才再被打断（详见 real-loop 的 noteUserSpoke）。
    * 现在只有 `speak` 用它（它天然是"慢"工具，会在几十秒里一直占着人）。
    */
-  interruptEpoch?: () => number;
+  interruptEpoch?: (scope?: string | null) => number;
   /**
    * 「有人插话」的销账口：**只在她真被打断时**调它，把打断她的那条唤醒（`userSpoke()` 给的
    * `wakeSeq`）补记进本轮的认领账。
@@ -71,12 +71,24 @@ export interface ToolContext {
   boundaryRoot?: string | null;
 }
 
+export interface ToolResultImage {
+  /** 原始图片字节的 base64（不含 data URL 前缀），供 MCP ImageContent 直传 */
+  data: string;
+  /** 经字节头魔数确认的白名单图片 MIME（image/png | image/jpeg | image/webp | image/gif） */
+  mimeType: string;
+}
+
 export interface ToolHandlerResult {
   content: string;
   isError?: boolean;
   error?: { message: string; code: string };
   /** 附加给模型但不属于结果的上下文 */
   additionalContext?: string[];
+  /**
+   * 随工具结果返回的多模态图片载荷（仅内存直传给回流桥 / MCP ImageContent，
+   * 绝不写入 tool/result 事件日志，避免 jsonl 膨胀）。
+   */
+  images?: ToolResultImage[];
 }
 
 export interface ToolDefinition {

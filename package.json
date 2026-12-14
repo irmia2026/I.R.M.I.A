@@ -1,6 +1,6 @@
 {
   "name": "i.r.m.i.a",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "IRMIA — Individual Resident Mind & Identity Agent: a resident, local-first agent with its own identity, memory and capability boundary.",
   "license": "AGPL-3.0-only",
   "type": "module",

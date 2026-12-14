@@ -1119,6 +1119,8 @@ export interface ReplayReportOptions {
   includeDestructive?: boolean | readonly string[];
   /** 时区覆盖点；缺省读 config.json，再退到系统时区 */
   timezone?: string;
+  /** STATE 字节预算覆盖点（测试与嵌入方注入）；缺省读 config.json */
+  stateBudgetBytes?: number;
   /** --diff 右侧渲染用的时刻（默认此刻）；缺省右侧 = 当时口径 */
   compareNow?: string;
 }
@@ -1212,7 +1214,7 @@ export async function buildReplayReport(
   // 同一条"不在事件里、只能取现在这份"的口径）。两个字段的判据只有这一处实现，界面预览
   //（web/server.ts）读的是同一个字段名——两条重建路径不许各写一份。
   let memoryEnabled = true;
-  let stateBudgetBytes: number | undefined;
+  let stateBudgetBytes: number | undefined = options.stateBudgetBytes;
   const configPath = join(cwd, CONFIG_FILE_NAME);
   if (existsSync(configPath)) {
     try {
@@ -1221,7 +1223,9 @@ export async function buildReplayReport(
       configSource = 'config.json';
       if (timezone === null) timezone = loaded.config.timezone;
       memoryEnabled = loaded.config.persona.memoryEnabled;
-      stateBudgetBytes = loaded.config.persona.stateBudgetBytes;
+      if (stateBudgetBytes === undefined) {
+        stateBudgetBytes = loaded.config.persona.stateBudgetBytes;
+      }
       // 联络事实里"只能从盘上拿"的那几样（联系人表、别名表、两条通道开没开）：
       // 会话簿与话题由 rebuildContact 从事件折，其余只能取**现在**这份——报告里会明说。
       contactGate = {

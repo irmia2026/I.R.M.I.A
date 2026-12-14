@@ -74,7 +74,9 @@ const BMP_BYTES = Buffer.concat([Buffer.from('BM', 'latin1'), Buffer.alloc(16, 0
 
 function reasonsOf(url: string, mime?: string): { admitted: boolean; reason?: ContextImageSkipReason } {
   const verdict = contextImageAdmission({ url, ...(mime === undefined ? {} : { mime }) });
-  return verdict.admitted ? { admitted: true } : { admitted: false, reason: verdict.reason };
+  return verdict.admitted
+    ? { admitted: true }
+    : { admitted: false, ...(verdict.reason === undefined ? {} : { reason: verdict.reason }) };
 }
 
 // ──────────────────────────── ① 判据：地址形态 ────────────────────────────
@@ -316,6 +318,9 @@ async function makeLoopRig(t: test.TestContext): Promise<LoopRig> {
   const projection = fold([]);
   const now = (): Date => new Date('2026-10-07T03:20:00.000Z');
   const lines: string[] = [];
+  const cfg = defaultConfig(dir);
+  cfg.channels.debounce.enabled = false;
+  cfg.channels.qqOfficial.groupBatchMinutes = 0;
   const loop = new RealLoop({
     log,
     dataDir: dir,
@@ -328,7 +333,7 @@ async function makeLoopRig(t: test.TestContext): Promise<LoopRig> {
       identity: 'IDENTITY', constitution: 'CONSTITUTION', style: 'STYLE', state: 'STATE',
       relationship: null, personaHash: 'test-hash', isSeed: false,
     } as unknown as PersonaAssets,
-    config: defaultConfig(dir),
+    config: cfg,
     out: (line: string) => { lines.push(line); },
     pollMs: 3_600_000,
   });

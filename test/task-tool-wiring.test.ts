@@ -38,6 +38,7 @@ import { buildCatalogRegistry, type CatalogRegistryResult } from '../src/tools/c
 import { estimateTokens, ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
 import { applyEvent, budgetTokensOf, fold } from '../src/state/fold.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
+import { assertDsInputItems } from './helpers/render-assert.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
@@ -378,7 +379,7 @@ test('接上之后真派一次子代理：上下文隔离，且它的钱记在�
   assert.ok(childJson.includes('日志在 data/ 下'), '必要材料原样交给子代理');
   // 而父的下一步里，子代理的结论只能是**工具结果**，不能冒充父自己的发言
   assert.ok(
-    parentStep2.input.some(item => item.type === 'function_call_output'
+    assertDsInputItems(parentStep2.input).some(item => item.type === 'function_call_output'
       && item.output.includes('子代理结论：一共 42 行。')),
     '子代理的结论应以 function_call_output 回投给父模型',
   );

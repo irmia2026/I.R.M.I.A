@@ -41,14 +41,15 @@
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { killProcessTree } from '../process/kill-tree.ts';
 import { createUtf8Stream, decodeText } from '../util/bytes-text.ts';
 import type { SideEffect } from '../log/types.js';
+import { buildContextImage } from '../log/types.ts';
 import type { ToolRegistry } from '../tools/registry.js';
-import type { ToolDefinition, ToolExecutionMode, ToolHandlerResult } from '../tools/types.js';
+import type { ToolDefinition, ToolExecutionMode, ToolHandlerResult, ToolResultImage } from '../tools/types.js';
 import { MAX_DESCRIPTION_TOKENS, estimateTokens } from '../tools/registry.ts';
 import { errorResult, okResult } from '../tools/types.ts';
 // 启动器白名单（唯一一套判据：config.ts / web 层的内联声明都从 parseMcpServers 走它）
@@ -278,13 +279,19 @@ export class McpServerExitedError extends Error {
   readonly server: string;
   readonly code: number | null;
   readonly signal: string | null;
+  readonly stderrTail: string | null;
 
-  constructor(server: string, code: number | null, signal: string | null) {
-    super(`MCP server ${server} 的进程已退出（code=${code ?? 'null'}，signal=${signal ?? 'null'}）`);
+  constructor(server: string, code: number | null, signal: string | null, stderrTail?: string) {
+    const cleanTail = typeof stderrTail === 'string' && stderrTail.trim() !== '' ? stderrTail.trim() : null;
+    super(
+      `MCP server ${server} 的进程已退出（code=${code ?? 'null'}，signal=${signal ?? 'null'}）`
+      + (cleanTail === null ? '' : `；stderr 尾部：${cleanTail}`),
+    );
     this.name = 'McpServerExitedError';
     this.server = server;
     this.code = code;
     this.signal = signal;
+    this.stderrTail = cleanTail;
   }
 }
 
@@ -793,6 +800,18 @@ function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
+/** 对带入回执/错误消息的 stderr 尾部做脱敏与截断，防止意外泄露密钥/token */
+function sanitizeStderrTail(raw: string, maxChars = 300): string {
+  const sanitized = raw
+    .replace(/((?:https?|wss?):\/\/)([^/\s:@]+):([^/\s@]+)@/giu, '$1***:***@')
+    .replace(/([?&](?:access_token|token|auth_token|auth|api_key|apikey|secret|password|passwd|pwd|sig|signature|credential)=)([^&#\s"']+)/giu, '$1***')
+    .replace(/(authorization\s*[:=]\s*(?:bearer|basic)\s+)([^\s,;'"`]+)/giu, '$1***')
+    .replace(/(bearer\s+)([A-Za-z0-9._~+/=-]{8,})/giu, '$1***')
+    .replace(/\b((?:access_token|api_key|apikey|secret_key|password|passwd)\s*[:=]\s*["']?)([^\s,"'&;]{4,})/giu, '$1***')
+    .trim();
+  return sanitized === '' ? '' : clip(sanitized, maxChars);
+}
+
 /**
  * 把 epoch ms 写成给人看的时刻（**一律标 UTC**）。
  *
@@ -1066,9 +1085,14 @@ function wrapChildProcess(child: ChildProcess): McpProcess {
    * 按 McpServerExitedError 收尾（`request()` 的 catch 已经处理这条路）。
    */
   let stdinClosed = false;
+  let exitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** 退出只上报一次：'exit' 与 'error' 谁先到都算数，后到的忽略 */
+  /** 退出只上报一次：优先等 'close' 让 stdout/stderr 吐完，'exit' 后 80ms 兜底防子孙句柄卡死 */
   const emitExit = (code: number | null, signal: string | null): void => {
+    if (exitFallbackTimer !== null) {
+      clearTimeout(exitFallbackTimer);
+      exitFallbackTimer = null;
+    }
     if (settled) return;
     settled = true;
     // 退出前把两个流解器的结尾吐干净（跨块的半个字符在这里补齐；正常情况是空串）
@@ -1097,7 +1121,14 @@ function wrapChildProcess(child: ChildProcess): McpProcess {
   child.stdin?.on('error', () => {
     stdinClosed = true;
   });
-  child.once('exit', (code, signal) => emitExit(code, signal));
+  child.once('close', (code, signal) => emitExit(code, signal));
+  child.once('exit', (code, signal) => {
+    if (settled || exitFallbackTimer !== null) return;
+    exitFallbackTimer = setTimeout(() => {
+      emitExit(code, signal);
+    }, 80);
+    exitFallbackTimer.unref?.();
+  });
   // 起不来（命令不存在等）只发 error 不发 exit：统一折算成"退出码未知"
   child.once('error', () => emitExit(null, null));
 
@@ -1406,8 +1437,7 @@ export class McpConnection {
   }
 
   stderrTail(maxChars = 300): string {
-    const text = this.stderrLines.join('\n').trim();
-    return text === '' ? '' : clip(text, maxChars);
+    return sanitizeStderrTail(this.stderrLines.join('\n'), maxChars);
   }
 
   // ── 进程事件 ──
@@ -1452,10 +1482,10 @@ export class McpConnection {
     this.exitWaiters = [];
     for (const waiter of waiters) waiter();
 
-    const cause = new McpServerExitedError(this.serverName, code, signal);
+    const tail = this.stderrTail();
+    const cause = new McpServerExitedError(this.serverName, code, signal, tail);
     this.failAllPending(cause);
     if (this.shuttingDown) return;
-    const tail = this.stderrTail();
     this.host.log(
       `MCP server ${this.serverName} 进程退出（code=${code ?? 'null'}，signal=${signal ?? 'null'}）`
       + `${tail === '' ? '' : `；stderr 尾部：${tail}`}`,
@@ -1734,7 +1764,9 @@ export class McpConnection {
     options: { timeoutMs?: number; hardCapMs?: number; signal?: AbortSignal; useProgress?: boolean },
   ): Promise<unknown> {
     if (this.exited) {
-      return Promise.reject(new McpServerExitedError(this.serverName, this.exitInfo?.code ?? null, this.exitInfo?.signal ?? null));
+      return Promise.reject(
+        new McpServerExitedError(this.serverName, this.exitInfo?.code ?? null, this.exitInfo?.signal ?? null, this.stderrTail()),
+      );
     }
     if (this.shuttingDown) {
       return Promise.reject(new McpServerStoppedError(this.serverName, 'shutdown'));
@@ -1807,7 +1839,7 @@ export class McpConnection {
       } catch (err) {
         this.settle(pending, {
           kind: 'error',
-          error: new McpServerExitedError(this.serverName, this.exitInfo?.code ?? null, this.exitInfo?.signal ?? null),
+          error: new McpServerExitedError(this.serverName, this.exitInfo?.code ?? null, this.exitInfo?.signal ?? null, this.stderrTail()),
         });
         this.host.log(`MCP server ${this.serverName} 的 ${method} 写入失败：${errorText(err)}`);
       }
@@ -1969,7 +2001,13 @@ export class McpClientPool implements McpConnectionHost {
   private readonly requestSuccess: (serverName: string) => void;
   private readonly nowFn: () => number;
   private sweeper: ReturnType<typeof setInterval> | null = null;
-  private shuttingDown = false;
+  private shuttingDownCount = 0;
+  private permanentlyClosed = false;
+  private declarationsChain: Promise<unknown> = Promise.resolve();
+
+  private isShuttingDown(): boolean {
+    return this.permanentlyClosed || this.shuttingDownCount > 0;
+  }
 
   constructor(options: McpClientPoolOptions) {
     this.clientInfo = options.clientInfo ?? { ...DEFAULT_CLIENT_INFO };
@@ -2048,6 +2086,7 @@ export class McpClientPool implements McpConnectionHost {
       // 连接没了（回收过 / 从没起过）也要把**上一个连接**的观测留下：那些数是"它上次是什么样"，
       // 抹掉它们等于"回收一次观测就归零"，而那正是用户这一轮要看的账（回收救回了多少）。
       const stat = this.resourceStats.get(entry.name);
+      this.pruneStaleFailure(entry.name);
       const failure = this.failures.get(entry.name);
       out.push({
         name: entry.name,
@@ -2123,6 +2162,12 @@ export class McpClientPool implements McpConnectionHost {
    * 所以"正在跑的一件"有机会自己跑完；收不掉也只是一行日志（`reapOne` 的隔离纪律）。
    */
   async applyDeclarations(servers: readonly McpServerEntry[]): Promise<McpDeclarationChange> {
+    const run = this.declarationsChain.then(() => this.applyDeclarationsLocked(servers));
+    this.declarationsChain = run.catch(() => undefined);
+    return await run;
+  }
+
+  private async applyDeclarationsLocked(servers: readonly McpServerEntry[]): Promise<McpDeclarationChange> {
     const next = new Map<string, McpServerEntry>();
     const nextKeys = new Map<string, string>();
     for (const entry of servers) {
@@ -2159,14 +2204,6 @@ export class McpClientPool implements McpConnectionHost {
       if (!next.has(name)) change.removed.push(name);
     }
 
-    /**
-     * **要收掉重连的那几个** ≠ **报成"变了"的那几个**（2026-10-11 拆开）。
-     *
-     * 差别只有一格：`desc`（"它是干什么的"）。它进 `mcpEntryContentKey` ⇒ 只改说明也算一次
-     * 声明变更（要通报她，索引那一行确实会变）；但它**不进** `mcpEntryConnectionKey`
-     * ⇒ 不值得为一句说明把活着的连接收掉（那要白付一次冷启动，还会打断在飞调用）。
-     * 判据只有 `mcpEntryConnectionKey` 一处（它是"contentKey 去掉 desc"），别在这里另写一套。
-     */
     const toDrop = [
       ...change.removed,
       ...change.changed.filter((name) => {
@@ -2176,31 +2213,55 @@ export class McpClientPool implements McpConnectionHost {
         return mcpEntryConnectionKey(prior) !== mcpEntryConnectionKey(after);
       }),
     ];
-    // 先把**要收掉的**收掉，再换表：收不掉的那些照旧留在池里（宁可与旧声明一致，
-    // 也不留一个"配置说删了、进程还在跑"的孤儿）
+
+    // 先收集要收掉的旧连接与在飞启动任务，立即原子切换声明表并摘除旧引用，
+    // 堵住「await reap 期间并发 ensureReady 又按旧 entry 拉起新进程」的竞态窗口。
+    const staleConns: McpConnection[] = [];
+    const staleStartings: Array<{ name: string; task: Promise<McpConnection> }> = [];
     for (const name of toDrop) {
-      await this.reapOneByName(name, 'crashed');
+      const oldConn = this.connections.get(name);
+      if (oldConn !== undefined) {
+        this.detach(oldConn);
+        staleConns.push(oldConn);
+      }
+      const oldStarting = this.starting.get(name);
+      if (oldStarting !== undefined) {
+        this.starting.delete(name);
+        staleStartings.push({ name, task: oldStarting });
+      }
     }
 
     this.entries.clear();
     for (const [name, entry] of next) this.entries.set(name, entry);
 
-    // 收掉的那几个：重连的账清干净（口径见方法头）。**只动真正收掉的**——
-    // 一个只改了 `desc` 的 server 收都没收，它的退避账与清单缓存就不该被清
-    // （清了等于"一句说明的编辑顺手抹掉它起不来的记录"，下一个人会以为它一直好好的）。
     for (const name of toDrop) {
       this.failures.delete(name);
       this.lastStartOkAt.delete(name);
       this.invalidateToolsCache(name, 'mcp.servers[] 声明面热更');
     }
-    // 名字被删掉的那几个还会留一份清单缓存与观测账：缓存按"配置变了"作废（见上），
-    // 观测账留在 `resourceStats` 里（它是历史；`status()` 只遍历**当前**的 entries，
-    // 所以界面上不会再摆出这个已删的 server——它的事实留在事件流里，那才是历史该待的地方）。
+
     for (const name of change.removed) {
+      const registered = this.registeredByServer.get(name);
+      if (registered !== undefined && this.registryRef !== undefined) {
+        for (const toolName of registered) {
+          this.registryRef.unregister(toolName);
+        }
+      }
       this.registeredByServer.delete(name);
       this.startCounts.delete(name);
       this.resourceStats.delete(name);
       this.starting.delete(name);
+    }
+
+    // 正常声明热更/移除记作 'shutdown'，不再误标成 'crashed'
+    for (const conn of staleConns) {
+      await this.reapOne(conn, 'shutdown');
+    }
+    for (const { name, task } of staleStartings) {
+      const produced = await task.catch(() => null);
+      if (produced !== null && produced.entry !== this.entries.get(name)) {
+        await this.reapOne(produced, 'shutdown');
+      }
     }
     return change;
   }
@@ -2444,20 +2505,44 @@ export class McpClientPool implements McpConnectionHost {
     return reports;
   }
 
-  /** 宿主关停：停掉扫描定时器，按关机序列逐个收掉子进程 */
-  async shutdown(): Promise<McpShutdownReport[]> {
-    this.shuttingDown = true;
-    if (this.sweeper !== null) {
-      clearInterval(this.sweeper);
-      this.sweeper = null;
+  /**
+   * 收掉所有活着的连接并停掉扫描定时器（含在途启动）。
+   * - 执行期间 `isShuttingDown()` 为 true，并发进来的拉起与刚握手完的连接都会被拦截并回收，杜绝孤儿进程；
+   * - 传 `{ permanent: true }` 时（宿主停机）永久封池，之后不再接受重拉；不传则仅清空当前连接（兼容测试复用池）。
+   */
+  async shutdown(options: { permanent?: boolean } = {}): Promise<McpShutdownReport[]> {
+    if (options.permanent === true) {
+      this.permanentlyClosed = true;
     }
-    const reports: McpShutdownReport[] = [];
-    for (const conn of [...this.connections.values()]) {
-      reports.push(...await this.reapOne(conn, 'shutdown'));
+    this.shuttingDownCount += 1;
+    try {
+      if (this.sweeper !== null) {
+        clearInterval(this.sweeper);
+        this.sweeper = null;
+      }
+      const reports: McpShutdownReport[] = [];
+      for (;;) {
+        const liveConns = [...this.connections.values()];
+        const inFlightStarts = [...this.starting.values()];
+        if (liveConns.length === 0 && inFlightStarts.length === 0) break;
+        for (const conn of liveConns) {
+          reports.push(...await this.reapOne(conn, 'shutdown'));
+        }
+        if (inFlightStarts.length > 0) {
+          await Promise.allSettled(inFlightStarts);
+        }
+        const nextLive = [...this.connections.values()];
+        const nextStarts = [...this.starting.values()];
+        if (nextStarts.length === 0 && nextLive.every((c) => liveConns.includes(c))) {
+          break;
+        }
+      }
+      this.connections.clear();
+      await Promise.all(this.resourceSamples);
+      return reports;
+    } finally {
+      this.shuttingDownCount -= 1;
     }
-    this.connections.clear();
-    await Promise.all(this.resourceSamples);
-    return reports;
   }
 
   /**
@@ -2483,22 +2568,12 @@ export class McpClientPool implements McpConnectionHost {
     }
   }
 
-  /**
-   * 按**名字**回收（`applyDeclarations` 用）：名字没连着就什么都不做。
-   *
-   * 为什么不复用 `reapOne`：它的第一个参数是 `McpConnection`，而"这个 server 现在有没有连接"
-   * 恰好是调用方不该猜的那件事（热更路径上它可能从没被拉起过、也可能刚被空闲回收掉）。
-   * 隔离纪律与 `reapOne` **完全一致**（那里是唯一实现，这里只做一次查表）。
-   */
-  private async reapOneByName(name: string, reason: McpStopReason): Promise<McpShutdownReport[]> {
-    const conn = this.connections.get(name);
-    if (conn === undefined) return [];
-    return await this.reapOne(conn, reason);
-  }
-
   // ── 连接建立 ──
 
   private async ensureReady(name: string): Promise<McpConnection> {
+    if (this.isShuttingDown()) {
+      throw new McpServerStoppedError(name, 'shutdown');
+    }
     const entry = this.entries.get(name);
     if (entry === undefined) throw new Error(`MCP server ${name} 未配置`);
     if (entry.disabled === true) throw new Error(`MCP server ${name} 已被禁用`);
@@ -2543,11 +2618,16 @@ export class McpClientPool implements McpConnectionHost {
       conn.touch();
       return conn;
     } finally {
-      this.starting.delete(name);
+      if (this.starting.get(name) === task) {
+        this.starting.delete(name);
+      }
     }
   }
 
   private async startConnection(entry: McpServerEntry): Promise<McpConnection> {
+    if (this.isShuttingDown() || this.entries.get(entry.name) !== entry) {
+      throw new McpServerStoppedError(entry.name, 'shutdown');
+    }
     const startedAtMs = this.nowFn();
     let process: McpProcess;
     try {
@@ -2559,6 +2639,10 @@ export class McpClientPool implements McpConnectionHost {
     }
 
     const conn = new McpConnection(entry, process, this);
+    const previousConn = this.connections.get(entry.name);
+    if (previousConn !== undefined && previousConn !== conn && !previousConn.hasExited && !previousConn.shutdownStarted) {
+      void this.reap(previousConn, 'shutdown').catch(() => undefined);
+    }
     this.connections.set(entry.name, conn);
     process.onStdout((chunk) => conn.onStdoutChunk(chunk));
     process.onStderr((chunk) => conn.onStderrChunk(chunk));
@@ -2569,10 +2653,21 @@ export class McpClientPool implements McpConnectionHost {
     } catch (err) {
       // 握手失败 = 这个进程不可用：按关机序列收掉，不留半开的连接
       await this.reap(conn, 'crashed').catch(() => undefined);
-      // 在飞上限那一条**不算启动失败**：它答的是"我们问得太急"，不是"它起不来"。
-      // 记进去会变成"因为并发高所以这个 server 被退避"——那是两件事被搅在一起。
-      if (!(err instanceof McpOverloadedError)) this.noteStartFailure(entry.name, err);
+      // 在飞上限与主动关停都不算"起不来"的启动失败
+      if (
+        !(err instanceof McpOverloadedError)
+        && !(err instanceof McpServerStoppedError)
+        && !this.isShuttingDown()
+        && this.entries.get(entry.name) === entry
+      ) {
+        this.noteStartFailure(entry.name, err);
+      }
       throw err;
+    }
+
+    if (this.isShuttingDown() || this.entries.get(entry.name) !== entry) {
+      await this.reap(conn, 'shutdown').catch(() => undefined);
+      throw new McpServerStoppedError(entry.name, 'shutdown');
     }
 
     const startMs = Math.max(0, this.nowFn() - startedAtMs);
@@ -2599,7 +2694,7 @@ export class McpClientPool implements McpConnectionHost {
   }
 
   private ensureSweeper(): void {
-    if (this.sweeper !== null || this.shuttingDown) return;
+    if (this.sweeper !== null || this.isShuttingDown()) return;
     // 扫描周期取回收窗口的 1/4（夹在 10ms..5s 之间）：窗口越短越要勤扫，但别扫成忙等
     const period = Math.max(10, Math.min(5_000, Math.floor(this.defaultIdleReclaimMs / 4)));
     this.sweeper = setInterval(() => {
@@ -2636,6 +2731,7 @@ export class McpClientPool implements McpConnectionHost {
     const stable = lastOk !== undefined && now - lastOk >= this.backoffResetMs;
     const count = stable || previous === undefined ? 1 : previous.count + 1;
     const delay = Math.min(this.backoffCapMs, this.backoffBaseMs * 2 ** (count - 1));
+    this.lastStartOkAt.delete(name);
     this.failures.set(name, { count, nextAllowedAtMs: now + delay, lastCause: errorText(err) });
     // 起不来 ⇒ 那份落盘清单**也不再代表现在**（判据见 `invalidateToolsCache` 的注释）
     this.invalidateToolsCache(name, `启动失败：${errorText(err)}`);
@@ -2645,10 +2741,20 @@ export class McpClientPool implements McpConnectionHost {
     );
   }
 
+  /** 稳定运行满 `backoffResetMs` 后自动清零残留的失败计数，避免 status() 永远挂着旧数字 */
+  private pruneStaleFailure(name: string): void {
+    const lastOk = this.lastStartOkAt.get(name);
+    if (lastOk !== undefined && this.nowFn() - lastOk >= this.backoffResetMs) {
+      this.failures.delete(name);
+      this.lastStartOkAt.delete(name);
+    }
+  }
+
   /**
    * 这个 server 现在在不在退避窗口里（不在就是 null）——唯一判据，回执与 `ensureReady` 共用
    */
   private backoffOf(name: string): { failures: number; retryAtMs: number; retryInMs: number } | null {
+    this.pruneStaleFailure(name);
     const failure = this.failures.get(name);
     if (failure === undefined) return null;
     const retryInMs = failure.nextAllowedAtMs - this.nowFn();
@@ -2934,7 +3040,13 @@ export class McpClientPool implements McpConnectionHost {
     }
     const record = result as Record<string, unknown>;
     const parts = Array.isArray(record['content']) ? record['content'] : [];
-    let text = parts.map(renderContentPart).filter((part) => part !== '').join('\n\n');
+    const extractedImages: ToolResultImage[] = [];
+    const renderedParts: string[] = [];
+    for (const part of parts) {
+      const rendered = renderContentPartWithImages(part, this.dataDir, extractedImages);
+      if (rendered !== '') renderedParts.push(rendered);
+    }
+    let text = renderedParts.join('\n\n');
     if (text === '' && record['structuredContent'] !== undefined) {
       text = safeJson(record['structuredContent']);
     }
@@ -2957,9 +3069,13 @@ export class McpClientPool implements McpConnectionHost {
       : `${offloaded.content}\n${blobPointerText(offloaded.contentRef)}`;
 
     if (record['isError'] === true) {
-      return errorResult(body, MCP_ERROR_CODES.toolError);
+      const errRes = errorResult(body, MCP_ERROR_CODES.toolError);
+      if (extractedImages.length > 0) errRes.images = extractedImages;
+      return errRes;
     }
-    return okResult(body);
+    const okRes = okResult(body);
+    if (extractedImages.length > 0) okRes.images = extractedImages;
+    return okRes;
   }
 
   private mapCallError(conn: McpConnection, toolName: string, err: unknown, timeoutMs: number): ToolHandlerResult {
@@ -2996,8 +3112,9 @@ export class McpClientPool implements McpConnectionHost {
       );
     }
     if (err instanceof McpServerExitedError) {
+      const stderrNote = err.stderrTail === null ? '' : `（stderr 尾部：${err.stderrTail}）`;
       return errorResult(
-        `MCP server ${name} 的进程已退出（code=${err.code ?? 'null'}）：这次调用没有结论。`
+        `MCP server ${name} 的进程已退出（code=${err.code ?? 'null'}）${stderrNote}：这次调用没有结论。`
         + '下次调用会自动重新拉起它；若反复退出，请看它的 stderr 日志。',
         MCP_ERROR_CODES.stopped,
       );
@@ -3031,15 +3148,29 @@ export class McpClientPool implements McpConnectionHost {
     });
   }
 
-  /** 连接异常退出（非主动关停）：从池里摘掉并如实上报 crashed */
+  /** 连接异常退出（非主动关停）：从池里摘掉并如实上报 crashed（补齐统计字段） */
   onConnectionExit(conn: McpConnection, code: number | null, signal: string | null): void {
     if (!conn.shutdownStarted && conn.handshakeCompleted) this.systemicFailure({ serverName: conn.serverName, category: 'crash', message: `process exited code=${code ?? 'null'} signal=${signal ?? 'null'}` });
     this.detach(conn);
     if (conn.shutdownStarted) return;
     if (!conn.markStopReported()) return;
+    const nowMs = this.nowFn();
+    const stat = this.resourceStats.get(conn.serverName);
+    this.recordStat(conn.serverName, {
+      lastReclaimedAtMs: nowMs,
+      lastStopReason: 'crashed',
+      inFlightPeak: conn.inFlightPeak,
+      startMs: stat?.startMs ?? null,
+    });
     // **刻意不进退避账**：这是"起来之后崩"，不是"起不来"（判据见 `noteStartFailure`）。
     // 一次偶发崩溃不该让接下来 10 秒连试都不试——那会把"重试即可"变成"等一会儿再说"。
-    this.emitEvent('mcp/server-stopped', { name: conn.serverName, reason: 'crashed' });
+    this.emitEvent('mcp/server-stopped', {
+      name: conn.serverName,
+      reason: 'crashed',
+      uptimeMs: Math.max(0, nowMs - conn.startedAt),
+      inFlightPeak: conn.inFlightPeak,
+      rssMb: stat?.rssMb ?? null,
+    });
     this.logLine(
       `MCP server ${conn.serverName} 异常退出（code=${code ?? 'null'}，signal=${signal ?? 'null'}）后已从池中摘除：`
       + '下次调用会自动重新拉起它',
@@ -3075,12 +3206,31 @@ export class McpClientPool implements McpConnectionHost {
     conn.markUnusable();
     const deadline = this.nowFn() + this.cancelGraceMs;
     for (;;) {
-      if (conn.hasExited || conn.hasRespondedLate(requestId)) return;
+      if (conn.hasExited) {
+        this.detach(conn);
+        return;
+      }
+      if (conn.hasRespondedLate(requestId)) {
+        // 关键：连接已被 markUnusable()，绝不能留在池中静默不收，否则下次 ensureReady 会覆盖句柄泄漏子进程
+        this.logLine(
+          `MCP server ${conn.serverName} 在取消宽限内响应了已取消请求 id ${requestId}（${reason}）：`
+          + '连接已标记不可复用，按关机序列优雅回收旧进程',
+        );
+        await this.reap(conn, 'shutdown').catch(() => undefined);
+        return;
+      }
       const remaining = deadline - this.nowFn();
       if (remaining <= 0) break;
       await sleep(Math.min(25, remaining));
     }
-    if (conn.hasExited || conn.hasRespondedLate(requestId)) return;
+    if (conn.hasExited) {
+      this.detach(conn);
+      return;
+    }
+    if (conn.hasRespondedLate(requestId)) {
+      await this.reap(conn, 'shutdown').catch(() => undefined);
+      return;
+    }
     this.logLine(
       `MCP server ${conn.serverName} 在取消宽限 ${this.cancelGraceMs}ms 内既未回应 id ${requestId} 的取消也未退出`
       + `（${reason}）：判定该连接失效，按关机序列回收`,
@@ -3199,6 +3349,82 @@ function safeJson(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+const MAX_MCP_RESULT_IMAGES = 8;
+const MAX_MCP_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_MCP_IMAGE_BASE64_CHARS = Math.ceil(MAX_MCP_IMAGE_BYTES * 4 / 3) + 16;
+
+function mcpImageExtension(mimeType: string): string {
+  switch (mimeType) {
+    case 'image/png': return '.png';
+    case 'image/jpeg': return '.jpg';
+    case 'image/webp': return '.webp';
+    case 'image/gif': return '.gif';
+    default: return '.bin';
+  }
+}
+
+/**
+ * 把 MCP `content[]` 的一段渲染成文本，同时把合法的 `image` 块经字节头魔数校验后
+ * 收入 `extractedImages`（供 AGY 回流桥直接作为 MCP ImageContent 吐给模型）并落盘缓存。
+ */
+function renderContentPartWithImages(
+  part: unknown,
+  dataDir: string,
+  extractedImages: ToolResultImage[],
+): string {
+  if (typeof part !== 'object' || part === null) return safeJson(part);
+  const record = part as Record<string, unknown>;
+  const type = typeof record['type'] === 'string' ? record['type'] : 'unknown';
+  if (type === 'image') {
+    const declaredMime = typeof record['mimeType'] === 'string' ? record['mimeType'] : 'unknown';
+    const rawData = typeof record['data'] === 'string' ? record['data'].replace(/\s+/gu, '') : '';
+    if (rawData.length === 0) {
+      return `[image 内容：mimeType=${declaredMime}，数据为空]`;
+    }
+    if (rawData.length > MAX_MCP_IMAGE_BASE64_CHARS) {
+      return `[image 内容：mimeType=${declaredMime}，base64 长度 ${rawData.length}（超过 6 MiB 透传上限，已跳过）]`;
+    }
+    if (extractedImages.length >= MAX_MCP_RESULT_IMAGES) {
+      return `[image 内容：mimeType=${declaredMime}，已达单次调用 ${MAX_MCP_RESULT_IMAGES} 张透传上限，已跳过]`;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = Buffer.from(rawData, 'base64');
+    } catch {
+      return `[image 内容：mimeType=${declaredMime}，base64 解码失败]`;
+    }
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MCP_IMAGE_BYTES) {
+      return `[image 内容：mimeType=${declaredMime}，大小 ${bytes.byteLength} 字节超出上限，已跳过]`;
+    }
+    // 严格只信真实字节头魔数，不信任第三方 MCP 声明的 mimeType（拒 SVG/HTML 伪装）
+    const chosen = buildContextImage(bytes, null);
+    if (chosen === null) {
+      return `[image 内容：mimeType=${declaredMime}，字节头不在安全图片白名单（png/jpeg/webp/gif），已拒绝透传]`;
+    }
+    extractedImages.push({
+      data: bytes.toString('base64'),
+      mimeType: chosen.mediaType,
+    });
+    let savedPath: string | null = null;
+    try {
+      const attachDir = join(dataDir, 'agy-attachments');
+      mkdirSync(attachDir, { recursive: true });
+      const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+      const target = join(attachDir, `mcp-${hash}${mcpImageExtension(chosen.mediaType)}`);
+      if (!existsSync(target)) {
+        writeFileSync(target, bytes);
+      }
+      savedPath = target;
+    } catch {
+      savedPath = null;
+    }
+    return savedPath !== null
+      ? `[image 内容：mimeType=${chosen.mediaType}，${bytes.byteLength} 字节，已透传图像并缓存至 ${savedPath}]`
+      : `[image 内容：mimeType=${chosen.mediaType}，${bytes.byteLength} 字节，已透传图像]`;
+  }
+  return renderContentPart(part);
 }
 
 /** 把 content[] 的一段渲染成给模型看的文本（图片/资源只给定位信息，不塞 base64） */

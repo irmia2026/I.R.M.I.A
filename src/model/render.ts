@@ -14,7 +14,7 @@
  * 4. 配对完整：input 内每个 function_call 必须配对 function_call_output（开放 call 断言）。
  * 5. 遮蔽点冻结：compaction/summary 之后，被覆盖区间恒渲染为摘要形态。
  */
-import type { AppEvent, ChannelMessage, ChannelRenderContext, ModelLane } from '../log/types.js';
+import type { AppEvent, ChannelMessage, ChannelRenderContext, ManualAttachment, ModelLane, PresenceEntered, PresenceLeft } from '../log/types.js';
 import { humanAskSourceOf, isImageAttachment, contextImageAdmission, contextImageMimeAllowed, JOB_WAKE_EXCERPT_CHARS } from '../log/types.ts';
 import type { ContextImageChosen } from '../log/types.ts';
 import { noteForFlagged, ruleNoteFor, type InjectionWarnFacts } from '../channel/injection.ts';
@@ -2145,7 +2145,13 @@ import { estimateTokens } from '../tools/registry.ts';
 //      `function_call_output` 同步改名（配对键改用 `tool/result.callSeq`——精确指向那一次调用）。
 //      **未受影响的日志逐字节不变**（第一次出现保持原 id），所以不是"人人换版"，但请求体
 //      形状确实变了 ⇒ 照例递增一次版本号。
-export const RENDER_VERSION = '90';
+// v91（Phase 1B 统一渲染换代：桌面上传附件多模态/摘要 + Presence 频道进出场渲染与组尾兜底 +
+//      speak 参数扩充，2026-12-09）：
+//      · `wake/manual` 无 `attachments` 时渲染结果与 v90 逐字节一致；带 `attachments` 时图片直通
+//        `input_image`（`RenderImageRef.source = 'upload'`），文本/代码附路径与摘要（含 `safe_read` 指路）；
+//      · `presence/entered` / `presence/left` 以 `developer` 消息渲染，并在 `renderEvents` 中做组尾
+//        延迟发射兜底，保证 `assertGroupToolCallContiguity` 恒成立、绝不切断思考模型工具调用组。
+export const RENDER_VERSION = '91';
 
 // ──────────────── MCP 常驻索引那一段：唯一来源是日志里的快照（v46） ────────────────
 
@@ -2578,8 +2584,9 @@ export interface RenderImageRef {
    * 图片从哪来，决定宿主去哪找字节：
    *   • `remote` —— 外部发来的（`key` 是那条临时直链，宿主按它的 sha256 去本地附件仓库取）
    *   • `file`   —— 工作目录内的文件（`key` 是路径，宿主直接读）
+   *   • `upload` —— 桌面端上传的本地附件（`key` 是 `<dataDir>/media/uploads/...` 路径，优先读 `.ctx.jpg`）
    */
-  source: 'remote' | 'file';
+  source: 'remote' | 'file' | 'upload';
   key: string;
   mime: string;
   name?: string;
@@ -4636,6 +4643,20 @@ function imagesOf(e: AppEvent): RenderImageRef[] {
     }
     return out;
   }
+  if (e.type === 'wake/manual') {
+    for (const a of e.data.attachments ?? []) {
+      if (a.kind !== 'image' && !isImageAttachment({ type: a.type })) continue;
+      if (typeof a.localPath !== 'string' || a.localPath === '') continue;
+      if (!contextImageMimeAllowed(a.type)) continue;
+      out.push({
+        source: 'upload',
+        key: a.localPath,
+        mime: a.type,
+        ...(a.name === '' ? {} : { name: a.name }),
+      });
+    }
+    return out;
+  }
   if (e.type === 'image/attached') {
     // 她自己要求看的那张：`mime` 来自文件扩展名（vision.ts 的 imageMimeOf）。地址是工作目录内的
     // 相对路径，本来就不是 http(s)——所以这里判的是**型别**那一条（同一份白名单，不是另一套判据）。
@@ -5276,6 +5297,12 @@ export interface AssistantGroup {
   /** v74：正文是否已经发射过（一组只发一次；缺省 = 没发过） */
   messageEmitted?: boolean;
   /**
+   * 跨引擎兼容（AGY → Native）：位于最后一条 user 之前、由 AGY 主脑（`origin === 'runtime/turn-engine'`）
+   * 写入的桌面直聊 `message/assistant` 往往不含 `message/reasoning`；区外缺 reasoning 实测 200，
+   * 必须保留正文以免切回 Native 后丢失 AGY 对话记忆。
+   */
+  preserveWithoutReasoning?: boolean;
+  /**
    * v77：这一组的 `function_call_output` **延后发射**（见 `renderEvents` 的 `flushOutputs`）。
    *
    * 为什么不能"见到一条 call 就把它的回执 push 出去"：同一步里两个调用会被渲染成
@@ -5769,6 +5796,9 @@ function renderEvents(
   const groups: AssistantGroup[] = [];
   const orphanAssistants: Array<{ seq: number; chars: number }> = [];
   let current: AssistantGroup | null = null;
+  // v91：落在未闭合 AssistantGroup 内部的 `presence/*` 延迟到该组 `close()`（`flushOutputs` 之后）发射，
+  // 防止在同一步多工具调用之间切开组而触发 DeepSeek 400（assertGroupToolCallContiguity 双保险兜底）。
+  let deferredAfterGroup: InputItem[] = [];
   const push = (item: InputItem, group: AssistantGroup | null): void => {
     out.push(item);
     group?.items.push(out.length - 1);
@@ -5795,7 +5825,7 @@ function renderEvents(
     // 正文也吞掉等于白丢事实（这与"根本没有 reasoning 事件"的 speak/report 段落不是一类，那些
     // 仍然整条不发）。默认 `'keep'` 时 `omittedReasoning` 恒 0 ⇒ 与 v75 逐字节相同。
     if (group.reasoning.length === 0) {
-      if ((group.omittedReasoning ?? 0) > 0) {
+      if ((group.omittedReasoning ?? 0) > 0 || group.preserveWithoutReasoning === true) {
         push({ type: 'message', role: 'assistant', content: text }, group);
         return;
       }
@@ -5832,6 +5862,11 @@ function renderEvents(
       flushOutputs(current);
     }
     current = null;
+    if (deferredAfterGroup.length > 0) {
+      const items = deferredAfterGroup;
+      deferredAfterGroup = [];
+      for (const item of items) push(item, null);
+    }
   };
   const openGroup = (assistantSeq: number | null, openedByCall = false): AssistantGroup => {
     close();
@@ -5847,6 +5882,23 @@ function renderEvents(
   const visible = events.filter(e =>
     e.seq > coveredUpToSeq && isModelVisible(e),
   );
+  // 精确计算最终渲染序列里“最后一条真实 user 消息”的 seq 位置（供跨引擎 AGY 历史正文保留判定，
+  // 严格保证绝不放行位于最后一条 user 之后的无 reasoning assistant 正文，守住 assertReasoningEchoIntegrity）
+  let lastRealUserSeq = 0;
+  for (const e of visible) {
+    if (pinnedWake !== null && e.seq === pinnedWake.event.seq) continue;
+    if (USER_ITEM_EVENT_TYPES.has(e.type)) {
+      if (e.seq > lastRealUserSeq) lastRealUserSeq = e.seq;
+    } else if (e.type.startsWith('plugin/')) {
+      const pluginText = (e.data as { text?: unknown }).text;
+      if (typeof pluginText === 'string' && pluginText !== '' && e.seq > lastRealUserSeq) {
+        lastRealUserSeq = e.seq;
+      }
+    }
+  }
+  if (pinnedWake !== null && USER_ITEM_EVENT_TYPES.has(pinnedWake.event.type)) {
+    if (pinnedWake.beforeSeq > lastRealUserSeq) lastRealUserSeq = pinnedWake.beforeSeq;
+  }
   // 这次要回传的思维链（唯一判据在 `reasoningEchoPlan`）：seq → 正文（v73 起恒为原文，不截断）
   const plan = reasoningEchoPlan(events, coveredUpToSeq, reasoningEcho, reasoningRegionStartSeq);
   const echoes = new Map(plan.kept.map(entry => [entry.seq, entry.text] as const));
@@ -5992,7 +6044,14 @@ function renderEvents(
           break;
         }
         const group = openGroup(e.seq);
-        if (text) group.pendingText = text;
+        if (text) {
+          group.pendingText = text;
+          // 跨引擎兼容（AGY → Native）：AGY 引擎写入的桌面直聊历史正文若位于最后一条 user 之前，
+          // 即使没有配对 reasoning 也必须保留，避免切回 Native 后丢失 AGY 对话历史
+          if (e.origin === 'runtime/turn-engine' && e.seq < lastRealUserSeq) {
+            group.preserveWithoutReasoning = true;
+          }
+        }
         break;
       }
       case 'message/reasoning': {
@@ -6015,7 +6074,22 @@ function renderEvents(
           }
         }
         const text = echoes.get(e.seq);
-        if (text !== undefined && text.trim() !== '') push({ type: 'reasoning', content: [{ type: 'reasoning_text', text }] }, group);
+        if (text !== undefined && text.trim() !== '') {
+          const reasoningItem: InputItem = { type: 'reasoning', content: [{ type: 'reasoning_text', text }] };
+          const firstFcPos = group.items.findIndex((idx) => out[idx]?.type === 'function_call');
+          if (firstFcPos >= 0) {
+            // 跨引擎兼容（AGY 边执行工具边落 tool/call、轮末才落 message/reasoning）：
+            // 将 reasoning 归位至该组首条 function_call 之前，保持规范顺序 `reasoning → fc1, fc2, …, out1, out2`。
+            const insertAt = group.items[firstFcPos]!;
+            out.splice(insertAt, 0, reasoningItem);
+            for (let k = firstFcPos; k < group.items.length; k += 1) {
+              group.items[k] = group.items[k]! + 1;
+            }
+            group.items.splice(firstFcPos, 0, insertAt);
+          } else {
+            push(reasoningItem, group);
+          }
+        }
         break;
       }
       case 'tool/call': {
@@ -6123,6 +6197,20 @@ function renderEvents(
             + '要不要换个方式找人（例如走 QQ）是你自己的判断；继续做别的、或者就这件事原地等，也由你定。',
         }, null);
         break;
+      case 'presence/entered':
+      case 'presence/left': {
+        const item: InputItem = {
+          type: 'message',
+          role: 'developer',
+          content: renderPresenceEvent(e),
+        };
+        if (current !== null) {
+          deferredAfterGroup.push(item);
+        } else {
+          push(item, null);
+        }
+        break;
+      }
       case 'wake/timer': case 'wake/file': case 'wake/webhook': case 'wake/manual':
       case 'wake/heartbeat': case 'wake/intention': case 'wake/job': case 'wake/channel': {
         close();
@@ -6368,6 +6456,7 @@ export type ExternalEventData = {
    */
   chatId?: string;
   attachments?: ReadonlyArray<{ type: string; url?: string; name?: string; text?: string }>;
+  wakeReason?: 'presence';
 };
 
 /**
@@ -6407,8 +6496,9 @@ export function renderExternalEvent(
   const session = context.sessionLabel === undefined
     ? ''
     : ` session=${context.sessionLabel}${context.sid === undefined ? '' : ` sid=${context.sid}`}`;
+  const mode = data.wakeReason === 'presence' ? ' mode=presence(在场旁听·未@你)' : '';
   const head = `${EXTERNAL_EVENT_OPEN} source=${data.channel} chat=${where} person=${person}`
-    + `${session} msg=${data.messageId}#${data.msgSeq}]`;
+    + `${session}${mode} msg=${data.messageId}#${data.msgSeq}]`;
   const attach = renderAttachments(data.attachments);
   const body = `${head}\n${clipWithNote(data.text, EXTERNAL_TEXT_MAX_CHARS)}${attach ? `\n${attach}` : ''}\n${EXTERNAL_EVENT_CLOSE}`;
   // 整块兜底：正文以外的部分（超长群名、附件清单）也可能把一块撑大
@@ -6545,7 +6635,9 @@ const NO_REQUEUED: ReadonlySet<number> = new Set<number>();
 export function wakeTitle(e: AppEvent, timerPayloads?: Map<string, unknown>): string {
   if (e.type === 'wake/manual') {
     const note = e.data.note.replace(/\s+/gu, ' ').trim();
-    return note === '' ? '（空消息）' : note;
+    if (note !== '') return note;
+    const count = e.data.attachments?.length ?? 0;
+    return count > 0 ? `[附件 ×${count}]` : '（空消息）';
   }
   if (e.type === 'wake/channel') {
     const text = e.data.text.replace(/\s+/gu, ' ').trim();
@@ -6621,7 +6713,14 @@ export function renderWake(
       // 而不是把一句无头无主的话丢进对话流（她得能判断"这是谁在跟我说"）。
       const person = typeof e.data.person === 'string' ? e.data.person.trim() : '';
       const again = requeued?.has(e.seq) ? ' · 重投' : '';
-      return `[界面消息${person === '' ? '' : ` · ${person}`}${again}] ${e.data.note}`;
+      const attachments = e.data.attachments;
+      if (attachments === undefined || attachments.length === 0) {
+        return `[界面消息${person === '' ? '' : ` · ${person}`}${again}] ${e.data.note}`;
+      }
+      const head = e.data.note === ''
+        ? `[界面消息${person === '' ? '' : ` · ${person}`}${again}]`
+        : `[界面消息${person === '' ? '' : ` · ${person}`}${again}] ${e.data.note}`;
+      return `${head}\n${renderManualAttachments(attachments)}`;
     }
     case 'wake/webhook':
       return `[external_event source=webhook path=${e.data.path}]\n${e.data.body}\n[/external_event]`;
@@ -6667,4 +6766,60 @@ export function renderWake(
     default:
       return '';
   }
+}
+
+function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderManualAttachments(attachments: readonly ManualAttachment[]): string {
+  const lines: string[] = [`[附件 ×${attachments.length}]`];
+  for (const a of attachments) {
+    const sizeText = formatAttachmentBytes(a.size);
+    if (a.kind === 'image') {
+      lines.push(`- [图片] ${a.name}（${a.type}，${sizeText}）· 路径：${a.localPath}`);
+      continue;
+    }
+    if (a.kind === 'text' || a.excerpt !== undefined) {
+      const truncHint = a.truncated === true
+        ? `（仅展示开头摘要，全文可用 safe_read 读 ${a.localPath}）`
+        : `（全文路径：${a.localPath}，重读可用 safe_read）`;
+      lines.push(`- [文本] ${a.name}（${a.type}，${sizeText}）${truncHint}`);
+      if (a.excerpt !== undefined && a.excerpt !== '') {
+        lines.push('```text');
+        lines.push(a.excerpt);
+        lines.push('```');
+      }
+      continue;
+    }
+    lines.push(`- [文件] ${a.name}（${a.type}，${sizeText}）· 路径：${a.localPath}（如需读取可用 safe_read）`);
+  }
+  return lines.join('\n');
+}
+
+function renderPresenceEvent(e: PresenceEntered | PresenceLeft): string {
+  const target = e.data.label !== undefined && e.data.label.trim() !== ''
+    ? `${e.data.label.trim()}（${e.data.sid}）`
+    : e.data.sid;
+  if (e.type === 'presence/entered') {
+    const from = e.data.fromSid !== undefined && e.data.fromSid !== ''
+      ? `从 ${e.data.fromSid} 切换进入`
+      : '已进入';
+    return `[频道进场] ${from} ${target}（触发：${e.data.trigger}）`;
+  }
+  const reasonText = e.data.reason === 'explicit'
+    ? '主动离开'
+    : e.data.reason === 'switched'
+      ? (e.data.toSid !== undefined && e.data.toSid !== '' ? `切换至 ${e.data.toSid}` : '切换频道')
+      : e.data.reason === 'manual_wake'
+        ? '用户桌面直聊'
+        : e.data.reason === 'idle_silent'
+          ? (typeof e.data.silentStreak === 'number' && e.data.silentStreak > 0
+            ? `连续沉默 ${e.data.silentStreak} 轮自动离场`
+            : '连续沉默自动离场')
+          : '超时自动离场';
+  return `[频道离场] 已离开 ${target}（原因：${reasonText}，触发：${e.data.trigger}）`;
 }

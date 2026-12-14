@@ -1,13 +1,73 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { basename, dirname, resolve } from 'node:path';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 import type { EventView } from './api.ts';
 import type { EventSubscriptionHandle, AfterCommitEventBus } from './event-bus.ts';
+import { killProcessTree, killProcessTreeAsync } from '../process/kill-tree.ts';
 
-const MAX_LINE_BYTES = 8 * 1024 * 1024;
+export const MAX_LINE_BYTES = 16 * 1024 * 1024;
+export const INLINE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const MAX_STDERR_LINES = 20;
+const MAX_STDERR_TAIL_CHARS = 400;
+const EXIT_CLOSE_GRACE_MS = 80;
+
+export interface AdapterHttpRequestParams {
+  readonly method: string;
+  readonly path: string;
+  readonly route: string;
+  readonly relativePath: string;
+  readonly query: Readonly<Record<string, string | readonly string[]>>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly contentType?: string;
+  readonly body?: unknown;
+  readonly bodyBase64?: string;
+  readonly bodyFile?: string;
+}
+
+export interface AdapterHttpHandleOptions {
+  readonly rawBody?: Buffer;
+  readonly tmpDir?: string;
+  readonly inlineLimitBytes?: number;
+}
+
+export interface AdapterHttpJsonResponse {
+  readonly kind: 'json';
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: unknown;
+}
+
+export interface AdapterHttpBinaryResponse {
+  readonly kind: 'binary';
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly bodyBase64: string;
+  readonly contentType: string;
+}
+
+export interface AdapterHttpFileResponse {
+  readonly kind: 'file';
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly filePath: string;
+  readonly contentType?: string;
+}
+
+export type AdapterHttpResponse =
+  | AdapterHttpJsonResponse
+  | AdapterHttpBinaryResponse
+  | AdapterHttpFileResponse;
+
+export interface AdapterCommandRequestParams {
+  readonly command: string;
+  readonly method: 'POST' | 'DELETE';
+  readonly payload: unknown;
+}
 
 export interface AdapterWorkerSpec {
   readonly id: string;
@@ -62,8 +122,12 @@ interface WorkerState {
   readonly spec: AdapterWorkerSpec;
   readonly child: ChildProcessWithoutNullStreams;
   readonly pending: Map<string, PendingRequest>;
-  subscription: EventSubscriptionHandle;
+  subscription: EventSubscriptionHandle | undefined;
   buffer: string;
+  stderrLines: string[];
+  stdinClosed: boolean;
+  failureNotified: boolean;
+  exitPendingTimer: ReturnType<typeof setTimeout> | null;
   nextId: number;
   status: AdapterWorkerStatus;
 }
@@ -74,6 +138,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function sanitizeStderrText(raw: string, maxChars = MAX_STDERR_TAIL_CHARS): string {
+  let out = raw
+    .replace(/((?:https?|wss?):\/\/)([^/\s:@]+):([^/\s@]+)@/giu, '$1***:***@')
+    .replace(/([?&](?:access_token|token|auth_token|auth|api_key|apikey|secret|password|passwd|pwd|sig|signature|credential)=)([^&#\s"']+)/giu, '$1***')
+    .replace(/(authorization\s*[:=]\s*(?:bearer|basic)\s+)([^\s,;'"`]+)/giu, '$1***')
+    .replace(/(bearer\s+)([A-Za-z0-9._~+/=-]{8,})/giu, '$1***')
+    .replace(/\b((?:access_token|api_key|apikey|secret_key|password|passwd)\s*[:=]\s*["']?)([^\s,"'&;]{4,})/giu, '$1***')
+    .trim();
+  if (out.length > maxChars) out = `${out.slice(0, maxChars)}…`;
+  return out;
+}
+
+function stderrTailOf(state: WorkerState): string {
+  if (state.stderrLines.length === 0) return '';
+  return sanitizeStderrText(state.stderrLines.join(' | '));
+}
+
+function writeChildStdin(state: WorkerState, line: string): void {
+  const stdin = state.child.stdin;
+  if (state.stdinClosed || !stdin.writable || stdin.destroyed) {
+    throw new Error('adapter stdin is closed');
+  }
+  stdin.write(line);
 }
 
 function safeJson(value: unknown): unknown {
@@ -114,7 +203,10 @@ function sanitizeEventData(data: unknown): unknown {
 }
 
 export function adapterEventView(event: EventView<unknown>): EventView<unknown> | null {
-  if (event.visibility !== 'model' && event.type !== 'channel/message') return null;
+  const allowedInternal = event.type === 'channel/message'
+    || event.type === 'speak/sent'
+    || event.type.startsWith('plugin/');
+  if (event.visibility !== 'model' && !allowedInternal) return null;
   return {
     seq: event.seq,
     ts: event.ts,
@@ -123,6 +215,63 @@ export function adapterEventView(event: EventView<unknown>): EventView<unknown> 
     visibility: 'model',
     ...(event.origin === undefined ? {} : { origin: event.origin }),
     ...(event.correlation === undefined ? {} : { correlation: event.correlation }),
+  };
+}
+
+function normalizeResponseStatus(value: unknown): number {
+  if (value === undefined) return 200;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 100 || value > 599) {
+    throw new Error('adapter http response status must be an integer between 100 and 599');
+  }
+  return value;
+}
+
+function normalizeResponseHeaders(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error('adapter http response headers must be an object');
+  const headers: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') headers[key] = item;
+  }
+  return headers;
+}
+
+function parseAdapterHttpResponse(raw: unknown): AdapterHttpResponse {
+  if (!isRecord(raw)) throw new Error('adapter http response must be an object');
+  const status = normalizeResponseStatus(raw['status']);
+  const headers = normalizeResponseHeaders(raw['headers']);
+
+  if (typeof raw['filePath'] === 'string') {
+    const contentType = typeof raw['contentType'] === 'string' && raw['contentType'].trim() !== ''
+      ? raw['contentType'].trim()
+      : undefined;
+    return {
+      kind: 'file',
+      status,
+      ...(headers === undefined ? {} : { headers }),
+      filePath: raw['filePath'],
+      ...(contentType === undefined ? {} : { contentType }),
+    };
+  }
+
+  if (typeof raw['bodyBase64'] === 'string') {
+    if (typeof raw['contentType'] !== 'string' || raw['contentType'].trim() === '') {
+      throw new Error('adapter binary http response requires a non-empty contentType');
+    }
+    return {
+      kind: 'binary',
+      status,
+      ...(headers === undefined ? {} : { headers }),
+      bodyBase64: raw['bodyBase64'],
+      contentType: raw['contentType'].trim(),
+    };
+  }
+
+  return {
+    kind: 'json',
+    status,
+    ...(headers === undefined ? {} : { headers }),
+    body: raw['body'] ?? null,
   };
 }
 
@@ -159,13 +308,26 @@ export class AdapterSupervisor {
     return [...this.workers.values()].map((worker) => worker.status);
   }
 
+  hasReadyWorker(pluginId: string): boolean {
+    const worker = this.workers.get(pluginId);
+    return worker !== undefined && worker.status.state === 'ready';
+  }
+
   async start(specs: readonly AdapterWorkerSpec[]): Promise<void> {
     for (const spec of specs) {
-      if (this.workers.has(spec.id)) continue;
+      const existing = this.workers.get(spec.id);
+      if (existing !== undefined) {
+        if (existing.status.state !== 'failed') continue;
+        this.workers.delete(spec.id);
+      }
       try {
         await this.startOne(spec);
       } catch (error) {
-        this.onFailure?.(spec.id, error);
+        const failed = this.workers.get(spec.id);
+        if (failed === undefined || !failed.failureNotified) {
+          if (failed !== undefined) failed.failureNotified = true;
+          this.onFailure?.(spec.id, error);
+        }
       }
     }
   }
@@ -175,7 +337,12 @@ export class AdapterSupervisor {
     for (const id of [...this.workers.keys()]) {
       const current = this.workers.get(id);
       const next = wanted.get(id);
-      if (next === undefined || next.contentHash !== current?.spec.contentHash || next.worker !== current?.spec.worker) {
+      if (
+        next === undefined
+        || current?.status.state === 'failed'
+        || next.contentHash !== current?.spec.contentHash
+        || next.worker !== current?.spec.worker
+      ) {
         await this.stopOne(id);
       }
     }
@@ -194,7 +361,7 @@ export class AdapterSupervisor {
       }, this.requestTimeoutMs);
       worker.pending.set(id, { resolve: resolvePromise, reject, timer });
       try {
-        worker.child.stdin.write(`${JSON.stringify(message)}\n`);
+        writeChildStdin(worker, `${JSON.stringify(message)}\n`);
       } catch (error) {
         clearTimeout(timer);
         worker.pending.delete(id);
@@ -203,6 +370,66 @@ export class AdapterSupervisor {
     });
     if (isRecord(result) && 'proposal' in result) await this.onEffectProposal?.(pluginId, result.proposal);
     return result;
+  }
+
+  async handleHttp(
+    pluginId: string,
+    params: AdapterHttpRequestParams,
+    options: AdapterHttpHandleOptions = {},
+  ): Promise<AdapterHttpResponse> {
+    const worker = this.workers.get(pluginId);
+    if (worker === undefined || worker.status.state !== 'ready') {
+      throw new Error(`adapter ${pluginId} is not ready`);
+    }
+    if (!worker.spec.capabilities.includes('core.route')) {
+      throw new Error(`adapter ${pluginId} lacks core.route capability`);
+    }
+
+    let tempFilePath: string | undefined;
+    let payload: AdapterHttpRequestParams = params;
+    if (options.rawBody !== undefined) {
+      const limit = options.inlineLimitBytes ?? INLINE_BODY_MAX_BYTES;
+      if (options.rawBody.byteLength <= limit) {
+        payload = {
+          ...params,
+          bodyBase64: options.rawBody.toString('base64'),
+        };
+      } else {
+        const tmpRoot = options.tmpDir ?? join(tmpdir(), 'linre-plugin-http');
+        mkdirSync(tmpRoot, { recursive: true });
+        tempFilePath = join(tmpRoot, `body-${randomUUID()}.bin`);
+        writeFileSync(tempFilePath, options.rawBody);
+        payload = {
+          ...params,
+          bodyFile: tempFilePath,
+        };
+      }
+    }
+
+    try {
+      const raw = await this.request(pluginId, 'http/handle', payload);
+      return parseAdapterHttpResponse(raw);
+    } finally {
+      if (tempFilePath !== undefined) {
+        try {
+          rmSync(tempFilePath, { force: true });
+        } catch {
+          // 忽略临时文件清理失败
+        }
+      }
+    }
+  }
+
+  async runCommand(pluginId: string, params: AdapterCommandRequestParams): Promise<AdapterHttpResponse> {
+    const worker = this.workers.get(pluginId);
+    if (worker === undefined || worker.status.state !== 'ready') {
+      throw new Error(`adapter ${pluginId} is not ready`);
+    }
+    if (!worker.spec.capabilities.includes('core.route')) {
+      throw new Error(`adapter ${pluginId} lacks core.route capability`);
+    }
+    const raw = await this.request(pluginId, 'command/run', params);
+    return parseAdapterHttpResponse(raw);
   }
 
   async stop(): Promise<void> {
@@ -221,19 +448,54 @@ export class AdapterSupervisor {
       spec,
       child,
       pending: new Map<string, PendingRequest>(),
-      subscription: undefined as unknown as EventSubscriptionHandle,
+      subscription: undefined,
       buffer: '',
+      stderrLines: [],
+      stdinClosed: false,
+      failureNotified: false,
+      exitPendingTimer: null,
       nextId: 1,
       status: { id: spec.id, worker: basename(workerPath), state: 'starting' },
     };
     this.workers.set(spec.id, state);
+    child.stdin.on('error', () => {
+      state.stdinClosed = true;
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.readOutput(state, chunk));
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', () => undefined);
+    child.stderr.on('data', (chunk: string) => {
+      for (const raw of chunk.split(/\r?\n/u)) {
+        const line = raw.trim();
+        if (line === '') continue;
+        state.stderrLines.push(line);
+        if (state.stderrLines.length > MAX_STDERR_LINES) {
+          state.stderrLines = state.stderrLines.slice(-MAX_STDERR_LINES);
+        }
+      }
+    });
+    const reportExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (state.exitPendingTimer !== null) {
+        clearTimeout(state.exitPendingTimer);
+        state.exitPendingTimer = null;
+      }
+      if (state.status.state === 'stopped') return;
+      const tail = stderrTailOf(state);
+      const suffix = tail === '' ? '' : `; stderr: ${tail}`;
+      this.failWorker(state, new Error(`adapter exited (${code ?? 'null'}/${signal ?? 'none'})${suffix}`));
+    };
     child.once('error', (error) => this.failWorker(state, error));
     child.once('exit', (code, signal) => {
-      if (state.status.state !== 'stopped') this.failWorker(state, new Error(`adapter exited (${code ?? 'null'}/${signal ?? 'none'})`));
+      if (state.status.state === 'stopped') return;
+      if (state.exitPendingTimer === null) {
+        state.exitPendingTimer = setTimeout(() => {
+          reportExit(code, signal);
+        }, EXIT_CLOSE_GRACE_MS);
+        state.exitPendingTimer.unref?.();
+      }
+    });
+    child.once('close', (code, signal) => {
+      reportExit(code, signal);
     });
     try {
       await this.requestWithTimeout(state, 'initialize', {
@@ -243,6 +505,9 @@ export class AdapterSupervisor {
         capabilities: spec.capabilities,
         ...(spec.config === undefined ? {} : { config: spec.config }),
       }, this.handshakeTimeoutMs);
+      if (state.status.state !== 'starting') {
+        throw new Error(state.status.error ?? `adapter ${spec.id} aborted during handshake`);
+      }
       state.status = { id: spec.id, worker: basename(workerPath), state: 'ready' };
       state.subscription = this.eventBus.subscribeWithHandle({
         types: ['*'],
@@ -262,7 +527,7 @@ export class AdapterSupervisor {
   private notify(state: WorkerState, method: string, params: unknown): void {
     if (state.status.state !== 'ready') return;
     try {
-      state.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params }).replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029')}\n`);
+      writeChildStdin(state, `${JSON.stringify({ jsonrpc: '2.0', method, params }).replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029')}\n`);
     } catch (error) {
       this.failWorker(state, error);
     }
@@ -276,7 +541,13 @@ export class AdapterSupervisor {
         reject(new Error(`adapter handshake timed out: ${method}`));
       }, timeoutMs);
       state.pending.set(id, { resolve: resolvePromise, reject, timer });
-      state.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params }).replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029')}\n`);
+      try {
+        writeChildStdin(state, `${JSON.stringify({ jsonrpc: '2.0', id, method, params }).replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029')}\n`);
+      } catch (error) {
+        clearTimeout(timer);
+        state.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -324,8 +595,11 @@ export class AdapterSupervisor {
   private handleWorkerRequest(state: WorkerState, message: Record<string, unknown>): void {
     const id = message.id;
     const reply = (body: Record<string, unknown>): void => {
-      if (!state.child.stdin.writable) return;
-      state.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...body })}\n`);
+      try {
+        writeChildStdin(state, `${JSON.stringify({ jsonrpc: '2.0', id, ...body })}\n`);
+      } catch {
+        // worker 已退或管道已关：忽略回写
+      }
     };
     if (message.method === 'effect/propose') {
       const handler = this.onEffectProposal;
@@ -418,27 +692,76 @@ export class AdapterSupervisor {
 
   private failWorker(state: WorkerState, error: unknown): void {
     if (state.status.state === 'failed' || state.status.state === 'stopped') return;
-    state.status = { ...state.status, state: 'failed', error: errorText(error) };
+    if (state.exitPendingTimer !== null) {
+      clearTimeout(state.exitPendingTimer);
+      state.exitPendingTimer = null;
+    }
+    const tail = stderrTailOf(state);
+    const rawMsg = errorText(error);
+    const message = tail !== '' && !rawMsg.includes(tail) ? `${rawMsg}; stderr: ${tail}` : rawMsg;
+    state.status = { ...state.status, state: 'failed', error: message };
+    state.subscription?.cancel();
+    state.subscription = undefined;
     for (const pending of state.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(error);
     }
     state.pending.clear();
-    this.onFailure?.(state.spec.id, error);
+    if (!state.child.killed && state.child.exitCode === null && state.child.signalCode === null) {
+      try {
+        state.child.stdin.end();
+      } catch {
+        // 忽略关闭异常
+      }
+      killProcessTree(state.child, { forceTree: true });
+    }
+    if (!state.failureNotified) {
+      state.failureNotified = true;
+      this.onFailure?.(state.spec.id, error);
+    }
   }
 
   private async stopOne(id: string): Promise<void> {
     const state = this.workers.get(id);
     if (state === undefined) return;
+    if (state.exitPendingTimer !== null) {
+      clearTimeout(state.exitPendingTimer);
+      state.exitPendingTimer = null;
+    }
     state.status = { ...state.status, state: 'stopped' };
-    state.subscription?.cancel();
-    await state.subscription?.drain();
+    const sub = state.subscription;
+    state.subscription = undefined;
+    sub?.cancel();
+    await sub?.drain();
     for (const pending of state.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error('adapter stopped'));
     }
     state.pending.clear();
-    if (!state.child.killed) state.child.kill();
+    if (!state.child.killed && state.child.exitCode === null && state.child.signalCode === null) {
+      try {
+        state.child.stdin.end();
+      } catch {
+        // 忽略关闭异常
+      }
+      const exited = await new Promise<boolean>((resolveExit) => {
+        const timer = setTimeout(() => resolveExit(state.child.exitCode !== null || state.child.signalCode !== null), 1_000);
+        timer.unref?.();
+        state.child.once('exit', () => {
+          clearTimeout(timer);
+          resolveExit(true);
+        });
+        try {
+          state.child.kill();
+        } catch {
+          clearTimeout(timer);
+          resolveExit(true);
+        }
+      });
+      if (!exited && state.child.exitCode === null && state.child.signalCode === null) {
+        await killProcessTreeAsync(state.child, { forceTree: true });
+      }
+    }
     this.workers.delete(id);
   }
 }
