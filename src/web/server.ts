@@ -56,6 +56,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { ALERT_DIR_NAME, type AlertNotifier } from '../alert/notifier.ts';
+import type { BrowserExtension } from '../browser/extension.js';
+import type { ComputerExtension } from '../computer/extension.js';
+import { DEFAULT_COMPUTER_CONFIG, COMPUTER_TOOL_NAMES } from '../computer/config.ts';
+import { DEFAULT_BROWSER_CONFIG, BROWSER_TOOL_NAMES } from '../browser/config.ts';
 import { buildBudgetReport, buildBudgetReportFromProjection, summarizeEvent, type BudgetReport } from '../cli.ts';
 import { answerHuman } from '../runtime/plan-mode.ts';
 import { applyTopUpEvent, emptyTopUps } from '../runtime/topup.ts';
@@ -65,6 +69,7 @@ import {
   classifyConfigField, diffConfigFields, readPath as readConfigPath, sameValue as sameConfigValue,
 } from '../config/watcher.ts';
 import { resolveRestartShell } from '../runtime/restart-shell.ts';
+import { launchLinuxRestart, linuxManagedService, linuxRestartPlan } from '../runtime/linux-restart.ts';
 import { StartupState, type ServerBootstrap } from './preflight.ts';
 import { decodeText } from '../util/bytes-text.ts';
 import { chooseRestartPath, parseRestartPath, restartReasonText, restartTraceLine, backendEntry, BUNDLED_NODE_REL, RESTART_FAILURE_REASONS, type RestartPath } from '../runtime/restart-chain.ts';
@@ -91,9 +96,11 @@ import {
 } from '../update/channel-write.ts';
 import type { UpdateChannel } from '../update/check.js';
 import {
-  contactFactsForReplay, contextEventsForRebuild, memoryIndexTextForRebuild, reasoningEchoPolicyForReplay,
+  contactFactsForReplay, contextEventsForRebuild, frozenUserWakeSeqsForReplay,
+  memoryIndexTextForRebuild, reasoningEchoPolicyForReplay,
   skillCatalogForReplay, turnBlockFactsForReplay, warnExemptJudgeOf,
 } from '../runtime/replay.ts';
+import { userInputSession } from '../channel/user-input.ts';
 import { GroupMemberBook } from '../channel/group-members.ts';
 import { WarnExemptBook } from '../channel/warn-exempt.ts';
 // 「扫码创建 QQ 官方 Bot」的协议层（零依赖：node:crypto + fetch）：三步协议、AES-GCM 解密、
@@ -101,6 +108,8 @@ import { WarnExemptBook } from '../channel/warn-exempt.ts';
 // 也不引任何二维码库——二维码由 q.qq.com 那个页面自己渲染，我们只把 URL 交给系统浏览器。
 import { QqBindSession, testQqCredentials, type QqBindConnectionResult, type QqBindHttp, type QqBindSettled } from '../channel/qq-bind.ts';
 import { installSnowLuma } from '../services/install-snowluma.ts';
+import { discoverQQ, localDir, connectQQ, type Binding } from '../services/qq-bridge.ts';
+import { parseQQBinding } from '../config/config.ts';
 import {
   KEY_NAMES, isKeyName, keyShapeProblem, keyStatus, planModelKeyWrite, resolveKey, writeKeysFile,
   type KeysWritePlan, type KeyName,
@@ -142,9 +151,11 @@ import type {
 } from '../mcp/client.js';
 import {
   aliasNoteOf, applySessionEvent, avatarUrlOf, channelRenderOf, normalizeSid, parseAliases,
-  parseMemberAliases, resolveSessionName, SESSION_EVENT_TYPES, sidLookupKeys, sortSessions,
+  parseMemberAliases, resolveNameForSid, resolveSessionName, SESSION_EVENT_TYPES, sidLookupKeys, sidOf, sortSessions,
   type SessionAlias, type SessionEntry,
 } from '../channel/sessions.ts';
+import { externalAddress, externalKeyOf } from '../channel/external-conversations.ts';
+import { readAttachmentDataUrl, readAttachmentPreview } from '../channel/attachment-store.ts';
 import { readEndpointFromConfig, resolveServiceDir, maskCredential } from '../services/snowluma.ts';
 import { loadPersona } from '../persona/loader.ts';
 import {
@@ -160,6 +171,13 @@ import { ownerPersonOf, relationshipForWake } from '../persona/relationship.ts';
 // 待办清单的唯一载体是 STATE 的两节（预览必须与真实请求同源，见 buildReplay 里的任务卡）
 import { currentTaskTitle, openTodoItems } from '../persona/todo-state.ts';
 import { writePersonaVersion } from '../persona/versions.ts';
+import {
+  identityOf, RelationshipBookStore, relationshipBookConflicts, totalLimitOfKind, validateRelationshipBookText,
+} from '../persona/relationship-book.ts';
+import type { UrgentNotice } from '../alert/urgent-notice.ts';
+import { listMemoryRevisions, memoryHistoryPath, readMemoryRevision } from '../persona/memory-history.ts';
+import { memoryDirectoryEntries, memoryHash, readMemoryDocument } from '../persona/memory-source.ts';
+import { MEMORY_SEARCH_MAX_QUERY_CHARS, searchMemory } from '../persona/memory-search.ts';
 import { runDoctor } from '../runtime/doctor.ts';
 import { CONTRIBUTOR_TEXT, percentText, planCacheAlerts, type CacheAlertReading, type CacheAlertVerdict } from '../runtime/cache-alert.ts';
 import { formatCompact } from '../format/units.ts';
@@ -445,12 +463,29 @@ export const CONFIRM_PHRASES: Record<string, string | null> = {
   // 它打断的东西与 restart 同级（正在跑的那一轮、协议端要重登），所以同样按危险操作处理：
   // 短语 = 命令名。门挡的是误触（别的地方顺手打一下这条端点），不防人。
   'stop-instance': 'stop-instance',
+  'external-policy': null,
+  'external-read': null,
+  'external-identity': 'external-identity',
+  // 文件化关系本在 GUI 里保存：同样走 schema 硬校验 + 版本快照 + persona/updated，不设确认短语。
+  'relationship-book-save': null,
+  // 把会话绑定/迁移到某本关系本（自动从旧本移出，避免同一 sid/identity 被两本声明）。
+  'relationship-book-bind': null,
+  // 删除外部会话（统一管理页的「删除」）：**墓碑**，不删事件日志——但旧消息从此在目录与时间线
+  // 里消失，人看不到、也回不去（除非日志被直接读）。与 sticker-delete 同一档：短语 = 命令名，
+  // 门挡的是误触（按钮点错、脚本循环调用），不防人。
+  'external-delete': 'external-delete',
   // 「她被怎么称呼」（设置页/消息适配器页）：写 channels.mentionKeywords。它改的是
   // "群里喊她名字算不算在叫她"——不改变能力边界（唤醒仍是同一条路），所以短语 null。
   'set-mention-keywords': null,
   // 工具开关（扩展页 · 工具）：关掉一件工具不改变能力边界，只是把它的名字从清单里拿掉，
   // 所以与 config-update 同级（短语 null）；它写的是 config.tools.disabled。
   'tool-toggle': null,
+  'browser-configure': null,
+  'browser-close': null,
+  'computer-configure': null,
+  'computer-close': null,
+  'computer-pause': null,
+  'computer-resume': null,
   // 清空对话历史（聊天窗口的 /reset）：写一条遮蔽摘要，日志不动、只推遮蔽点
   'reset-context': null,
   // 主动做一次梦（聊天窗口的 /dream）：排一条立刻到期的唤醒，让记忆整理走它本来那条路
@@ -757,6 +792,7 @@ export interface OneBotLinkView {
  * 各解各的迟早会出现"比较用的是相对、读配置用的是绝对"这种查不出来的错。
  */
 interface OnebotSavedView {
+  bridge?: Binding;
   enabled: boolean;
   /** 盘上写了 `managed` 才有；没写 = 用外部协议端（不是错误，是默认） */
   managed: { kind: string; dir: string; autoStart: boolean } | null;
@@ -765,6 +801,16 @@ interface OnebotSavedView {
 }
 
 export interface WebServerDeps {
+  externalConversations?: import('../channel/external-conversations.ts').ExternalConversations;
+  /**
+   * 通道自己的机器人标识（按通道名现读）：外部会话界面要把「对方 ID / Bot ID」两串都摆出来。
+   * 通道不知道就是空集——界面如实显示"未知"，不猜。
+   */
+  channelSelfIds?: (channel: string) => readonly string[];
+  /** Fixed at process startup; saving the first key cannot replace a FakeLoop in place. */
+  modelLoopActive?: boolean;
+  browserExtension?: BrowserExtension;
+  computerExtension?: ComputerExtension;
   log: EventLog;
   /** 运行期的投影**引用**（real-loop 原地更新它）；本模块只读不写 */
   projection: Projection;
@@ -783,6 +829,8 @@ export interface WebServerDeps {
   skillsRoot?: string | undefined;
   /** 告警出口（保留位：写命令失败时可告警；当前版本不强依赖） */
   notifier?: AlertNotifier | undefined;
+  /** 紧急通知（模型余额不足/连续失败→主人；拉黑→该会话本身）；未接线时无外部通知 */
+  urgentNotice?: UrgentNotice | undefined;
   /**
    * 认证库覆盖点（测试用）；缺省自建一个 —— 读 `<dataDir>/.auth.json`，
    * 并兼容 `<dataDir>/.ui-token`（老实例迁移期，完整口径见 `web/auth.ts` 的文件头）。
@@ -1067,6 +1115,12 @@ export interface WebServer {
    * 延迟调用（`setTimeout` + `unref`）：HTTP 回执必须先回到界面，否则人看到的是"点了没反馈"。
    */
   requestGracefulStopExit(): void;
+
+  /**
+   * 执行一次重启（2026-12-15 抽出，供人类重启按钮与她的 `/restart` 共用同一份实现）。
+   * 返回重启回执；失败按原语义抛 HttpError / badRequest。只重启后端（payload 为空）。
+   */
+  performRestart(payload?: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
 /** 统一错误体（design §4.15：`{ "error": { "code", "message" } }`） */
@@ -3035,6 +3089,13 @@ function validatePersonaEdit(payload: Record<string, unknown>): PersonaEditReque
   return { file, content };
 }
 
+/** 关系本的所有 Web 写路径共用同一份校验；非关系本路径返回 null。 */
+function relationshipBookWriteError(file: string, content: string): string | null {
+  if (!/^RELATIONSHIPS\/[^/]+\.md$/u.test(file)) return null;
+  const check = validateRelationshipBookText(content, file);
+  return check.ok ? null : check.errors.join('；');
+}
+
 interface FileStat {
   bytes: number;
   mtime: string | null;
@@ -3269,7 +3330,7 @@ export function buildReplay(input: {
   skillsRoot?: string | undefined;
   /** 技能索引文本覆盖点（测试注入）；缺省按**当前**技能目录 + 到该步为止的信任事件重建 */
   skillCatalog?: string | null | undefined;
-}): ReplayView {
+}, includePreviousNow = true): ReplayView {
   const stepStart = input.events.find(
     (event) => event.type === 'step/start' && event.data.turn === input.turn && event.data.step === input.step,
   );
@@ -3427,6 +3488,11 @@ export function buildReplay(input: {
   // 于是少了「会话：」「点名：」这类要从事件/配置算出来的字段——重放出来的请求与当时发出去的不是
   // 同一份，复盘就白做（2026-10-02 修；`asks`/`injection` 也随之由同一个函数从事件算出来）。
   const request = deriveRequest({
+    // 新关系本走关系上下文事件 + scope 过滤；旧日志没有 relationshipScope 才回退旧档案注入。
+    ...(stepStart.data.relationshipScope === undefined ? {} : { relationshipScope: stepStart.data.relationshipScope }),
+    frozenUserWakeSeqs: frozenUserWakeSeqsForReplay(
+      eventsBefore, stepStart.seq, wakeEvent === null ? null : userInputSession(wakeEvent),
+    ),
     affectLine: tryAffectLineForReplay(stepStart),
     intimacyLine: tryIntimacyLineForReplay(stepStart),
     affectRules: affectRulesForReplay(stepStart),
@@ -3509,38 +3575,23 @@ export function buildReplay(input: {
         style: persona.style,
         state: persona.state,
         personaHash: persona.personaHash,
-        relationship: relationshipForWake(wakeEvent, replayDataDir),
+        relationship: stepStart.data.relationshipScope === undefined
+          ? relationshipForWake(wakeEvent, replayDataDir)
+          : null,
       },
       tools: [],
       timezone: input.config.timezone,
       dataDir: replayDataDir,
     }),
-    // 用度是"当时那一刻的累计值"：日志里只有这一 step 自己那笔，所以按它给个下界
-    //（此刻层只在告警时才写这一行，重建时给个诚实的近似比给 null 更有用）
-    // 口径与运行期同源（`budgetTokensOf`，非缓存）：**预览里那一行必须与当时她那行逐字一样**，
-    // 而"一样"的前提是两个数在同一个口径上。
-    usage: usage === null ? null : {
-      tokensToday: budgetTokensOf(usage),
-      dailyLimit: null,
-      cacheHitTokens: usage.cacheHitTokens,
-      cacheMissTokens: usage.cacheMissTokens,
-      failStreak: 0,
-      failStreakMax: input.config.budget?.failStreakMax ?? null,
-    },
     // STATE 预算（v32）：预览要显示的此刻层那一行提醒，阈值取**这次预览用的那份配置**——
     // 与 CLI 重建（replay.ts 从 config.json 读）读的是同一个字段，所以"预览里有没有那一行"
     // 与"她当时看不看得见"不会分岔。
     stateBudgetBytes: input.config.persona.stateBudgetBytes,
-    // ⚠ **这里有意不传 `previousNowLayer`**（v66 留下的**已知边界**，如实记在这里）：
-    // 运行期第 ≥2 步的此刻层只发"变了的字段"（见 render.ts 的 renderNowLayer），而这条预览
-    // 路径**每个字段都渲染** ⇒ 第 ≥2 步的预览会比当时多出那几行（第 1 步不受影响：那时也没有
-    // 参照物）。CLI 那条重建路不受影响——它有自己的遍历（`replay.ts` 的 `previousNowLayerFor`，
-    // 与 `rebuildRenderedRequest` 同源）。
-    // 为什么不在这里顺手补上：这一步要"把上一步按同样的装配再渲染一次"，而这一整个函数就是
-    // 那份装配本身（局部变量几十个）⇒ 只能把它整个抽成一个可递归的函数，那是一处**大重构**，
-    // 与"最小锚点替换"相抵。界面是给人看的（界面上那几行多出来不影响她），而 CLI 那条
-    // 逐字节比对的路已经是对的 ⇒ 取舍是"界面这一侧留一条已知边界，不动它的装配"。
-    // 要补的话，做法是现成的：把上面这段装配抽成 `buildPreviewAt(turn, step)`，递归调一次。
+    // 比较上一步的完整字段。只重建相邻一步，缺少记录时按完整视图渲染。
+    previousNowLayer: includePreviousNow && input.step > 1 && input.events.some(event =>
+      event.type === 'step/start' && event.data.turn === input.turn && event.data.step === input.step - 1)
+      ? buildReplay({ ...input, step: input.step - 1 }, false).request.nowLayerFull
+      : null,
   });
 
   const currentConfigHash = configHash(input.config);
@@ -3675,6 +3726,8 @@ class WebServerImpl implements WebServer {
    * `web.*` / `update.*` 同一条纪律：这两格是启动参数，改完要重启进程才接管。
    */
   private market: PluginMarketClient | null = null;
+  private browserWrites: Promise<void> = Promise.resolve();
+  private computerWrites: Promise<void> = Promise.resolve();
   /** 同一拍里多个请求同时撞上市场：只加载/构造一次，别各拿一份索引缓存 */
   private marketLoading: Promise<PluginMarketClient> | null = null;
 
@@ -3978,6 +4031,9 @@ class WebServerImpl implements WebServer {
       }
       this.sendAuthError(res, 401, 'unauthorized', '缺少或无效的会话凭据（可能改过密码或已登出）。请重新登录。');
       return;
+    }
+    if (process.platform === 'linux' && process.env['IRMIA_SYSTEMD_MANAGED'] === '1') {
+      throw new HttpError(409, 'supervised-instance', '此实例由 systemd 管理，请用 systemctl stop irmia-agent 停止。');
     }
     const via = viaLogout
       ? '刚刚注销的那张会话票'
@@ -4637,6 +4693,7 @@ class WebServerImpl implements WebServer {
           const pending = saved.source === 'saved'
             ? diffConfigFields(this.deps.config, saved.config)
             : [];
+          if (this.modelActivationRestartRequired()) pending.push('models.heavy.apiKey', 'models.light.apiKey');
           sendJson(res, 200, {
             ...saved.config,
             $pending: { source: saved.source, restartRequired: pending },
@@ -4772,10 +4829,150 @@ class WebServerImpl implements WebServer {
         case '/api/memory':
           sendJson(res, 200, this.memoryView(url));
           return;
+        case '/api/memory/search': {
+          const query = (url.searchParams.get('q') ?? '').trim();
+          if (query.length === 0 || query.length > MEMORY_SEARCH_MAX_QUERY_CHARS) {
+            throw badRequest('请输入 1–1000 字的记忆查询。');
+          }
+          const search = searchMemory(this.deps.dataDir, query, {
+            limit: 20, includeArchive: url.searchParams.get('archived') === 'true',
+          });
+          sendJson(res, 200, { incomplete: search.incomplete, results: search.results.map(({ entry, match, reference }) => ({
+            path: entry.path, line: match.line, lineHash: match.lineHash, excerpt: match.excerpt,
+            archived: reference?.archived === true,
+          })) });
+          return;
+        }
+        case '/api/memory/history': {
+          const path = url.searchParams.get('path') ?? '';
+          if (!memoryHistoryPath(this.deps.dataDir, path)) throw badRequest('请指定 MEMORIES/ 或 diary/ 下的 Markdown 文件。');
+          sendJson(res, 200, { path, versions: listMemoryRevisions(this.deps.dataDir, path) });
+          return;
+        }
+        case '/api/memory/revision': {
+          const path = url.searchParams.get('path') ?? '';
+          const revision = url.searchParams.get('revision') ?? '';
+          if (!memoryHistoryPath(this.deps.dataDir, path) || !/^[a-f0-9]{64}$/u.test(revision)) throw badRequest('请指定记忆路径及完整版本指纹。');
+          const text = readMemoryRevision(this.deps.dataDir, path, revision);
+          if (text === null) throw notFound('该记忆版本不存在。', 'memory-version-not-found');
+          sendJson(res, 200, { path, revision, historical: true, truncated: text.length > MEMORY_READ_MAX_CHARS,
+            content: text.length > MEMORY_READ_MAX_CHARS
+              ? `${text.slice(0, MEMORY_READ_MAX_CHARS)}\n…[已截断：全文 ${text.length} 字符]` : text });
+          return;
+        }
         // 频道页 · 会话联系人：见过的会话（会话簿）+ 现在给它们起了什么名字
         case '/api/sessions':
           sendJson(res, 200, await this.sessionsView());
           return;
+        case '/api/external-conversations': {
+          const store = this.externalConversations();
+          const fileBooks = new RelationshipBookStore(this.deps.dataDir);
+          const contacts = new Map(Object.entries(this.deps.config.persona.contacts));
+          const aliases = aliasesUnder(this.deps.dataDir);
+          // 预警豁免名单只读/现算一次：列表里每条会话都要用它，逐条读盘没有意义
+          // （读法与会话页 `sessionsView` 同一份）。
+          const warnExemptSids = (() => {
+            try {
+              return new Set(new WarnExemptBook(this.deps.dataDir).snapshot().sessions);
+            } catch {
+              // 名单读不动不该让整张列表打不开：按"谁都不豁免"（预警开着 = 安全的那一侧）
+              return new Set<string>();
+            }
+          })();
+          const sessions = (await store.directory()).map(entry => {
+            const sid = sidOf(entry.channel, entry.kind, entry.chatId);
+            const fileBook = fileBooks.findBySession(sid);
+            return {
+              ...entry,
+              // sid 与 `/api/sessions` 同一口径：统一管理页要按它对齐联系人/别名/豁免名单那几张表
+              sid,
+              name: store.binding(entry.key)?.name ?? resolveNameForSid(sid, contacts, aliases)
+                ?? entry.name ?? entry.chatId,
+              // 两串 id 都给界面：对方（群/人）的平台 id 与会话 key 里那一格同源；
+              // Bot 自己那一串由通道现读（QQ 官方是 openid、OneBot 是 QQ 号），不知道就是空表。
+              peerId: entry.chatId,
+              selfIds: [...new Set(this.deps.channelSelfIds?.(entry.channel) ?? [])],
+              unread: entry.lastIncomingSeq > store.readPosition(entry.key),
+              blocked: store.policy(entry.key).blocked,
+              // 批量管理要的投影字段：sid 用来对齐，identity 判认过人没有，relationshipBook 判
+              // 有没有关系本，warnExempt 用来在列表上直接画豁免开关的状态。
+              warnExempt: warnExemptSids.has(sid),
+              identity: store.binding(entry.key),
+              // 文件化关系本是唯一数据源：会话页的「关系本·有/无」与绑定入口读这一格。
+              relationshipBook: fileBook === null ? null : {
+                file: fileBook.file, target: fileBook.meta.target, kind: fileBook.meta.kind,
+                totalChars: fileBook.totalChars, limit: totalLimitOfKind(fileBook.meta.kind),
+              },
+            };
+          });
+          sendJson(res, 200, { sessions });
+          return;
+        }
+        // 文件化关系本（2026-12-15）：管理页的唯一数据源（含整张原始 Markdown，供编辑与校验）。
+        // 旧 `/api/external-relationships` 事件本接口已随旧注入路径摘除（2026-12-16）。
+        case '/api/relationship-books': {
+          const store = new RelationshipBookStore(this.deps.dataDir);
+          const books = store.books().map((book) => ({
+            file: book.file,
+            kind: book.meta.kind,
+            target: book.meta.target,
+            sessions: book.meta.sessions,
+            identities: book.meta.identities,
+            updated: book.meta.updated,
+            sources: book.meta.sources,
+            fields: book.fields,
+            fieldChars: book.fieldChars,
+            totalChars: book.totalChars,
+            limit: totalLimitOfKind(book.meta.kind),
+            raw: book.raw,
+          }));
+          sendJson(res, 200, { books, errors: store.errors });
+          return;
+        }
+        case '/api/external-conversations/timeline': {
+          const store = this.externalConversations();
+          const key = this.externalConversationKey(url.searchParams.get('key'));
+          const before = this.externalCursor(url.searchParams.get('before'));
+          const after = this.externalCursor(url.searchParams.get('after'), true);
+          if (before !== undefined && after !== undefined) throw badRequest('before 与 after 只能使用一个。');
+          const limit = Math.min(100, this.externalCursor(url.searchParams.get('limit')) ?? 40);
+          sendJson(res, 200, { ...(await store.timeline(key, limit, before, after)),
+            readThrough: store.readPosition(key), coverage: 'local-events' });
+          return;
+        }
+        case '/api/external-conversations/preview': {
+          const store = this.externalConversations();
+          const key = this.externalConversationKey(url.searchParams.get('key'));
+          const seq = this.externalCursor(url.searchParams.get('seq'));
+          const index = this.externalCursor(url.searchParams.get('index'), true);
+          const event = seq === undefined ? null : this.deps.log.get(seq);
+          const attachment = index !== undefined && (event?.type === 'wake/channel' || event?.type === 'channel/message')
+            && externalKeyOf(event.data) === key ? event.data.attachments?.[index] : undefined;
+          const ref = attachment?.url && /^image(?:\/|$)/iu.test(attachment.type)
+            ? { source: 'remote' as const, key: attachment.url, mime: attachment.type } : null;
+          if (url.searchParams.get('format') === 'image') {
+            const image = event?.type === 'speak/sent' && index === 0
+              ? await store.sentImagePreview(this.deps.dataDir, key, event)
+              : ref === null ? null : readAttachmentPreview(this.deps.dataDir, ref);
+            if (image === null) throw notFound('本机没有可用的图片预览。', 'attachment-preview-unavailable');
+            res.writeHead(200, { 'content-type': image.mediaType, 'content-length': image.bytes.length,
+              'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
+            res.end(image.bytes);
+            return;
+          }
+          const preview = ref === null ? null : readAttachmentDataUrl(this.deps.dataDir, ref, 512 * 1024);
+          if (preview === null || preview.length > 700_000) throw notFound('本机没有可用的图片预览。', 'attachment-preview-unavailable');
+          sendJson(res, 200, { preview });
+          return;
+        }
+        case '/api/external-conversations/details': {
+          const store = this.externalConversations();
+          const key = this.externalConversationKey(url.searchParams.get('key'));
+          // 旧事件关系本的 notebook/legacy/sources 字段已摘除（2026-12-16）；关系本统一走文件卡。
+          sendJson(res, 200, { policy: store.policy(key), identity: store.binding(key),
+            identities: store.identities(), audit: await store.audit(key) });
+          return;
+        }
         // 运行情况页 ·「当前上下文构成」看板（2026-10-24）：**最近一次真实请求**的上下文
         // 由哪几段组成、各占多少。数据源是最近一条带 `context` 的 `budget/consumed`
         // （归因事实本来就挂在那条事件上，见 `model/context-audit.ts`）——界面不再自己算。
@@ -4789,6 +4986,15 @@ class WebServerImpl implements WebServer {
           sendJson(res, 200, await this.frameworkNotesView(url));
           return;
         // 插件页 · 工具行为 tab：注册表里的工具清单（三属性徽章的来源）
+        case '/api/official-extensions':
+          sendJson(res, 200, { computer: this.deps.computerExtension?.status() ?? {
+            id: 'computer', config: this.deps.config.tools.computer ?? DEFAULT_COMPUTER_CONFIG,
+            supported: process.platform === 'win32', available: false, running: false, paused: false, tools: [],
+          }, browser: this.deps.browserExtension?.status() ?? {
+            id: 'browser', config: this.deps.config.tools.browser ?? DEFAULT_BROWSER_CONFIG,
+            available: false, running: false, tabs: [], tools: [],
+          } });
+          return;
         case '/api/tools': {
           const registry = this.deps.registry;
           const names = registry?.names() ?? [];
@@ -5023,6 +5229,43 @@ class WebServerImpl implements WebServer {
    * "这个地址存在，但不是这个用法"与"没这个地址"是两件事。
    */
   private async handleProtocolSide(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (['/api/protocol-side/accounts','/api/protocol-side/bind','/api/protocol-side/unbind'].includes(path)) {
+      if (req.method !== 'POST') { sendError(res,405,'method-not-allowed','POST'); return; }
+      const body = await readBody(req,8192);
+      if (!body.ok) { sendError(res,400,body.code,body.message); return; }
+      const input = parseJsonObject(body.text);
+      if (path.endsWith('/accounts')) {
+        const dir = input['dir'] ?? '';
+        if (dir !== '' && !localDir(dir)) throw badRequest('请选择本地协议端目录');
+        const roots = dir ? [dir] : ['neronet','snowluma'].map(name => join(this.deps.config.dataDir,'services',name));
+        const accounts = (await Promise.all(roots.map(discoverQQ))).flat();
+        sendJson(res,200,{accounts});
+        return;
+      }
+      const remove = path.endsWith('/unbind');
+      let binding: Binding;
+      try { binding = parseQQBinding(input); } catch { throw badRequest('请重新选择账号'); }
+      if (!remove) {
+        try { (await connectQQ(binding,{})).close(); }
+        catch { throw badRequest('无法确认账号在线，请重新查找'); }
+      }
+      await this.withConfigDoc(doc => {
+        const onebot = requireObjectKey(requireObjectKey(doc,'channels'),'onebot');
+        if (remove) {
+          const old = onebot['bridge'];
+          if (!isRecord(old) || old['dir'] !== binding.dir || old['uin'] !== binding.uin)
+            throw badRequest('绑定已变化，请刷新');
+          delete onebot['bridge'];
+        } else {
+          delete onebot['managed'];
+          onebot['bridge'] = {...binding};
+        }
+        onebot['enabled'] = !remove;
+        return true;
+      }, 'channels.onebot');
+      sendJson(res,200,{ok:true,restartRequired:true});
+      return;
+    }
     if (path === '/api/protocol-side') {
       if (req.method !== 'GET') {
         throw new HttpError(
@@ -5107,7 +5350,8 @@ class WebServerImpl implements WebServer {
       return;
     }
 
-    const before = (await host.status()).state;
+    const previous = await host.status();
+    const before = previous.state;
     let after: ManagedServiceStatus;
     let changed = false;
     let note: string;
@@ -5129,7 +5373,12 @@ class WebServerImpl implements WebServer {
           note = `当前状态：${PROTOCOL_STATE_TEXT[after.state] ?? after.state}`;
         }
       } else {
-        if (before === 'stopped' || before === 'not-installed') {
+        const externalLinux = process.platform === 'linux'
+          && previous.report.process.running && previous.report.process.managed === 'unmanaged';
+        if (externalLinux) {
+          after = previous;
+          note = '协议端由外部程序启动，请用该程序的停机方式。';
+        } else if (before === 'stopped' || before === 'not-installed') {
           // 已经没在跑就别再去调 stop()：服务层的 stop() 会把状态改写成 "stopped"，
           // 那会把 `not-installed` 这条**给人指路的诊断**（"先去下载"）一起抹掉。
           after = await host.status();
@@ -5212,6 +5461,7 @@ class WebServerImpl implements WebServer {
       const channels = requireObjectKey(doc, 'channels');
       const onebot = requireObjectKey(channels, 'onebot');
       const before = onebot['managed'];
+      if (onebot['bridge']) throw badRequest('请先解除 QQ Bridge 绑定');
       if (before !== undefined && before !== null && !isRecord(before)) {
         throw badRequest('config.json 的 channels.onebot.managed 不是对象：先手工修好它再来改', 'config-shape');
       }
@@ -5484,6 +5734,7 @@ class WebServerImpl implements WebServer {
       const mem = this.deps.config.channels.onebot;
       return {
         enabled: mem.enabled,
+        ...(mem.bridge ? {bridge:mem.bridge} : {}),
         managed: mem.managed === undefined ? null : {
           kind: mem.managed.kind,
           dir: resolveServiceDir(mem.managed.dir, this.deps.config.dataDir),
@@ -5507,6 +5758,10 @@ class WebServerImpl implements WebServer {
     const managedRaw = onebot['managed'];
     if (typeof enabled !== 'boolean') return fromMemory();
     if (managedRaw === undefined || managedRaw === null) {
+      if (onebot['bridge']) {
+        try { return {enabled,managed:null,bridge:parseQQBinding(onebot['bridge']),fromDisk:true}; }
+        catch { return fromMemory(); }
+      }
       return { enabled, managed: null, fromDisk: true };
     }
     if (!isRecord(managedRaw)) return fromMemory();
@@ -5569,6 +5824,7 @@ class WebServerImpl implements WebServer {
     const savedDir = saved.managed?.dir ?? '';
     const savedAutoStart = saved.managed === null ? false : saved.managed.autoStart;
     const restartRequired = saved.enabled !== boot.enabled || savedDir !== bootDir
+      || saved.bridge?.dir !== boot.bridge?.dir || saved.bridge?.uin !== boot.bridge?.uin
       || savedKind !== bootKind || savedAutoStart !== bootAutoStart;
 
     const live = status !== null && status.state === 'ready' ? status.endpoint ?? null : null;
@@ -5696,10 +5952,12 @@ class WebServerImpl implements WebServer {
     const view: Record<string, unknown> = {
       // ① 盘上的配置（人刚保存的就是它）
       configured: saved.managed !== null,
+      ...(saved.bridge ? {bridge:saved.bridge,bridgeConnected:!restartRequired && link?.connected === true && link.selfId === saved.bridge.uin} : {}),
       enabled: saved.enabled,
       kind: savedKind,
       dir: savedDir,
       autoStart: savedAutoStart,
+      oneClickInstallSupported: process.platform === 'win32',
       configSource: saved.fromDisk ? 'disk' : 'memory',
       // ② 运行期
       attached: host !== undefined,
@@ -6383,6 +6641,145 @@ class WebServerImpl implements WebServer {
 
     const now = this.deps.now();
     switch (command) {
+      case 'external-policy':
+      case 'external-read':
+      case 'external-identity': {
+        const store = this.externalConversations();
+        const key = this.externalConversationKey(payload['key']);
+        const address = externalAddress(key)!;
+        let change: import('../log/types.ts').ExternalChange;
+        if (command === 'external-policy') {
+          const values = payload['values'];
+          if (!isRecord(values) || Object.keys(values).length === 0) throw badRequest('请指定要修改的会话设置。');
+          for (const [field, value] of Object.entries(values)) {
+            const valid = field === 'reply' ? value === null || value === 'normal' || value === 'mention' || value === 'record'
+              : ['blocked', 'proactive', 'relationship'].includes(field) && (value === null || typeof value === 'boolean');
+            if (!valid) throw badRequest(`无效的会话设置：${field}`);
+          }
+          const target = payload['adapterDefault'] === true ? `adapter:${address[0]}` : key;
+          if (target !== key && Object.hasOwn(values, 'blocked')) throw badRequest('拉黑只能针对单个会话。');
+          const policyValues: Extract<import('../log/types.ts').ExternalChange, { kind: 'policy' }>['values'] = { ...values };
+          // 拉黑谁做的，决定自动反射的提示里写“主人”还是“IRMIA”；由宿主按入口记，不信客户端自报。
+          if (Object.hasOwn(values, 'blocked')) policyValues.blockedBy = values['blocked'] === true ? 'owner' : null;
+          change = { kind: 'policy', key: target, values: policyValues };
+        } else if (command === 'external-read') {
+          const throughSeq = this.externalCursor(payload['throughSeq'], true);
+          if (throughSeq === undefined || throughSeq > this.deps.log.latestSeq()) throw badRequest('无效的已读位置。');
+          if (throughSeq <= store.readPosition(key)) { sendJson(res, 200, { ok: true, unchanged: true }); return; }
+          change = { kind: 'read', key, throughSeq };
+        } else {
+          if (address[1] !== 'c2c') throw badRequest('个人身份绑定只能从私聊确认。');
+          const latest = (await store.directory()).find(entry => entry.key === key)?.lastIncomingSeq ?? 0;
+          if (latest === 0) {
+            throw badRequest('此账号尚无可核对的入站记录。');
+          }
+          const personId = payload['personId'];
+          const role = payload['role'] ?? 'contact';
+          if (role !== 'contact' && role !== 'trusted' && role !== 'owner') throw badRequest('无效的权限级别。');
+          const name = typeof payload['name'] === 'string' ? payload['name'].trim().slice(0, 80) : '';
+          if (personId === null) change = { kind: 'identity', key, personId: null };
+          else {
+            const existing = store.binding(key);
+            const bound = typeof personId === 'string' ? store.identities().find(item => item.personId === personId)
+              : existing?.personId && existing.name === name ? existing : undefined;
+            if (personId !== undefined && bound === undefined) throw badRequest('要关联的人物不存在。');
+            if (name === '' && bound?.name === undefined) throw badRequest('请填写人物名称。');
+            const evidenceSeq = this.externalCursor(payload['evidenceSeq']) ?? latest;
+            const event = this.deps.log.get(evidenceSeq);
+            if (event === null || (event.type !== 'wake/channel' && event.type !== 'channel/message')
+              || externalKeyOf(event.data) !== key) throw badRequest('确认依据必须来自本会话的入站消息。');
+            change = { kind: 'identity', key, personId: bound?.personId ?? store.newPersonId(),
+              name: bound?.name ?? name, role, evidenceSeq };
+          }
+        }
+        const wasBlocked = change.kind === 'policy' ? store.policy(change.key).blocked : false;
+        const seq = store.change(change);
+        if (command === 'external-policy' && change.kind === 'policy' && change.values.blocked === true && !wasBlocked) {
+          try {
+            await this.deps.urgentNotice?.notifyBlocked({
+              sid: sidOf(address[0], address[1], address[2]), actor: 'owner',
+              channel: address[0], chatType: address[1], chatId: address[2],
+            });
+          } catch { /* 策略已生效；通知失败不阻断命令 */ }
+        }
+        sendJson(res, 200, { ok: true, seq });
+        return;
+      }
+      case 'relationship-book-save': {
+        // 文件化关系本保存（2026-12-15）：schema 硬校验 → 旧内容版本快照 → 原子写 → persona/updated。
+        const file = typeof payload['file'] === 'string' ? payload['file'].trim() : '';
+        if (!/^[^/\\]+\.md$/u.test(file) || file.startsWith('.')) throw badRequest('无效的关系本文件名。');
+        const content = typeof payload['content'] === 'string' ? payload['content'] : '';
+        const normalized = content.replace(/^\uFEFF/u, '').replace(/\r\n/g, '\n');
+        const check = validateRelationshipBookText(normalized, file);
+        if (!check.ok) throw badRequest(`关系本未写入：${check.errors.join('；')}。`);
+        const relDir = join(this.deps.dataDir, 'persona', 'RELATIONSHIPS');
+        const conflicts = relationshipBookConflicts(relDir, file, normalized);
+        if (conflicts.length > 0) throw badRequest(`关系本未写入：${conflicts.join('；')}。`);
+        const target = join(this.deps.dataDir, 'persona', 'RELATIONSHIPS', file);
+        let before = '';
+        try { before = readFileSync(target, 'utf8'); } catch { throw badRequest('关系本文件不存在或读不到（刷新列表后再试）。'); }
+        if (before === normalized) {
+          sendJson(res, 200, { ok: true, file, changed: false, note: '内容与当前一致，未写入' });
+          return;
+        }
+        await writePersonaVersion(this.deps.dataDir, `RELATIONSHIPS/${file}`, before);
+        writeFileAtomicSync(target, normalized);
+        const diffHash = sha256Hex(normalized);
+        const event = this.appendSync('persona/updated', { file: `RELATIONSHIPS/${file}`, diffHash, by: 'human' }, 'internal');
+        this.deps.onPersonaUpdated?.();
+        sendJson(res, 200, {
+          ok: true, changed: true, file, seq: event.seq, diffHash,
+          kind: check.book!.meta.kind, totalChars: check.totalChars,
+          limit: totalLimitOfKind(check.book!.meta.kind),
+          bytes: Buffer.byteLength(normalized, 'utf8'),
+        });
+        return;
+      }
+      case 'relationship-book-bind': {
+        const key = this.externalConversationKey(payload['key']);
+        const file = typeof payload['file'] === 'string' ? payload['file'].trim() : '';
+        if (!/^[^/\\]+\.md$/u.test(file) || file.startsWith('.')) throw badRequest('无效的关系本文件名。');
+        const store = this.externalConversations();
+        const entry = (await store.directory()).find(item => item.key === key);
+        if (entry === undefined) throw badRequest('找不到这个会话（刷新后再试）。');
+        const sid = sidOf(entry.channel, entry.kind, entry.chatId);
+        const last = entry.lastIncomingSeq > 0 ? this.deps.log.get(entry.lastIncomingSeq) : null;
+        const person = last !== null
+          && (last.type === 'wake/channel' || last.type === 'channel/message')
+          && externalKeyOf(last.data) === key ? last.data.person : entry.chatId;
+        const conversationKind = entry.kind === 'c2c' ? 'c2c' : 'group';
+        const identity = conversationKind === 'c2c' ? identityOf(entry.channel, person) : undefined;
+        const books = new RelationshipBookStore(this.deps.dataDir);
+        const result = books.bindConversation({
+          sid, ...(identity === undefined ? {} : { identity }), targetFile: file, conversationKind,
+        });
+        if (!result.ok) throw badRequest(result.message);
+        let seq: number | null = null;
+        for (const changed of result.changedFiles ?? []) {
+          const event = this.appendSync('persona/updated', {
+            file: `RELATIONSHIPS/${changed.file}`, diffHash: changed.diffHash, by: 'human',
+          }, 'internal');
+          if (seq === null) seq = event.seq;
+        }
+        this.deps.onPersonaUpdated?.();
+        sendJson(res, 200, {
+          ok: true, message: result.message, file: file,
+          ...(seq === null ? {} : { seq }),
+          movedFrom: result.movedFrom ?? [], removedFiles: result.removedFiles ?? [],
+        });
+        return;
+      }
+      case 'external-delete': {
+        // 删除会话 = 写一条 `deleted` 墓碑（**原始事件日志一条不删**）：投影从此不再露出旧行，
+        // 删除之后的新入站（seq 更大）会重新建目录。校验与其他 external-* 同一条路：
+        // key 必须是 `externalAddress` 能解析的会话标识（外部数据不可信，别拿它拼东西）。
+        // 拉黑是另一条语义（external-policy 的 blocked），两者不混用。
+        const store = this.externalConversations();
+        const key = this.externalConversationKey(payload['key']);
+        sendJson(res, 200, { ok: true, seq: store.change({ kind: 'deleted', key }) });
+        return;
+      }
       case 'plugin-install':
       case 'plugin-confirm':
       case 'plugin-enable':
@@ -6906,6 +7303,8 @@ class WebServerImpl implements WebServer {
             + '提案可能在你审阅期间被改写，请重新看一眼',
           );
         }
+        const relError = relationshipBookWriteError(safe, proposal.content);
+        if (relError !== null) throw badRequest(`关系本未写入：${relError}。`);
         writeFileAtomicSync(target, proposal.content);
         try {
           unlinkSync(proposalPath);
@@ -6995,383 +7394,7 @@ class WebServerImpl implements WebServer {
         return;
       }
       case 'restart': {
-        // 运行情况页那颗按钮（原来这里是"立即唤醒"，用户 2026-10-04 说那个没用了，改成重启）。
-        //
-        // ── **排他：同一时刻只允许一个拉起器在飞**（2026-10-11 加，判据只此一处）────────
-        //
-        // 为什么要有它（`docs/gui-guard.md` §5.2 成因 ②）：`restart-chain.ts` 的
-        // `chooseRestartPath` 只保证"**一次**请求内部"三条路互斥；**两次**请求（连点两下 /
-        // 两个界面窗口各点一下）会各自拉一个拉起器 ⇒ 两个拉起器各等旧实例退出、各拉一个新后端。
-        // 单实例锁挡得住第二个（它会 `LockHeldError` 退出），但那是**兜底**、不是"不许发生"。
-        //
-        // 判据是 `this.restartInFlightUntil` 那一处；解除的两条路都是证据：
-        //   ① 上一次拉起器已经写了 `[结束]`（`traceFinishedSince`）⇒ 它干完了，当场放行；
-        //   ② 连 `[回执]` 都没读到 ⇒ 它根本没跑起来（下面那段会把窗口一并解除）。
-        // 两条都不成立就按窗口上限拒绝，**宁可不拉**（与两条脚本的 `old-not-gone` 同一条纪律）。
-        const restartNowMs = now.getTime();
-        if (this.restartInFlightUntil > restartNowMs) {
-          const finished = this.restartInFlightTraceSize >= 0
-            && traceFinishedSince(join(this.deps.dataDir, 'restart-trace.log'), this.restartInFlightTraceSize);
-          if (!finished) {
-            const leftSeconds = Math.max(1, Math.ceil((this.restartInFlightUntil - restartNowMs) / 1000));
-            this.write(`[重启] 拒绝：已经有一个重启在进行中（守卫窗口还剩约 ${leftSeconds} 秒）——`
-              + '同一时刻只允许一个拉起器：两次请求会各拉一个后端，两个一起跑会把同一份事件日志写脏');
-            this.appendSync(
-              'config/changed',
-              {
-                fields: ['restart'], configHash: 'restart-rejected-in-flight',
-                leftSeconds, restartInFlightUntil: this.restartInFlightUntil,
-              },
-              'internal',
-            );
-            throw new HttpError(409, 'restart-in-flight',
-              `已经在重启了（上一次重启还在进行中，守卫窗口还剩约 ${leftSeconds} 秒）：`
-              + '这一次不再拉起第二个——两个拉起器会各拉一个后端，而同一时刻只允许一个后端。'
-              + '等它结束再点一次（它干完没有，看 data\\restart-trace.log 里那条 [结束]）。');
-          }
-          // 证据说它干完了：解除排他，这一次照常往下走
-          this.restartInFlightUntil = 0;
-          this.restartInFlightTraceSize = -1;
-        }
-        //
-        // 四条纪律：
-        //   • **延迟到"这次回执已经能说清楚"之后才动手**：让 HTTP 回执先发出去，界面不至于
-        //     拿到一个断掉的连接（过去写死两秒，而回执要等脚本把新实例的 pid 写出来——
-        //     两秒不够，于是界面拿到的是一个断掉的连接 + 一句"重启没能确认"）。
-        //     现在的延迟由 `IRMIA_RESTART_DELAY_MS` 给（默认 = 确认窗口 + 4 秒余量）；
-        //   • 用 WMI 起**分离**的 `cmd /c` → pwsh 去跑 tools/restart-agent.ps1——本进程不能
-        //     自己重启自己，而那条脚本里写着"只杀主进程、不碰 SnowLuma"（协议端登录态杀了
-        //     要人重登）。**必须是 `cmd /c` 那一层**：直接建 pwsh 时 `Win32_Process.Create`
-        //     返回 0 而脚本一个字都不执行（2026-10-07 的现场，见 `restartCommandLine`）；
-        //   • 界面路径由调用方给（`guiExe`）：脚本不该猜界面装在哪。**给了路径就必须留痕**
-        //     （见下面那段"留痕"注释：用户 2026-10-05 说按了按钮"没有任何日志痕迹，
-        //     无法判断请求有没有带界面路径"）；
-        //   • 路径在盘上不存在时**当场拒绝**，绝不悄悄降级成"只重启后端"——
-        //     界面按契约带上路径，就是要求连界面一起重启；做不到要说出来
-        //     （用户 2026-10-05：「所谓的'重启前后端'也没有重启前端」）。
-        const guiRaw = payload['guiExe'];
-        const guiExe = typeof guiRaw === 'string' ? guiRaw.trim() : '';
-        const guiExeExists = guiExe !== '' && existsSync(guiExe);
-        if (guiExe !== '' && !guiExeExists) {
-          this.appendSync(
-            'config/changed',
-            {
-              fields: ['restart'], configHash: 'restart-rejected-bad-gui-exe',
-              guiExe, guiExeExists: false,
-            },
-            'internal',
-          );
-          this.write(`[重启] 拒绝：请求带了 guiExe=${guiExe}，但盘上没有这个文件——`
-            + '界面按契约带路径就是要求连界面一起重启，做不到就不装作做到了。一个进程都没动');
-          throw badRequest(
-            `重启请求带了界面路径，但那个文件不存在：${guiExe}。`
-            + '没有重启任何东西（宁可什么都不做，也不把"只重启了后端"说成"重启了前后端"）。',
-            'restart-bad-gui-exe',
-          );
-        }
-        const repo = dirname(this.configPath);
-        // ── 走哪一条：`restart-chain.ts` 的优先级链（**唯一一处判据**）────────────────
-        //
-        // 用户 2026-10-07 报的「beta5 内测包重启不了」就出在这一行上：过去这里写死
-        // `join(repo, 'tools', 'restart-agent.ps1')`，而**装出来的那份根本没有 `tools\`**
-        // ——于是重启必然失败（隔离复现的 pwsh 原话见 `restart-chain.ts` 的文件头）。
-        // 现在按"仓库脚本 → 随包脚本 → 自重启"三级挑，**装出来的那份不依赖仓库里才有的东西**。
-        const choice = chooseRestartPath(repo, { fileExists: existsSync });
-        const selfRestart = choice.path === 'self-restart';
-        // 留痕文件：**脚本与这里约定同一个路径**（`<dataDir>/restart-trace.log`）。
-        // 为什么由服务端显式传：脚本的默认值只能靠 `-Repo` 推，而 `-Repo` 本身也是别人给的；
-        // 两处各推一次就会出现"服务端读 A、脚本写 B"的分岔，而这条留痕的全部意义就是"能对上"。
-        const traceLog = join(this.deps.dataDir, 'restart-trace.log');
-        const traceLogAt = existsSync(traceLog) ? statSync(traceLog).size : -1;
-        // **只重启界面**（`guiOnly: true`）：一个后端进程都不动。
-        // 用户 2026-10-07 的第 ③ 条要求是"不许出现没有任何消费者的死路"，而这里还有一层
-        // 更要紧的理由：让一个**正在服务这次请求**的后端"重启自己"，响应必然断在半路，
-        // 界面就只剩"没反馈"可看。这条分支把那种形状留成一个**明路**：界面单独重开，
-        // 后端照旧服务（连接不断、这次响应一定送达），重启的仍然是真的重启。
-        const guiOnly = payload['guiOnly'] === true;
-        // 请求发起前 lock.json 里的 pid：判"她是不是真的换了个人"的基线（0 = 本来没在跑）。
-        const previousBackendPid = ((): number => {
-          try {
-            const lock = JSON.parse(readFileSync(join(this.deps.dataDir, 'lock.json'), 'utf8')) as { pid?: unknown };
-            return typeof lock.pid === 'number' ? lock.pid : 0;
-          } catch {
-            return 0;
-          }
-        })();
-        // 每个参数各自加引号（路径带空格时也必须是一个参数）。`"pwsh" -File "a b.ps1" -GuiExe "c d.exe"`
-        // 在 PowerShell 里逐字对应四条参数，不会把路径拆成两截。
-        //
-        // 为什么不用 `--%`（逐字传参、听起来更稳）：实测它在**带引号的 `-File` 路径**上反而被
-        // 当成字面量（`Processing -File '"…"' failed: Illegal characters in path`），
-        // 而重启这条路上任何一点不确定都不该引入。逐参数引号这条路已经在本机验过
-        // （见 _research/probe-restart-chain.ps1：`-GuiExe` 那一段完整送达）。
-        const q = (value: string): string => `"${value}"`;
-        // 脚本自己（cmd 那一层）的 stdout/stderr 落点：过去随 WMI 进程一起消失，
-        // 于是"脚本报了错"这件事在留痕之外完全看不见（失败无声的另一半）。
-        // 与 -TraceLog 同一个约定：路径由服务端给，脚本不猜。
-        const scriptLog = join(this.deps.dataDir, 'restart-script.log');
-        // **延迟多久才动手**：这次请求的响应必须先回到界面，否则界面拿到的是一个断掉的连接，
-        // 人看到的就是"点了没反馈"。而响应的内容里要带上"脚本有没有起来 / 后端有没有换 pid"
-        // ——那要等脚本跑起来、等新实例把自己的 lock 写出来，所以等待窗口比过去（400ms）长。
-        // 于是延迟必须**盖过那个窗口**：窗口多少，这里就等多少，再加一段余量给"响应真的送达"。
-        // （两端都能用环境变量调：IRMIA_RESTART_CONFIRM_MS / IRMIA_RESTART_DELAY_MS。）
-        const delaySeconds = ((): number => {
-          const raw = Number(process.env['IRMIA_RESTART_DELAY_MS'] ?? '');
-          if (Number.isFinite(raw) && raw > 0) return Math.round(raw / 1000);
-          return Math.ceil(RESTART_RECEIPT_WAIT_MS / 1000) + 4;
-        })();
-        // **绝对路径的入口**：她起不来的一半原因曾经是"相对路径 + 指望工作目录"。
-        // 本机实测（2026-10-07）：`Win32_Process.Create` 出来的进程里，`cmd /c cd` 回显的
-        // 是传进去的那个目录，而 `node dist/main.js` 就是找不到文件、悄无声息退出——
-        // 症状与"按钮点了什么都没发生"一模一样。凡是能被绝对化的路径全部绝对化。
-        const nodeEntry = backendEntry(repo);
-        // 探回环地址：服务端可能只听 `0.0.0.0` / `::`（那时这两个不是能直接连的地址）。
-        // 与 `tools\restart-agent.ps1` 里那段同一个口径（同一件事不写两份判据）。
-        const host = this.host === '0.0.0.0' || this.host === '::' ? '127.0.0.1' : this.host;
-        const scriptArgv: string[] = [
-          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', q(choice.file),
-          '-Repo', q(repo),
-          '-NodeEntry', q(nodeEntry),
-          ...(guiExe === '' ? [] : ['-GuiExe', q(guiExe)]),
-          ...(guiOnly ? ['-GuiOnly'] : []),
-          '-TraceLog', q(traceLog),
-          '-ScriptLog', q(scriptLog),
-          '-DelaySeconds', String(delaySeconds),
-        ];
-        // 随包脚本多收三条：它要自己探端口（`-Port`/`-ProbeHost`）与新实例输出的落点（`-OutLog`）。
-        // **不把这些塞给仓库脚本**：`tools\restart-agent.ps1` 没有这三个参数，
-        // 多送一个就会以"找不到参数"直接失败——开发机这条路上不许有任何行为变化。
-        //
-        // 参数名是 `-ProbeHost` 而不是 `-Host`：`$Host` 是 PowerShell 的**只读自动变量**，
-        // 参数名撞上它时脚本在**参数绑定阶段**就退出（正文一个字都不执行，症状与"脚本没起来"
-        // 一模一样）——2026-10-08 的隔离端到端就是这么抓到它的。
-        if (choice.path === 'packaged-script') {
-          scriptArgv.push('-Port', String(this.portWanted));
-          scriptArgv.push('-ProbeHost', q(host));
-          scriptArgv.push('-OutLog', q(join(this.deps.dataDir, 'restart-backend.log')));
-        }
-        // 谁来跑这个脚本：`resolveRestartShell` 按"显式指定 → PATH → 标准安装目录 → 系统自带"
-        // 四级探测（见 `runtime/restart-shell.ts` 的文件头）。
-        //
-        // 这里过去写死的是一条本机私事：`existsSync('C:\\path\\to\\pwsh.exe') ? … : 'powershell.exe'`。
-        // 它在开发机上永远命中、在任何别人机器上永远不命中——而"WMI 建进程的环境里没有 PATH"
-        // 这件事要求我们**给出一个真的存在的绝对路径**，不能靠猜；探测失败时用
-        // `powershell.exe`（在 System32 里，WMI 环境也找得到；脚本按 5.1 兼容写，兜底是安全的）。
-        //
-        // `self-restart` 这一条**不用 shell**：它拉起的是 `runtime\node\node.exe` 跑框架自己的
-        // 拉起器（`dist\runtime\restart-worker.js`）——于是"没有 pwsh / 没有脚本"的机器上
-        // 这条路照样成立（这正是它存在的理由），而 `cmd.exe /s /c "…"` 那一层照旧不变。
-        const workerLog = join(this.deps.dataDir, 'restart-worker.log');
-        let command: string;
-        if (selfRestart) {
-          // 拉起器是随 dist 装配的框架产物：**没有它就不能假装自重启能用**（如实拒绝，见下）。
-          if (!existsSync(choice.file)) {
-            this.appendSync(
-              'config/changed',
-              {
-                fields: ['restart'], configHash: 'restart-self-worker-missing',
-                guiExe, guiExeExists, path: choice.path, worker: choice.file,
-              },
-              'internal',
-            );
-            this.write(`[重启] 拒绝：两条脚本都不在（${choice.why}），而自重启的拉起器也没装进来`
-              + `（${choice.file}）——一个进程都没动`);
-            throw badRequest(
-              `这份安装里既没有仓库脚本（tools\\restart-agent.ps1）也没有随包脚本（restart.ps1），`
-              + `而自重启的拉起器也不在：${choice.file}。没有重启任何东西`
-              + '（这份 dist\\ 不是本版编出来的：拉起器随 dist\\ 一起装配）。',
-              'restart-self-worker-missing',
-            );
-          }
-          const nodeExe = existsSync(join(repo, BUNDLED_NODE_REL))
-            ? join(repo, BUNDLED_NODE_REL)
-            : process.execPath;
-          // **发起**这一行先落进留痕（它不是 `[回执]`：回执只能由真的跑起来的那一方写，
-          // 所以这一行故意不含 `[回执]`——否则"拉起器到底起没起来"就再也证明不了了）。
-          try {
-            appendFileSync(traceLog, restartTraceLine('发起',
-              `路径=${choice.path} · 由服务端发起 pid=${process.pid} · 拉起器=${choice.file}`
-              + ` · 出口=${nodeEntry} · node=${nodeExe}`), 'utf8');
-          } catch {
-            // 留痕写不下去不算错（重启本身比留痕重要）
-          }
-          const workerArgv: string[] = [
-            q(choice.file),
-            '--old-pid', [process.pid, previousBackendPid]
-              .filter((pid, index, all) => pid > 0 && all.indexOf(pid) === index).join(','),
-            '--root', q(repo),
-            '--node', q(nodeExe),
-            '--entry', q(nodeEntry),
-            '--trace', q(traceLog),
-            '--out', q(join(this.deps.dataDir, 'restart-backend.log')),
-            '--data-dir', q(this.deps.dataDir),
-            '--host', q(host),
-            '--port', String(this.portWanted),
-            ...(guiExe === '' ? [] : ['--gui-exe', q(guiExe)]),
-            ...(guiOnly ? ['--gui-only'] : []),
-            '--wait-ms', String(RESTART_RECEIPT_WAIT_MS * 4),
-            // 等"就绪"的窗口（不是等"端口能连"）：180 秒，见 RESTART_PORT_WAIT_MS 的注释
-            '--port-wait-ms', String(RESTART_PORT_WAIT_MS),
-          ];
-          command = restartCommandLine({ shellExe: nodeExe, argv: workerArgv, scriptLog: workerLog });
-        } else {
-          const shellExe = resolveRestartShell({ env: process.env, fileExists: existsSync });
-          command = restartCommandLine({ shellExe, argv: scriptArgv, scriptLog });
-        }
-        const wmi = `$si = ([wmiclass]'Win32_ProcessStartup').CreateInstance(); $si.ShowWindow = 0; `
-          + `$c = ([wmiclass]'Win32_Process').Create('${command.replace(/'/gu, "''")}', '${repo.replace(/'/gu, "''")}', $si); exit $c.ReturnValue`;
-        // ── 留痕（2026-10-05 加，用户报"按钮那条路没有任何日志痕迹"）──
-        //
-        // 按下按钮之后能查到的只有一条 `config/changed{fields:['restart']}`，而它的 hash 是
-        // 时间戳——**看不出这次请求有没有带界面路径**。于是"界面到底有没有被重启"在事后
-        // 完全无法证伪：脚本的 stdout 随 WMI 进程消失（WMI 建的进程不带控制台），
-        // 事件里也没有这个字段。
-        //
-        // 现在把四件事写下来（两处，同一份内容）：① `guiExe` 的**值**与它在盘上存不存在；
-        // ② WMI 实际要执行的**完整命令行**；③ spawn 的结果（WMI 返回码 + stderr）；
-        // ④ **脚本有没有真的跑起来**——由脚本自己写的那行 `[回执]` 判定。
-        // 一处进事件日志（可查询、可回放），一处进服务端 stdout（本机 console 日志）。
-        const trace = (): string => `路径=${choice.path}（${choice.why}）`
-          + ` · guiExe=${guiExe === '' ? '（空：只重启后端）' : guiExe}`
-          + ` · 盘上存在=${guiExeExists} · 命令行=${command}`;
-        // **不收 `encoding:'utf8'`**（2026-10-18）：WMI 失败时的中文诊断是 GBK 字节，
-        // 而 `created.stderr` 会被写进事件与服务端日志（人要看的就是那句话）。
-        const created = spawnSync('powershell.exe', ['-NoProfile', '-Command', wmi], {});
-        const createdStderr = created.stderr === null ? '' : decodeText(created.stderr).text;
-        const createdDetail = `status=${created.status === null ? '未知' : created.status}`
-          + ` stderr=${createdStderr.trim()}`;
-        if (created.status !== 0) {
-          this.write(`[重启] 启动失败：${trace()} · ${createdDetail}`);
-          this.appendSync(
-            'config/changed',
-            {
-              fields: ['restart'], configHash: 'restart-failed',
-              guiExe, guiExeExists, command, path: choice.path, wmiStatus: created.status,
-              wmiError: createdStderr.trim(), reason: RESTART_FAILURE_REASONS.wmiFailed,
-            },
-            'internal',
-          );
-          throw badRequest(
-            `重启没能启动（${choice.path}：WMI 返回码 ${created.status === null ? '未知' : created.status}）：`
-            + `${createdStderr.trim()}`,
-            'restart-failed',
-          );
-        }
-        // 拉起器**已经发出**了：从这里开始算"重启进行中"（解除的唯一凭据是它写的 `[结束]`）。
-        // 基线用**动手之前**那个大小（`traceLogAt`）——上一轮留下的 `[结束]` 不算这一轮的。
-        this.restartInFlightUntil = now.getTime() + RESTART_IN_FLIGHT_MS;
-        this.restartInFlightTraceSize = traceLogAt;
-        // **回执判定**：WMI 返回码 0 **不等于脚本跑起来了**。
-        //
-        // 本仓实测（_research/probe-restart-chain.ps1 + 2026-10-07 的复现）：
-        // `Win32_Process.Create` 对一个随后什么都没做的命令**照样返回 0**——
-        // 2026-10-07 的现场就是这条：返回码 0、pid 也有，而 `data/restart-trace.log`
-        // 一条新行都没有、`data/lock.json` 里的 pid 从头到尾没变（后端根本没被重启）。
-        // 直接送 `"…pwsh.exe" -File …` 必失败、套 `cmd.exe /c "…"` 才真的跑起来
-        // （见 `restartCommandLine` 的文件头）。
-        //
-        // 所以这里多问一句**链条自己**：脚本/拉起器第一件事写 `[回执]`，后端换了 pid 时写 `[实例]`，
-        // 收尾写 `[结束]`（带真 pid、端口那一档、**走的哪条路径**与失败是哪一环）。读到哪一行就说到哪一步——
-        // **三态不许互相冒充**（用户 2026-10-07：「不许用'猜'的确认」）。
-        //
-        // 等哪一行按路径分：
-        //   · 脚本那两条（repo-script / packaged-script）：`[实例]`（后端换了 pid，几秒内必到）
-        //     或 `[结束]`（收尾那行），谁先到算谁；
-        //   · self-restart：只等拉起器的 `[回执]`——它**必然**比新实例先出现（新实例要等旧实例退出），
-        //     所以这一档的响应说的是"已发出、结局未确认"，而 `[实例]`/`[结束]` 由拉起器在
-        //     服务端退出之后写进同一份留痕（那时没有 HTTP 连接可用了，但**证据还在盘上**）。
-        // 等不到就如实说"结局还没确认"（或"没能执行"），而不是编一个"成功"。
-        const { parsed, confirm } = confirmRestart({
-          traceLog, sizeBefore: traceLogAt, guiOnly,
-          previousBackendPid,
-          // 探回环地址：服务端可能只听 `0.0.0.0` / `::`（那时这两个不是能直接连的地址）。
-          // 与 `tools/restart-agent.ps1` 里那段同一个口径（同一件事不写两份判据）。
-          host,
-          port: this.portWanted,
-          dataDir: this.deps.dataDir,
-          markers: selfRestart ? ['[回执]'] : ['[实例]', '[结束]'],
-          // self-restart 时探到的"端口有人在服务"是**旧实例（本进程）自己**——
-          // 把它算成"新实例已就绪"就是编事实，所以这一档不探（结论只能来自拉起器的 `[结束]`）。
-          probePort: !selfRestart,
-        });
-        const scriptStarted = confirm.scriptStarted;
-        // 证据到了就**当场解除排他**（别让人白等窗口）：读到了 `[结束]`（链条干完了），
-        // 或者连 `[回执]` 都没读到（拉起器根本没跑起来 ⇒ 没有东西在飞）。
-        // 两样都没有 ⇒ 它还在干活，窗口留着（下一次请求会被拒，人话是"已经在重启了"）。
-        if (parsed.ok !== null || !scriptStarted) {
-          this.restartInFlightUntil = 0;
-          this.restartInFlightTraceSize = -1;
-        }
-        // 真实新 pid：脚本那行 `[实例]`/`[结束]` 是首选；还没有时退到 `data/lock.json`
-        // ——它是她启动后自己写的 {pid, startedAt, heartbeatAt}，比任何"壳的 pid"都真。
-        const backendPid = confirm.backendPid;
-        const outcome = {
-          gui: guiExe !== '', scriptStarted,
-          ok: confirm.ok, backendPid, port: confirm.port,
-          reason: parsed.reason, path: choice.path,
-        };
-        const note = restartNote(outcome);
-        const chainName = selfRestart ? '拉起器' : '脚本';
-        const receiptText = scriptStarted ? '已确认' : `**没读到**（${chainName}没起来）`;
-        const reasonText = parsed.reason === '' ? '' : ` · 坏在=${parsed.reason}`;
-        this.write(`[重启] 已发出：${trace()} · ${createdDetail}`
-          + ` · 链条回执=${receiptText}`
-          + ` · 真 pid=${backendPid === 0 ? '未读到' : backendPid} · 端口=${confirm.port}`
-          + ` · 结尾=${parsed.ok === null ? '未读到' : String(parsed.ok)}`
-          + `${reasonText}（${traceLog}）`);
-        const event = this.appendSync(
-          'config/changed',
-          {
-            fields: ['restart'], configHash: sha256Hex(String(this.deps.now().getTime())).slice(0, 16),
-            // 这几个字段是这次留下的痕：事后要能回答"这次到底带没带界面路径、带了什么、
-            // 脚本会收到什么、脚本有没有起来、真 pid 是多少、端口那一档"。
-            // 老字段一个不动（`fields` 仍是 `['restart']`），只多几列。
-            guiExe, guiExeExists, command, traceLog, scriptStarted,
-            backendPid, port: confirm.port, scriptOk: parsed.ok, note,
-            // 2026-10-07 加：**这次走的是哪一条**（repo-script / packaged-script / self-restart）。
-            // 三条路径的失败症状长得一样（后端没换 pid），而"它当时想走哪条"是事后第一个要回答的
-            // 问题——不写，就只能靠现场复现（beta.5 那颗按钮就是这么过来的）。
-            restartPath: choice.path, restartFile: choice.file, restartWhy: choice.why,
-            ...(parsed.reason === '' ? {} : { restartReason: parsed.reason }),
-          },
-          'internal',
-        );
-        // ── self-restart 的收尾：**这个进程现在要优雅退出了** ──────────────────────
-        //
-        // 三条路径里只有这一条要"旧实例自己让位"：新实例（由拉起器拉起）等的是**本进程消失**
-        // （单实例锁与监听端口都只允许一个用户），所以这里必须走**既有退出路径**——
-        // 落事件 → `session/end` → 收尾 → **让锁释放**，而不是 `process.exit()` 把锁留在盘上。
-        //
-        // 延迟与脚本那两条同一个口径（`IRMIA_RESTART_DELAY_MS`）：这次 HTTP 响应必须先回到界面，
-        // 否则界面拿到的是一个断掉的连接，人看到的就是"点了没反馈"。
-        // 定时器 `unref()`：它不该成为进程继续活着的理由（那正是"锁不释放"的形状）。
-        if (selfRestart) {
-          const timer = setTimeout(() => {
-            this.requestGracefulRestartExit(choice.path);
-          }, Math.max(1, delaySeconds) * 1000);
-          timer.unref();
-        }
-        sendJson(res, 200, {
-          ok: true,
-          seq: event.seq,
-          type: event.type,
-          // 界面按这两个字段决定 toast 说什么（`gui:false` 时**不许**说"连界面一起重启了"）
-          gui: guiExe !== '',
-          guiExe,
-          // `scriptStarted` 也下发给界面：读到 `false` 时界面说的那句是"**重启未能执行**"
-          // （链条根本没跑起来 ⇒ 后端没有被重启），而不是"正在重启"。
-          scriptStarted,
-          // 三态证据一起下发：真 pid、端口那一档、脚本结尾那行的 ok。界面据此说
-          // "成功（真实新 pid …· 端口已就绪）" / "失败（为什么）" / "已发出但结局未确认"。
-          backendPid,
-          port: confirm.port,
-          scriptOk: confirm.ok,
-          // 走的哪一条 + 坏在哪一环（界面要能把它显示出来；不写下来就只能靠现场复现）
-          path: choice.path,
-          ...(parsed.reason === '' ? {} : { reason: parsed.reason }),
-          traceLog,
-          note,
-        });
+        sendJson(res, 200, await this.performRestart(payload));
         return;
       }
       case 'set-group-scene': {
@@ -7543,6 +7566,88 @@ class WebServerImpl implements WebServer {
         });
         return;
       }
+      case 'browser-configure': {
+        const extension = this.deps.browserExtension;
+        if (!extension) throw badRequest('本进程未装配浏览器拓展。', 'browser-unavailable');
+        const allowed = ['enabled', 'executablePath', 'headless', 'idleTimeoutMin'];
+        if (Object.keys(payload).some(key => !allowed.includes(key))) throw badRequest('浏览器配置含有未知字段。');
+        if (typeof payload.enabled !== 'boolean' || typeof payload.headless !== 'boolean'
+          || typeof payload.executablePath !== 'string' || !Number.isInteger(payload.idleTimeoutMin)
+          || Number(payload.idleTimeoutMin) < 1 || Number(payload.idleTimeoutMin) > 60) {
+          throw badRequest('请提供 enabled、headless、executablePath 和 1 到 60 分钟的 idleTimeoutMin。');
+        }
+        const next = { enabled: payload.enabled, headless: payload.headless,
+          executablePath: payload.executablePath.trim(), idleTimeoutMin: Number(payload.idleTimeoutMin) };
+        if (next.executablePath) {
+          let valid = false;
+          try { valid = isAbsolute(next.executablePath) && statSync(next.executablePath).isFile(); } catch { /* Report validation failure below. */ }
+          if (!valid) throw badRequest('浏览器路径必须指向现有的可执行文件。', 'browser-executable-invalid');
+        }
+        const apply = this.browserWrites.then(async () => {
+          await this.withConfigDoc(doc => {
+            const tools = isRecord(doc.tools) ? doc.tools as JsonObject : {};
+            tools.browser = next;
+            doc.tools = tools;
+            return next;
+          }, 'tools.browser', reloaded => {
+            const saved = reloaded.tools.browser;
+            return saved?.enabled === next.enabled && saved.executablePath === next.executablePath
+              && saved.headless === next.headless && saved.idleTimeoutMin === next.idleTimeoutMin
+              ? null : '浏览器配置回读不一致，已回滚。';
+          });
+          await extension.configure(next, () => [...new Set([
+            ...(this.deps.registry?.disabledNames() ?? []),
+            ...this.deps.config.tools.disabled.filter(name => (BROWSER_TOOL_NAMES as readonly string[]).includes(name)),
+          ])]);
+          this.deps.config.tools.browser = next;
+        });
+        this.browserWrites = apply.catch(() => undefined);
+        await apply;
+        sendJson(res, 200, { ok: true, restartRequired: false, browser: extension.status() });
+        return;
+      }
+      case 'browser-close':
+        await this.deps.browserExtension?.close();
+        sendJson(res, 200, { ok: true });
+        return;
+      case 'computer-configure': {
+        const extension = this.deps.computerExtension;
+        if (!extension) throw badRequest('本进程未装配计算机操作拓展。', 'computer-unavailable');
+        const allowed = ['enabled', 'pythonPath', 'idleTimeoutMin', 'maxImageSize', 'settleMs'];
+        if (Object.keys(payload).some(key => !allowed.includes(key))) throw badRequest('计算机操作配置含未知字段。');
+        if (typeof payload.enabled !== 'boolean' || typeof payload.pythonPath !== 'string'
+          || !Number.isInteger(payload.idleTimeoutMin) || Number(payload.idleTimeoutMin) < 1 || Number(payload.idleTimeoutMin) > 60
+          || !Number.isInteger(payload.maxImageSize) || Number(payload.maxImageSize) < 512 || Number(payload.maxImageSize) > 2048
+          || !Number.isInteger(payload.settleMs) || Number(payload.settleMs) < 0 || Number(payload.settleMs) > 2000) throw badRequest('计算机操作配置的字段类型或范围不正确。');
+        const next = { enabled: payload.enabled, pythonPath: payload.pythonPath.trim(), idleTimeoutMin: Number(payload.idleTimeoutMin),
+          maxImageSize: Number(payload.maxImageSize), settleMs: Number(payload.settleMs) };
+        if (next.enabled && next.pythonPath) {
+          let valid = false;
+          try { valid = isAbsolute(next.pythonPath) && statSync(next.pythonPath).isFile(); } catch { /* Checked below. */ }
+          if (!valid) throw badRequest('运行程序路径必须指向现有文件。', 'computer-python-invalid');
+        }
+        const apply = this.computerWrites.then(async () => {
+          await this.withConfigDoc(doc => {
+            const tools = isRecord(doc.tools) ? doc.tools as JsonObject : {};
+            tools.computer = next; doc.tools = tools; return next;
+          }, 'tools.computer', reloaded => JSON.stringify(reloaded.tools.computer) === JSON.stringify(next) ? null : '计算机操作配置回读不一致，已回滚。');
+          await extension.configure(next, () => [...new Set([
+            ...(this.deps.registry?.disabledNames() ?? []),
+            ...this.deps.config.tools.disabled.filter(name => (COMPUTER_TOOL_NAMES as readonly string[]).includes(name)),
+          ])]);
+          this.deps.config.tools.computer = next;
+        });
+        this.computerWrites = apply.catch(() => undefined);
+        await apply;
+        sendJson(res, 200, { ok: true, restartRequired: false, computer: extension.status() });
+        return;
+      }
+      case 'computer-close':
+        await this.deps.computerExtension?.close(); sendJson(res, 200, { ok: true }); return;
+      case 'computer-pause':
+        await this.deps.computerExtension?.pause(); sendJson(res, 200, { ok: true }); return;
+      case 'computer-resume':
+        await this.deps.computerExtension?.resume(); sendJson(res, 200, { ok: true }); return;
       case 'tool-toggle': {
         // 工具开关（扩展页 · 工具）：关掉的工具从模型清单里拿掉，同时写进 config.tools.disabled。
         // 名单以**注册表为唯一活状态**（配置对象在内存里不会随热更替换），配置只是它的持久化。
@@ -7570,12 +7675,18 @@ class WebServerImpl implements WebServer {
         // 不会出现「配置说关了、她其实还能用」，也不会出现两条并发把对方抹掉。
         let applied: string[] = [];
         await this.withConfigDoc((doc) => {
-          const current = registry.disabledNames();
+          const storedTools = isRecord(doc['tools']) ? doc['tools'] as JsonObject : {};
+          // Registered tools use live switches; retain stored switches for currently absent
+          // extensions so disabling/re-enabling the browser does not discard those preferences.
+          const absent = Array.isArray(storedTools['disabled'])
+            ? (storedTools['disabled'] as JsonValue[]).filter((name): name is string => typeof name === 'string' && !registry.has(name)) : [];
+          const current = [...registry.disabledNames(), ...absent];
           const next = enabled
             ? current.filter((name) => name !== toolName)
             : [...new Set([...current, toolName])];
           applied = next;
           registry.setDisabled(next);
+          this.deps.config.tools.disabled = next;
           const tools = isRecord(doc['tools']) ? doc['tools'] as JsonObject : {};
           tools['disabled'] = next as JsonValue;
           doc['tools'] = tools;
@@ -7720,6 +7831,7 @@ class WebServerImpl implements WebServer {
           source: status.source,
           // 这一趟**该有**这把 key 的格（回执按它说"写到了哪几格"）
           gates: plan.slots,
+          restartRequired: this.modelActivationRestartRequired(),
           // 真正落盘变了的格（空数组 = 盘上本来就是这样：重复保存不报错，也不抖 mtime）
           changed,
           // 配置里有、但**没有自己的密钥格**的路由（今天只有 degraded）：只能用环境变量给
@@ -7834,6 +7946,8 @@ class WebServerImpl implements WebServer {
         // 按 schema 的纪律走完整三步——① 旧内容先落版本快照（可回滚）② 原子写入
         // ③ 写 persona/updated 事件。这样 GUI 编辑与 agent 的 write_persona 在同一条审计线上。
         const req = validatePersonaEdit(payload);
+        const relError = relationshipBookWriteError(req.file, req.content);
+        if (relError !== null) throw badRequest(`关系本未写入：${relError}。`);
         const target = personaTargetPath(this.deps.personaRoot, req.file);
         const before = statOrNull(target);
         const beforeText = before.content ?? '';
@@ -8585,7 +8699,12 @@ class WebServerImpl implements WebServer {
         try {
           if (command === 'subagent-message') {
             const message = typeof payload['message'] === 'string' ? payload['message'] : '';
-            manager.message(agentId, message);
+            const interrupt = readOptionalBool(payload['interrupt'], 'interrupt') ?? false;
+            const requestId = payload['requestId'];
+            if (requestId !== undefined && (typeof requestId !== 'string' || requestId.trim() === '' || requestId.length > 128)) {
+              throw badRequest('requestId 必须是 1–128 个字符的字符串');
+            }
+            manager.message(agentId, message, {interrupt, ...(typeof requestId === 'string' ? {requestId: `api:${requestId}`} : {})});
           } else if (command === 'subagent-cancel') {
             manager.cancel(agentId);
           } else {
@@ -8870,6 +8989,12 @@ class WebServerImpl implements WebServer {
    * 模型那两格**不问这张 switch**，而是问 `modelKeyRoutes`（唯一一张"路由 → 格 → 环境变量名"
    * 的表，设置页、引导页、启动补齐用的是同一份）：两处各写一遍的下场就是它们对不上。
    */
+  private modelActivationRestartRequired(): boolean {
+    return this.deps.modelLoopActive === false && keyStatus('heavy', {
+      dataDir: this.deps.dataDir, envName: this.keyEnvName('heavy'),
+    }).configured;
+  }
+
   private keyEnvName(name: KeyName): string {
     const config = this.deps.config;
     if (name === 'heavy' || name === 'light') {
@@ -9648,6 +9773,441 @@ class WebServerImpl implements WebServer {
    * 未读也一并给出来：QQ 那边"她没看的有多少"是**只有日志算得出来**的事实（见 channel/sessions.ts），
    * 界面上没有它，人就只能看见"有会话"而看不出"她在漏消息"。
    */
+  private externalConversations(): NonNullable<WebServerDeps['externalConversations']> {
+    const store = this.deps.externalConversations;
+    if (store === undefined) throw new HttpError(503, 'external-conversations-unavailable', '外部会话服务尚未就绪。');
+    return store;
+  }
+
+  /**
+   * 真正执行一次重启（2026-12-15 从 restart 命令 case 抽出，供人类按钮与她的 `/restart` 共用）。
+   * 返回成功回执；失败仍抛 HttpError/badRequest，与 HTTP 路由原语义一致。
+   */
+  async performRestart(payload: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const now = this.deps.now();
+    if (process.platform === 'linux') {
+      const cgroup = readFileSync('/proc/self/cgroup', 'utf8');
+      if (linuxManagedService(cgroup)) throw new HttpError(501, 'restart-managed-service',
+        '此实例由服务管理器启动，请通过对应的 systemd 服务重启。');
+      if (this.restartInFlightUntil > now.getTime()) throw new HttpError(409, 'restart-in-flight', '已经在重启，请等待后台恢复。');
+      const plan = linuxRestartPlan({ configPath: this.configPath, dataDir: this.deps.dataDir,
+        oldPid: process.pid, port: this.port(), host: this.host === '0.0.0.0' || this.host === '::' ? '127.0.0.1' : this.host });
+      this.restartInFlightUntil = now.getTime() + RESTART_IN_FLIGHT_MS;
+      let workerPid: number;
+      try { workerPid = await launchLinuxRestart(plan, this.deps.dataDir); }
+      catch (error) {
+        this.restartInFlightUntil = 0;
+        this.write(`[重启] 拉起器未能启动，保留当前后台：${describeError(error)}`);
+        throw new HttpError(503, 'restart-worker-start-failed', '后台重启程序未能启动，当前后台继续运行。请检查数据目录中的 restart-worker.log。');
+      }
+      const event = this.appendSync('config/changed', {
+        fields: ['restart'], configHash: `linux-restart-${workerPid}`, restartPath: 'self-restart',
+        workerPid, gui: false,
+      }, 'internal');
+      const response = { ok: true, seq: event.seq, gui: false, scriptStarted: true,
+        scriptOk: null, backendPid: 0, previousBackendPid: process.pid, port: 'waiting', path: 'self-restart',
+        note: '后台正在重新启动，界面将自动连接。' };
+      const timer = setTimeout(() => this.requestGracefulRestartExit('self-restart'), 300);
+      timer.unref();
+      return response;
+    }
+    if (process.platform !== 'win32') {
+      throw new HttpError(501, 'restart-not-supported',
+        '请通过启动此实例的程序重启后端。');
+    }
+    // 运行情况页那颗按钮（原来这里是"立即唤醒"，用户 2026-10-04 说那个没用了，改成重启）。
+    //
+    // ── **排他：同一时刻只允许一个拉起器在飞**（2026-10-11 加，判据只此一处）────────
+    //
+    // 为什么要有它（`docs/gui-guard.md` §5.2 成因 ②）：`restart-chain.ts` 的
+    // `chooseRestartPath` 只保证"**一次**请求内部"三条路互斥；**两次**请求（连点两下 /
+    // 两个界面窗口各点一下）会各自拉一个拉起器 ⇒ 两个拉起器各等旧实例退出、各拉一个新后端。
+    // 单实例锁挡得住第二个（它会 `LockHeldError` 退出），但那是**兜底**、不是"不许发生"。
+    //
+    // 判据是 `this.restartInFlightUntil` 那一处；解除的两条路都是证据：
+    //   ① 上一次拉起器已经写了 `[结束]`（`traceFinishedSince`）⇒ 它干完了，当场放行；
+    //   ② 连 `[回执]` 都没读到 ⇒ 它根本没跑起来（下面那段会把窗口一并解除）。
+    // 两条都不成立就按窗口上限拒绝，**宁可不拉**（与两条脚本的 `old-not-gone` 同一条纪律）。
+    const restartNowMs = now.getTime();
+    if (this.restartInFlightUntil > restartNowMs) {
+      const finished = this.restartInFlightTraceSize >= 0
+        && traceFinishedSince(join(this.deps.dataDir, 'restart-trace.log'), this.restartInFlightTraceSize);
+      if (!finished) {
+        const leftSeconds = Math.max(1, Math.ceil((this.restartInFlightUntil - restartNowMs) / 1000));
+        this.write(`[重启] 拒绝：已经有一个重启在进行中（守卫窗口还剩约 ${leftSeconds} 秒）——`
+          + '同一时刻只允许一个拉起器：两次请求会各拉一个后端，两个一起跑会把同一份事件日志写脏');
+        this.appendSync(
+          'config/changed',
+          {
+            fields: ['restart'], configHash: 'restart-rejected-in-flight',
+            leftSeconds, restartInFlightUntil: this.restartInFlightUntil,
+          },
+          'internal',
+        );
+        throw new HttpError(409, 'restart-in-flight',
+          `已经在重启了（上一次重启还在进行中，守卫窗口还剩约 ${leftSeconds} 秒）：`
+          + '这一次不再拉起第二个——两个拉起器会各拉一个后端，而同一时刻只允许一个后端。'
+          + '等它结束再点一次（它干完没有，看 data\\restart-trace.log 里那条 [结束]）。');
+      }
+      // 证据说它干完了：解除排他，这一次照常往下走
+      this.restartInFlightUntil = 0;
+      this.restartInFlightTraceSize = -1;
+    }
+    //
+    // 四条纪律：
+    //   • **延迟到"这次回执已经能说清楚"之后才动手**：让 HTTP 回执先发出去，界面不至于
+    //     拿到一个断掉的连接（过去写死两秒，而回执要等脚本把新实例的 pid 写出来——
+    //     两秒不够，于是界面拿到的是一个断掉的连接 + 一句"重启没能确认"）。
+    //     现在的延迟由 `IRMIA_RESTART_DELAY_MS` 给（默认 = 确认窗口 + 4 秒余量）；
+    //   • 用 WMI 起**分离**的 `cmd /c` → pwsh 去跑 tools/restart-agent.ps1——本进程不能
+    //     自己重启自己，而那条脚本里写着"只杀主进程、不碰 SnowLuma"（协议端登录态杀了
+    //     要人重登）。**必须是 `cmd /c` 那一层**：直接建 pwsh 时 `Win32_Process.Create`
+    //     返回 0 而脚本一个字都不执行（2026-10-07 的现场，见 `restartCommandLine`）；
+    //   • 界面路径由调用方给（`guiExe`）：脚本不该猜界面装在哪。**给了路径就必须留痕**
+    //     （见下面那段"留痕"注释：用户 2026-10-05 说按了按钮"没有任何日志痕迹，
+    //     无法判断请求有没有带界面路径"）；
+    //   • 路径在盘上不存在时**当场拒绝**，绝不悄悄降级成"只重启后端"——
+    //     界面按契约带上路径，就是要求连界面一起重启；做不到要说出来
+    //     （用户 2026-10-05：「所谓的'重启前后端'也没有重启前端」）。
+    const guiRaw = payload['guiExe'];
+    const guiExe = typeof guiRaw === 'string' ? guiRaw.trim() : '';
+    const guiExeExists = guiExe !== '' && existsSync(guiExe);
+    if (guiExe !== '' && !guiExeExists) {
+      this.appendSync(
+        'config/changed',
+        {
+          fields: ['restart'], configHash: 'restart-rejected-bad-gui-exe',
+          guiExe, guiExeExists: false,
+        },
+        'internal',
+      );
+      this.write(`[重启] 拒绝：请求带了 guiExe=${guiExe}，但盘上没有这个文件——`
+        + '界面按契约带路径就是要求连界面一起重启，做不到就不装作做到了。一个进程都没动');
+      throw badRequest(
+        `重启请求带了界面路径，但那个文件不存在：${guiExe}。`
+        + '没有重启任何东西（宁可什么都不做，也不把"只重启了后端"说成"重启了前后端"）。',
+        'restart-bad-gui-exe',
+      );
+    }
+    const repo = dirname(this.configPath);
+    // ── 走哪一条：`restart-chain.ts` 的优先级链（**唯一一处判据**）────────────────
+    //
+    // 用户 2026-10-07 报的「beta5 内测包重启不了」就出在这一行上：过去这里写死
+    // `join(repo, 'tools', 'restart-agent.ps1')`，而**装出来的那份根本没有 `tools\`**
+    // ——于是重启必然失败（隔离复现的 pwsh 原话见 `restart-chain.ts` 的文件头）。
+    // 现在按"仓库脚本 → 随包脚本 → 自重启"三级挑，**装出来的那份不依赖仓库里才有的东西**。
+    const choice = chooseRestartPath(repo, { fileExists: existsSync });
+    const selfRestart = choice.path === 'self-restart';
+    // 留痕文件：**脚本与这里约定同一个路径**（`<dataDir>/restart-trace.log`）。
+    // 为什么由服务端显式传：脚本的默认值只能靠 `-Repo` 推，而 `-Repo` 本身也是别人给的；
+    // 两处各推一次就会出现"服务端读 A、脚本写 B"的分岔，而这条留痕的全部意义就是"能对上"。
+    const traceLog = join(this.deps.dataDir, 'restart-trace.log');
+    const traceLogAt = existsSync(traceLog) ? statSync(traceLog).size : -1;
+    // **只重启界面**（`guiOnly: true`）：一个后端进程都不动。
+    // 用户 2026-10-07 的第 ③ 条要求是"不许出现没有任何消费者的死路"，而这里还有一层
+    // 更要紧的理由：让一个**正在服务这次请求**的后端"重启自己"，响应必然断在半路，
+    // 界面就只剩"没反馈"可看。这条分支把那种形状留成一个**明路**：界面单独重开，
+    // 后端照旧服务（连接不断、这次响应一定送达），重启的仍然是真的重启。
+    const guiOnly = payload['guiOnly'] === true;
+    // 请求发起前 lock.json 里的 pid：判"她是不是真的换了个人"的基线（0 = 本来没在跑）。
+    const previousBackendPid = ((): number => {
+      try {
+        const lock = JSON.parse(readFileSync(join(this.deps.dataDir, 'lock.json'), 'utf8')) as { pid?: unknown };
+        return typeof lock.pid === 'number' ? lock.pid : 0;
+      } catch {
+        return 0;
+      }
+    })();
+    // 每个参数各自加引号（路径带空格时也必须是一个参数）。`"pwsh" -File "a b.ps1" -GuiExe "c d.exe"`
+    // 在 PowerShell 里逐字对应四条参数，不会把路径拆成两截。
+    //
+    // 为什么不用 `--%`（逐字传参、听起来更稳）：实测它在**带引号的 `-File` 路径**上反而被
+    // 当成字面量（`Processing -File '"…"' failed: Illegal characters in path`），
+    // 而重启这条路上任何一点不确定都不该引入。逐参数引号这条路已经在本机验过
+    // （见 _research/probe-restart-chain.ps1：`-GuiExe` 那一段完整送达）。
+    const q = (value: string): string => `"${value}"`;
+    // 脚本自己（cmd 那一层）的 stdout/stderr 落点：过去随 WMI 进程一起消失，
+    // 于是"脚本报了错"这件事在留痕之外完全看不见（失败无声的另一半）。
+    // 与 -TraceLog 同一个约定：路径由服务端给，脚本不猜。
+    const scriptLog = join(this.deps.dataDir, 'restart-script.log');
+    // **延迟多久才动手**：这次请求的响应必须先回到界面，否则界面拿到的是一个断掉的连接，
+    // 人看到的就是"点了没反馈"。而响应的内容里要带上"脚本有没有起来 / 后端有没有换 pid"
+    // ——那要等脚本跑起来、等新实例把自己的 lock 写出来，所以等待窗口比过去（400ms）长。
+    // 于是延迟必须**盖过那个窗口**：窗口多少，这里就等多少，再加一段余量给"响应真的送达"。
+    // （两端都能用环境变量调：IRMIA_RESTART_CONFIRM_MS / IRMIA_RESTART_DELAY_MS。）
+    const delaySeconds = ((): number => {
+      const raw = Number(process.env['IRMIA_RESTART_DELAY_MS'] ?? '');
+      if (Number.isFinite(raw) && raw > 0) return Math.round(raw / 1000);
+      return Math.ceil(RESTART_RECEIPT_WAIT_MS / 1000) + 4;
+    })();
+    // **绝对路径的入口**：她起不来的一半原因曾经是"相对路径 + 指望工作目录"。
+    // 本机实测（2026-10-07）：`Win32_Process.Create` 出来的进程里，`cmd /c cd` 回显的
+    // 是传进去的那个目录，而 `node dist/main.js` 就是找不到文件、悄无声息退出——
+    // 症状与"按钮点了什么都没发生"一模一样。凡是能被绝对化的路径全部绝对化。
+    const nodeEntry = backendEntry(repo);
+    // 探回环地址：服务端可能只听 `0.0.0.0` / `::`（那时这两个不是能直接连的地址）。
+    // 与 `tools\restart-agent.ps1` 里那段同一个口径（同一件事不写两份判据）。
+    const host = this.host === '0.0.0.0' || this.host === '::' ? '127.0.0.1' : this.host;
+    const scriptArgv: string[] = [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', q(choice.file),
+      '-Repo', q(repo),
+      '-NodeEntry', q(nodeEntry),
+      ...(guiExe === '' ? [] : ['-GuiExe', q(guiExe)]),
+      ...(guiOnly ? ['-GuiOnly'] : []),
+      '-TraceLog', q(traceLog),
+      '-ScriptLog', q(scriptLog),
+      '-DelaySeconds', String(delaySeconds),
+    ];
+    // 随包脚本多收三条：它要自己探端口（`-Port`/`-ProbeHost`）与新实例输出的落点（`-OutLog`）。
+    // **不把这些塞给仓库脚本**：`tools\restart-agent.ps1` 没有这三个参数，
+    // 多送一个就会以"找不到参数"直接失败——开发机这条路上不许有任何行为变化。
+    //
+    // 参数名是 `-ProbeHost` 而不是 `-Host`：`$Host` 是 PowerShell 的**只读自动变量**，
+    // 参数名撞上它时脚本在**参数绑定阶段**就退出（正文一个字都不执行，症状与"脚本没起来"
+    // 一模一样）——2026-10-08 的隔离端到端就是这么抓到它的。
+    if (choice.path === 'packaged-script') {
+      scriptArgv.push('-Port', String(this.portWanted));
+      scriptArgv.push('-ProbeHost', q(host));
+      scriptArgv.push('-OutLog', q(join(this.deps.dataDir, 'restart-backend.log')));
+    }
+    // 谁来跑这个脚本：`resolveRestartShell` 按"显式指定 → PATH → 标准安装目录 → 系统自带"
+    // 四级探测（见 `runtime/restart-shell.ts` 的文件头）。
+    //
+    // 这里过去写死的是一条本机私事：`existsSync('C:\\path\\to\\pwsh.exe') ? … : 'powershell.exe'`。
+    // 它在开发机上永远命中、在任何别人机器上永远不命中——而"WMI 建进程的环境里没有 PATH"
+    // 这件事要求我们**给出一个真的存在的绝对路径**，不能靠猜；探测失败时用
+    // `powershell.exe`（在 System32 里，WMI 环境也找得到；脚本按 5.1 兼容写，兜底是安全的）。
+    //
+    // `self-restart` 这一条**不用 shell**：它拉起的是 `runtime\node\node.exe` 跑框架自己的
+    // 拉起器（`dist\runtime\restart-worker.js`）——于是"没有 pwsh / 没有脚本"的机器上
+    // 这条路照样成立（这正是它存在的理由），而 `cmd.exe /s /c "…"` 那一层照旧不变。
+    const workerLog = join(this.deps.dataDir, 'restart-worker.log');
+    let command: string;
+    if (selfRestart) {
+      // 拉起器是随 dist 装配的框架产物：**没有它就不能假装自重启能用**（如实拒绝，见下）。
+      if (!existsSync(choice.file)) {
+        this.appendSync(
+          'config/changed',
+          {
+            fields: ['restart'], configHash: 'restart-self-worker-missing',
+            guiExe, guiExeExists, path: choice.path, worker: choice.file,
+          },
+          'internal',
+        );
+        this.write(`[重启] 拒绝：两条脚本都不在（${choice.why}），而自重启的拉起器也没装进来`
+          + `（${choice.file}）——一个进程都没动`);
+        throw badRequest(
+          `这份安装里既没有仓库脚本（tools\\restart-agent.ps1）也没有随包脚本（restart.ps1），`
+          + `而自重启的拉起器也不在：${choice.file}。没有重启任何东西`
+          + '（这份 dist\\ 不是本版编出来的：拉起器随 dist\\ 一起装配）。',
+          'restart-self-worker-missing',
+        );
+      }
+      const nodeExe = existsSync(join(repo, BUNDLED_NODE_REL))
+        ? join(repo, BUNDLED_NODE_REL)
+        : process.execPath;
+      // **发起**这一行先落进留痕（它不是 `[回执]`：回执只能由真的跑起来的那一方写，
+      // 所以这一行故意不含 `[回执]`——否则"拉起器到底起没起来"就再也证明不了了）。
+      try {
+        appendFileSync(traceLog, restartTraceLine('发起',
+          `路径=${choice.path} · 由服务端发起 pid=${process.pid} · 拉起器=${choice.file}`
+          + ` · 出口=${nodeEntry} · node=${nodeExe}`), 'utf8');
+      } catch {
+        // 留痕写不下去不算错（重启本身比留痕重要）
+      }
+      const workerArgv: string[] = [
+        q(choice.file),
+        '--old-pid', [process.pid, previousBackendPid]
+          .filter((pid, index, all) => pid > 0 && all.indexOf(pid) === index).join(','),
+        '--root', q(repo),
+        '--node', q(nodeExe),
+        '--entry', q(nodeEntry),
+        '--trace', q(traceLog),
+        '--out', q(join(this.deps.dataDir, 'restart-backend.log')),
+        '--data-dir', q(this.deps.dataDir),
+        '--host', q(host),
+        '--port', String(this.portWanted),
+        ...(guiExe === '' ? [] : ['--gui-exe', q(guiExe)]),
+        ...(guiOnly ? ['--gui-only'] : []),
+        '--wait-ms', String(RESTART_RECEIPT_WAIT_MS * 4),
+        // 等"就绪"的窗口（不是等"端口能连"）：180 秒，见 RESTART_PORT_WAIT_MS 的注释
+        '--port-wait-ms', String(RESTART_PORT_WAIT_MS),
+      ];
+      command = restartCommandLine({ shellExe: nodeExe, argv: workerArgv, scriptLog: workerLog });
+    } else {
+      const shellExe = resolveRestartShell({ env: process.env, fileExists: existsSync });
+      command = restartCommandLine({ shellExe, argv: scriptArgv, scriptLog });
+    }
+    const wmi = `$si = ([wmiclass]'Win32_ProcessStartup').CreateInstance(); $si.ShowWindow = 0; `
+      + `$c = ([wmiclass]'Win32_Process').Create('${command.replace(/'/gu, "''")}', '${repo.replace(/'/gu, "''")}', $si); exit $c.ReturnValue`;
+    // ── 留痕（2026-10-05 加，用户报"按钮那条路没有任何日志痕迹"）──
+    //
+    // 按下按钮之后能查到的只有一条 `config/changed{fields:['restart']}`，而它的 hash 是
+    // 时间戳——**看不出这次请求有没有带界面路径**。于是"界面到底有没有被重启"在事后
+    // 完全无法证伪：脚本的 stdout 随 WMI 进程消失（WMI 建的进程不带控制台），
+    // 事件里也没有这个字段。
+    //
+    // 现在把四件事写下来（两处，同一份内容）：① `guiExe` 的**值**与它在盘上存不存在；
+    // ② WMI 实际要执行的**完整命令行**；③ spawn 的结果（WMI 返回码 + stderr）；
+    // ④ **脚本有没有真的跑起来**——由脚本自己写的那行 `[回执]` 判定。
+    // 一处进事件日志（可查询、可回放），一处进服务端 stdout（本机 console 日志）。
+    const trace = (): string => `路径=${choice.path}（${choice.why}）`
+      + ` · guiExe=${guiExe === '' ? '（空：只重启后端）' : guiExe}`
+      + ` · 盘上存在=${guiExeExists} · 命令行=${command}`;
+    // **不收 `encoding:'utf8'`**（2026-10-18）：WMI 失败时的中文诊断是 GBK 字节，
+    // 而 `created.stderr` 会被写进事件与服务端日志（人要看的就是那句话）。
+    const created = spawnSync('powershell.exe', ['-NoProfile', '-Command', wmi], {});
+    const createdStderr = created.stderr === null ? '' : decodeText(created.stderr).text;
+    const createdDetail = `status=${created.status === null ? '未知' : created.status}`
+      + ` stderr=${createdStderr.trim()}`;
+    if (created.status !== 0) {
+      this.write(`[重启] 启动失败：${trace()} · ${createdDetail}`);
+      this.appendSync(
+        'config/changed',
+        {
+          fields: ['restart'], configHash: 'restart-failed',
+          guiExe, guiExeExists, command, path: choice.path, wmiStatus: created.status,
+          wmiError: createdStderr.trim(), reason: RESTART_FAILURE_REASONS.wmiFailed,
+        },
+        'internal',
+      );
+      throw badRequest(
+        `重启没能启动（${choice.path}：WMI 返回码 ${created.status === null ? '未知' : created.status}）：`
+        + `${createdStderr.trim()}`,
+        'restart-failed',
+      );
+    }
+    // 拉起器**已经发出**了：从这里开始算"重启进行中"（解除的唯一凭据是它写的 `[结束]`）。
+    // 基线用**动手之前**那个大小（`traceLogAt`）——上一轮留下的 `[结束]` 不算这一轮的。
+    this.restartInFlightUntil = now.getTime() + RESTART_IN_FLIGHT_MS;
+    this.restartInFlightTraceSize = traceLogAt;
+    // **回执判定**：WMI 返回码 0 **不等于脚本跑起来了**。
+    //
+    // 本仓实测（_research/probe-restart-chain.ps1 + 2026-10-07 的复现）：
+    // `Win32_Process.Create` 对一个随后什么都没做的命令**照样返回 0**——
+    // 2026-10-07 的现场就是这条：返回码 0、pid 也有，而 `data/restart-trace.log`
+    // 一条新行都没有、`data/lock.json` 里的 pid 从头到尾没变（后端根本没被重启）。
+    // 直接送 `"…pwsh.exe" -File …` 必失败、套 `cmd.exe /c "…"` 才真的跑起来
+    // （见 `restartCommandLine` 的文件头）。
+    //
+    // 所以这里多问一句**链条自己**：脚本/拉起器第一件事写 `[回执]`，后端换了 pid 时写 `[实例]`，
+    // 收尾写 `[结束]`（带真 pid、端口那一档、**走的哪条路径**与失败是哪一环）。读到哪一行就说到哪一步——
+    // **三态不许互相冒充**（用户 2026-10-07：「不许用'猜'的确认」）。
+    //
+    // 等哪一行按路径分：
+    //   · 脚本那两条（repo-script / packaged-script）：`[实例]`（后端换了 pid，几秒内必到）
+    //     或 `[结束]`（收尾那行），谁先到算谁；
+    //   · self-restart：只等拉起器的 `[回执]`——它**必然**比新实例先出现（新实例要等旧实例退出），
+    //     所以这一档的响应说的是"已发出、结局未确认"，而 `[实例]`/`[结束]` 由拉起器在
+    //     服务端退出之后写进同一份留痕（那时没有 HTTP 连接可用了，但**证据还在盘上**）。
+    // 等不到就如实说"结局还没确认"（或"没能执行"），而不是编一个"成功"。
+    const { parsed, confirm } = confirmRestart({
+      traceLog, sizeBefore: traceLogAt, guiOnly,
+      previousBackendPid,
+      // 探回环地址：服务端可能只听 `0.0.0.0` / `::`（那时这两个不是能直接连的地址）。
+      // 与 `tools/restart-agent.ps1` 里那段同一个口径（同一件事不写两份判据）。
+      host,
+      port: this.portWanted,
+      dataDir: this.deps.dataDir,
+      markers: selfRestart ? ['[回执]'] : ['[实例]', '[结束]'],
+      // self-restart 时探到的"端口有人在服务"是**旧实例（本进程）自己**——
+      // 把它算成"新实例已就绪"就是编事实，所以这一档不探（结论只能来自拉起器的 `[结束]`）。
+      probePort: !selfRestart,
+    });
+    const scriptStarted = confirm.scriptStarted;
+    // 证据到了就**当场解除排他**（别让人白等窗口）：读到了 `[结束]`（链条干完了），
+    // 或者连 `[回执]` 都没读到（拉起器根本没跑起来 ⇒ 没有东西在飞）。
+    // 两样都没有 ⇒ 它还在干活，窗口留着（下一次请求会被拒，人话是"已经在重启了"）。
+    if (parsed.ok !== null || !scriptStarted) {
+      this.restartInFlightUntil = 0;
+      this.restartInFlightTraceSize = -1;
+    }
+    // 真实新 pid：脚本那行 `[实例]`/`[结束]` 是首选；还没有时退到 `data/lock.json`
+    // ——它是她启动后自己写的 {pid, startedAt, heartbeatAt}，比任何"壳的 pid"都真。
+    const backendPid = confirm.backendPid;
+    const outcome = {
+      gui: guiExe !== '', scriptStarted,
+      ok: confirm.ok, backendPid, port: confirm.port,
+      reason: parsed.reason, path: choice.path,
+    };
+    const note = restartNote(outcome);
+    const chainName = selfRestart ? '拉起器' : '脚本';
+    const receiptText = scriptStarted ? '已确认' : `**没读到**（${chainName}没起来）`;
+    const reasonText = parsed.reason === '' ? '' : ` · 坏在=${parsed.reason}`;
+    this.write(`[重启] 已发出：${trace()} · ${createdDetail}`
+      + ` · 链条回执=${receiptText}`
+      + ` · 真 pid=${backendPid === 0 ? '未读到' : backendPid} · 端口=${confirm.port}`
+      + ` · 结尾=${parsed.ok === null ? '未读到' : String(parsed.ok)}`
+      + `${reasonText}（${traceLog}）`);
+    const event = this.appendSync(
+      'config/changed',
+      {
+        fields: ['restart'], configHash: sha256Hex(String(this.deps.now().getTime())).slice(0, 16),
+        // 这几个字段是这次留下的痕：事后要能回答"这次到底带没带界面路径、带了什么、
+        // 脚本会收到什么、脚本有没有起来、真 pid 是多少、端口那一档"。
+        // 老字段一个不动（`fields` 仍是 `['restart']`），只多几列。
+        guiExe, guiExeExists, command, traceLog, scriptStarted,
+        backendPid, port: confirm.port, scriptOk: parsed.ok, note,
+        // 2026-10-07 加：**这次走的是哪一条**（repo-script / packaged-script / self-restart）。
+        // 三条路径的失败症状长得一样（后端没换 pid），而"它当时想走哪条"是事后第一个要回答的
+        // 问题——不写，就只能靠现场复现（beta.5 那颗按钮就是这么过来的）。
+        restartPath: choice.path, restartFile: choice.file, restartWhy: choice.why,
+        ...(parsed.reason === '' ? {} : { restartReason: parsed.reason }),
+      },
+      'internal',
+    );
+    // ── self-restart 的收尾：**这个进程现在要优雅退出了** ──────────────────────
+    //
+    // 三条路径里只有这一条要"旧实例自己让位"：新实例（由拉起器拉起）等的是**本进程消失**
+    // （单实例锁与监听端口都只允许一个用户），所以这里必须走**既有退出路径**——
+    // 落事件 → `session/end` → 收尾 → **让锁释放**，而不是 `process.exit()` 把锁留在盘上。
+    //
+    // 延迟与脚本那两条同一个口径（`IRMIA_RESTART_DELAY_MS`）：这次 HTTP 响应必须先回到界面，
+    // 否则界面拿到的是一个断掉的连接，人看到的就是"点了没反馈"。
+    // 定时器 `unref()`：它不该成为进程继续活着的理由（那正是"锁不释放"的形状）。
+    if (selfRestart) {
+      const timer = setTimeout(() => {
+        this.requestGracefulRestartExit(choice.path);
+      }, Math.max(1, delaySeconds) * 1000);
+      timer.unref();
+    }
+    return {
+      ok: true,
+      seq: event.seq,
+      type: event.type,
+      // 界面按这两个字段决定 toast 说什么（`gui:false` 时**不许**说"连界面一起重启了"）
+      gui: guiExe !== '',
+      guiExe,
+      // `scriptStarted` 也下发给界面：读到 `false` 时界面说的那句是"**重启未能执行**"
+      // （链条根本没跑起来 ⇒ 后端没有被重启），而不是"正在重启"。
+      scriptStarted,
+      // 三态证据一起下发：真 pid、端口那一档、脚本结尾那行的 ok。界面据此说
+      // "成功（真实新 pid …· 端口已就绪）" / "失败（为什么）" / "已发出但结局未确认"。
+      backendPid,
+      port: confirm.port,
+      scriptOk: confirm.ok,
+      // 走的哪一条 + 坏在哪一环（界面要能把它显示出来；不写下来就只能靠现场复现）
+      path: choice.path,
+      ...(parsed.reason === '' ? {} : { reason: parsed.reason }),
+      traceLog,
+      note,
+    };
+  }
+
+  private externalConversationKey(value: unknown): string {
+    if (typeof value !== 'string' || value.length > 1200 || externalAddress(value) === null) throw badRequest('无效的外部会话标识。');
+    return value;
+  }
+
+  private externalCursor(raw: unknown, allowZero = false): number | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const value = typeof raw === 'string' && /^\d+$/u.test(raw) ? Number(raw) : raw;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < (allowZero ? 0 : 1)) {
+      throw badRequest('游标必须是有效的事件序号。');
+    }
+    return value;
+  }
+
   private async sessionsView(): Promise<Record<string, unknown>> {
     const contacts = new Map(Object.entries(this.deps.config.persona.contacts));
     // 她自己认的人（`MEMORIES/aliases.md`）：读不到就是空表，不是错误。
@@ -9990,6 +10550,9 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
   private memoryView(url: URL): Record<string, unknown> {
     const memDir = memoriesDir(this.deps.dataDir);
     const diary = diaryDir(this.deps.dataDir);
+    let listed = 0;
+    let visited = 0;
+    let incomplete = false;
 
     /**
      * 目录清单（按名倒序：流水账与日记都是按日期命名的，新的在前）。
@@ -10003,24 +10566,45 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
     const list = (
       dir: string,
       prefix: string,
+      recursive = false,
+      depth = 0,
     ): Array<{ name: string; path: string; bytes: number; mtime: string | null }> => {
-      let names: string[] = [];
+      if (depth > 32 || listed >= 5000 || visited >= 20_000) { incomplete = true; return []; }
+      let names: ReturnType<typeof memoryDirectoryEntries>['entries'];
       try {
-        names = readdirSync(dir).filter((name) => !name.startsWith('.') && name.endsWith('.md')).sort().reverse();
+        const found = memoryDirectoryEntries(dir, 20_000 - visited);
+        names = found.entries; visited += names.length; incomplete ||= found.partial;
       } catch {
         names = [];
       }
       const out: Array<{ name: string; path: string; bytes: number; mtime: string | null }> = [];
-      for (const name of names) {
-        const stat = statOrNull(join(dir, name));
-        if (stat.content === null) continue;
-        out.push({ name, path: `${prefix}${name}`, bytes: stat.bytes ?? 0, mtime: stat.mtime });
+      for (const entry of names) {
+        if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          if (recursive && entry.name !== EPISODE_ARCHIVE_DIR_NAME && !(prefix === 'MEMORIES/' && entry.name === EPISODE_DIR_NAME)) {
+            out.push(...list(join(dir, entry.name), `${prefix}${entry.name}/`, true, depth + 1)
+              .map(item => ({ ...item, name: `${entry.name}/${item.name}` })));
+          }
+          continue;
+        }
+        const name = entry.name;
+        if (!entry.isFile() || !/\.md$/iu.test(name)) continue;
+        if (listed >= 5000) { incomplete = true; break; }
+        try {
+          const stat = statSync(join(dir, name));
+          if (!stat.isFile()) continue;
+          out.push({ name, path: `${prefix}${name}`, bytes: stat.size, mtime: stat.mtime.toISOString() });
+          listed++;
+        } catch { /* A concurrently removed file no longer belongs in the list. */ }
       }
-      return out;
+      return out.sort((a, b) => b.name.localeCompare(a.name));
     };
 
-    const factsStat = statOrNull(join(memDir, 'facts.md'));
-    const factsContent = factsStat.content ?? '';
+    const factsDoc = readMemoryDocument(join(memDir, 'facts.md'), memDir);
+    let factsStat: { size: number; mtime: Date } | null = null;
+    try { const stat = statSync(join(memDir, 'facts.md')); if (stat.isFile()) factsStat = stat; } catch { /* Not written yet. */ }
+    incomplete ||= factsDoc?.partial === true || (factsStat !== null && factsDoc === null);
+    const factsContent = factsDoc?.text ?? '';
     /** 分区：facts.md 的 `## 标题` 与其下的非空行数（原文由 ?file= 取） */
     const sections: Array<{ title: string; lines: number }> = [];
     for (const line of factsContent.split('\n')) {
@@ -10031,13 +10615,13 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
       if (line.trim() !== '' && sections.length > 0) sections[sections.length - 1]!.lines += 1;
     }
 
-    const files = list(memDir, `${MEMORY_DIR_NAME}/`).filter((entry) => entry.name !== 'facts.md');
-    const episodes = list(join(memDir, EPISODE_DIR_NAME), `${MEMORY_DIR_NAME}/${EPISODE_DIR_NAME}/`);
+    const files = list(memDir, `${MEMORY_DIR_NAME}/`, true).filter((entry) => entry.name !== 'facts.md');
+    const episodes = list(join(memDir, EPISODE_DIR_NAME), `${MEMORY_DIR_NAME}/${EPISODE_DIR_NAME}/`, true);
     const archive = list(
       join(memDir, EPISODE_DIR_NAME, EPISODE_ARCHIVE_DIR_NAME),
       `${MEMORY_DIR_NAME}/${EPISODE_DIR_NAME}/${EPISODE_ARCHIVE_DIR_NAME}/`,
     );
-    const diaries = list(diary, `${DIARY_DIR_NAME}/`);
+    const diaries = list(diary, `${DIARY_DIR_NAME}/`, true);
 
     const head = {
       dir: memDir,
@@ -10046,14 +10630,15 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
       // facts.md 也给 path（与其余三组同一口径）：界面上一处取值、一处使用
       facts: {
         path: `${MEMORY_DIR_NAME}/facts.md`,
-        bytes: factsStat.bytes ?? 0,
-        mtime: factsStat.mtime,
+        bytes: factsStat?.size ?? 0,
+        mtime: factsStat?.mtime.toISOString() ?? null,
         sections,
       },
       files,
       episodes,
       archive,
       diary: diaries,
+      incomplete,
       // 整理节奏：cron 原文（布防与否看启动日志与 timers）
       maintain: { cron: this.deps.config.wake.memoryMaintainCron },
       empty: factsContent === '' && files.length === 0 && episodes.length === 0 && diaries.length === 0,
@@ -10064,7 +10649,7 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
 
     // 单文件：限制在 workspace/ 之内（记忆文件全在那下面）
     const normalized = asked.replace(/\\/gu, '/').trim();
-    if (normalized === '' || normalized.includes('..') || normalized.startsWith('/') || isAbsolute(normalized)) {
+    if (!memoryHistoryPath(this.deps.dataDir, normalized) && normalized !== 'MEMORIES/INDEX.md') {
       throw badRequest(`记忆文件路径非法：${asked}`);
     }
     const base = resolve(this.deps.dataDir, 'workspace');
@@ -10072,18 +10657,36 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
     if (target !== base && !target.startsWith(`${base}${sep}`)) {
       throw badRequest(`记忆文件必须落在 workspace/ 之内：${asked}`);
     }
-    const stat = statOrNull(target);
-    if (stat.content === null) throw notFound(`记忆文件 ${normalized} 不存在`, 'memory-not-found');
-    const truncated = stat.content.length > MEMORY_READ_MAX_CHARS;
+    const doc = readMemoryDocument(target, base);
+    if (doc === null) throw notFound(`记忆文件 ${normalized} 不存在、超出读取上限或无法读取`, 'memory-not-found');
+    const focusLine = url.searchParams.get('line');
+    if (focusLine !== null) {
+      const line = Number(focusLine);
+      if (!/^\d+$/u.test(focusLine) || !Number.isSafeInteger(line) || line < 1) {
+        throw badRequest('请提供有效的记忆行号。');
+      }
+      const hash = url.searchParams.get('lineHash');
+      const match = doc.lines[line - 1];
+      if (hash !== null && (!/^[a-f0-9]{64}$/u.test(hash) || match === undefined || hash !== memoryHash(match))) {
+        throw new HttpError(409, 'memory-line-changed', '记忆文件已更新，请重新搜索定位。');
+      }
+      if (match === undefined) throw notFound('该记忆行已不存在。');
+      const start = Math.max(0, line - 5);
+      const end = Math.min(doc.lines.length, line + 6);
+      const clip = (text: string): string => text.length <= 5000 ? text : `${text.slice(0, 5000)}…`;
+      const lines = doc.lines.slice(start, end).map(clip);
+      return { name: normalized, content: lines.join('\n'), focus: { firstLine: start + 1, line, lines } };
+    }
+    const truncated = doc.text.length > MEMORY_READ_MAX_CHARS;
     return {
       ...head,
       name: normalized,
-      bytes: stat.bytes ?? 0,
-      mtime: stat.mtime,
+      bytes: doc.bytes,
+      mtime: doc.mtime,
       truncated,
       content: truncated
-        ? `${stat.content.slice(0, MEMORY_READ_MAX_CHARS)}\n…[已截断：全文 ${stat.content.length} 字符]`
-        : stat.content,
+        ? `${doc.text.slice(0, MEMORY_READ_MAX_CHARS)}\n…[已截断：全文 ${doc.text.length} 字符]`
+        : doc.text,
     };
   }
 
@@ -10129,13 +10732,8 @@ private async frameworkNotesView(url: URL): Promise<Record<string, unknown>> {
  */
 function isUnderDir(child: string, dir: string): boolean {
   if (dir.trim() === '') return false;
-  const normalize = (p: string): string => {
-    const abs = resolve(p).replace(/[\\/]+$/u, '');
-    return process.platform === 'win32' ? abs.toLowerCase() : abs;
-  };
-  const c = normalize(child);
-  const d = normalize(dir);
-  return c === d || c.startsWith(`${d}\\`) || c.startsWith(`${d}/`);
+  const path = relative(resolve(dir), resolve(child));
+  return !isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`);
 }
 
 /**
@@ -10556,7 +11154,7 @@ interface McpProbeOutcome {
  */
 class McpProbeHost implements McpConnectionHost {
   // version 与 `main.ts` 的 AGENT_VERSION 同步（两处必须一起改）
-  readonly clientInfo = { name: 'irmia-agent', version: '0.1.0-beta.16' };
+  readonly clientInfo = { name: 'irmia-agent', version: '0.1.0-beta.31' };
   readonly protocolVersion = DEFAULT_PROTOCOL_VERSION;
   readonly progressHardCapMs = 60_000;
   readonly defaultRequestTimeoutMs: number;

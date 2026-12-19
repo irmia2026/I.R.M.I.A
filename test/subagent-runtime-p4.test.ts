@@ -159,10 +159,13 @@ test('P4.3 MCP tools/list 失败会关停池，不把半启动运行时交给会
   assert.equal(pool.closed, true);
 });
 
-test('P4.3 manager 端到端：coder project + review skill + Serena + 角色 pwsh 真装配且可调用', async (t) => {
+for (const useDefaultProject of [false, true]) {
+test(`P4.3 manager：coder project + review skill + Serena + 角色 pwsh（默认项目=${useDefaultProject}）`, async (t) => {
   const dir = temp(t);
   const project = join(dir, 'project');
   mkdirSync(project, {recursive: true});
+  const otherProject = join(dir, 'other-project');
+  mkdirSync(otherProject);
   writeSkill(join(dir, 'subagents', 'packs', 'runtime-test', 'skills', 'review'), 'review');
   writeMcp(dir, 'runtime-test', 'serena');
   mkdirSync(join(dir, 'subagents'), {recursive: true});
@@ -174,7 +177,7 @@ test('P4.3 manager 端到端：coder project + review skill + Serena + 角色 pw
   const log = await EventLog.open(join(dir, 'events'));
   t.after(() => log.close());
   const registry = new ToolRegistry();
-  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'safe_write', 'safe_edit', 'multi_edit', 'report', 'delegate', 'subagent', 'task', 'pwsh']) {
+  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'safe_write', 'safe_edit', 'multi_edit', 'report', 'subagent', 'task', 'pwsh']) {
     registry.register(definition(name));
   }
   const config = defaultConfig(dir);
@@ -185,7 +188,8 @@ test('P4.3 manager 端到端：coder project + review skill + Serena + 角色 pw
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const manager = new SubagentManager({
     dataDir: dir, log, registry, projection: emptyProjection(), persona: PERSONA, ds: {} as never,
-    config: () => config, now: () => new Date().toISOString(), timezone: 'Asia/Shanghai', projectRoots: [project],
+    config: () => config, now: () => new Date().toISOString(), timezone: 'Asia/Shanghai',
+    projectRoots: [project, otherProject], defaultProjectRoot: project,
     mcpPoolFactory: () => pool,
     runTurnFn: (async (deps: AgentLoopDeps) => {
       captured = deps;
@@ -194,7 +198,8 @@ test('P4.3 manager 端到端：coder project + review skill + Serena + 角色 pw
     }) as never,
   });
   await manager.start();
-  const handle = await manager.delegate({profileId: 'runtime-test', task: 'task', projectRoot: project}, {callId: 'call', turn: 1});
+  const handle = await manager.delegate({profileId: 'runtime-test', task: 'task',
+    ...(useDefaultProject ? {} : {projectRoot: project})}, {callId: 'call', turn: 1});
   for (let i = 0; i < 100 && captured === null; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   const deps = captured!;
   assert.equal(deps.workspaceRoot, realpathSync.native(project));
@@ -211,3 +216,4 @@ test('P4.3 manager 端到端：coder project + review skill + Serena + 角色 pw
   assert.equal(manager.status(handle.agentId)?.status, 'completed');
   assert.equal(pool.closed, true, 'turn 收尾后 MCP 生命周期关闭');
 });
+}

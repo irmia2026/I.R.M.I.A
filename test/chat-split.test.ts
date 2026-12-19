@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
-  SPLIT_MAX_CHARS, SPLIT_MIN_CHARS, charCount, pairsBalanced, softenDashes, splitForChat,
+  SPLIT_MAX_CHARS, SPLIT_MIN_CHARS, charCount, pairsBalanced, splitForChat,
 } from '../src/tools/chat-split.ts';
 
 /** YG 给的正例原文（他平时就是这么说话的） */
@@ -249,24 +249,20 @@ describe('分段 · 太短不拆（不足 12 字整段一条）', () => {
  */
 describe('分段 · 成对符号保护（内部不切 / 嵌套 / 未闭合保守）', () => {
   /** 每一对都长过 12 字，所以"没被切开"不可能是"太短不拆"兜住的 */
-  const protectedCases: Array<[string, string, string[] | null]> = [
-    // [名字, 原文, 期望分段；null = 必须整段一条]
-    ['括号', `他说（${'甲'.repeat(14)}，${'乙'.repeat(14)}）就走了`, null],
-    ['引号', `他喊“${'甲'.repeat(14)}，${'乙'.repeat(14)}”就没声了`, null],
-    ['书名号', `他翻《${'甲'.repeat(14)}，${'乙'.repeat(14)}》看了半天`, null],
-    ['嵌套两层', `他说（外面「${'甲'.repeat(12)}，${'乙'.repeat(12)}」这一层）就行了`, null],
-    ['嵌套三层', `他说（外「中『${'甲'.repeat(10)}，${'乙'.repeat(10)}』层」面）就行了`, null],
-    ['中英混用括号', `他说（${'甲'.repeat(14)}，${'乙'.repeat(14)})就行了`, null],
-    // 方括号那一条整体长过上限，所以允许在**括号外**的空格处断；要验的是括号没被劈开
-    ['方括号', `我收到的只有一行 [image/jpeg: ${'甲'.repeat(10)}.jpg] 加个临时链接`,
-      ['我收到的只有一行', `[image/jpeg: ${'甲'.repeat(10)}.jpg] 加个临时链接`]],
+  const protectedCases: Array<[string, string]> = [
+    ['括号', `他说（${'甲'.repeat(14)}，${'乙'.repeat(14)}）就走了`],
+    ['引号', `他喊“${'甲'.repeat(14)}，${'乙'.repeat(14)}”就没声了`],
+    ['书名号', `他翻《${'甲'.repeat(14)}，${'乙'.repeat(14)}》看了半天`],
+    ['嵌套两层', `他说（外面「${'甲'.repeat(12)}，${'乙'.repeat(12)}」这一层）就行了`],
+    ['嵌套三层', `他说（外「中『${'甲'.repeat(10)}，${'乙'.repeat(10)}』层」面）就行了`],
+    ['中英混用括号', `他说（${'甲'.repeat(14)}，${'乙'.repeat(14)})就行了`],
+    ['方括号', `我收到的只有一行 [image/jpeg: ${'甲'.repeat(10)}.jpg] 加个临时链接`],
   ];
 
   test('成对符号内部一个切点都不许有', () => {
-    for (const [name, text, want] of protectedCases) {
+    for (const [name, text] of protectedCases) {
       const out = splitForChat(text);
-      if (want === null) assert.deepEqual(out, [text], `${name}：内部不该被切开`);
-      else assert.deepEqual(out, want, `${name}：只许在括号外的空格处断`);
+      assert.deepEqual(out, [text], `${name}：保留整段`);
       assertSubstringsInOrder(out, text);
       assert.ok(pairsBalanced(text), `${name}：这一条本身是配齐的，走的应该是保护而不是保守`);
     }
@@ -275,7 +271,7 @@ describe('分段 · 成对符号保护（内部不切 / 嵌套 / 未闭合保守
   test('方括号不被劈成两条（实测 seq 3989/3991 那种切法）', () => {
     const text = '我收到的只有一行 [image/jpeg: 哈希.jpg] 加个临时链接，画面本身没进来呀。';
     const out = splitForChat(text);
-    assert.deepEqual(out, ['我收到的只有一行', '[image/jpeg: 哈希.jpg] 加个临时链接', '画面本身没进来呀']);
+    assert.deepEqual(out, ['我收到的只有一行 [image/jpeg: 哈希.jpg] 加个临时链接', '画面本身没进来呀']);
     for (const seg of out) {
       assert.ok(!(seg.includes('[') && !seg.includes(']')), `不许留下只开不闭的方括号：${JSON.stringify(seg)}`);
       assert.ok(!seg.startsWith('.'), `下一段不许以扩展名的点起头：${JSON.stringify(seg)}`);
@@ -352,19 +348,14 @@ describe('分段 · 不切碎英文标识符（server.ts 的教训）', () => {
     );
   });
 
-  test('真实案例：扩展名完整；破折号在**切完之后**才化开（用户 2026-10-02 更正）', () => {
+  test('真实案例：扩展名和破折号保留原样', () => {
     const text = '说认知的话，我分三层。\n第一层是现场——你正在这台机器上改代码，改的是 server.ts。';
-    // `——` 在切分时**不算断点**（连接号两边同一口气）→ 分段与旧口径一致；
-    // 切完再把它换成随机标点（这里注入 0 = 权重最大的「，」）
-    const out = splitForChat(text, { random: () => 0 });
-    assert.deepEqual(out, [
+    assert.deepEqual(splitForChat(text), [
       '说认知的话',
       '我分三层',
-      '第一层是现场，你正在这台机器上改代码',
+      '第一层是现场——你正在这台机器上改代码',
       '改的是 server.ts',
     ]);
-    assert.ok(!out.some((seg) => seg.includes('——')), '破折号不该留在发出去的话里');
-    assert.ok(out.some((seg) => seg.endsWith('server.ts')), '扩展名仍要完整');
   });
 
   test('长到超过上限时，也不从词中间劈开（同一句话逗号不断的形态）', () => {
@@ -403,59 +394,46 @@ describe('分段 · 超长的一段', () => {
     assert.deepEqual(splitForChat(long), [long]);
   });
 
-  test('汉字与英文/数字的交界是兜底断点，但两边都要成词', () => {
-    const mixed = `${'那'.repeat(15)}ABC${'么'.repeat(15)}`;
-    const out = splitForChat(mixed);
-    assert.ok(out.length > 1, '交界是兜底断点，不该让一条长到离谱');
-    assert.ok(out[0]!.endsWith('那'.repeat(15)), `在交界处断开，实际：${JSON.stringify(out)}`);
-    assert.equal(out.join(''), mixed, '断开处不丢字');
-    // 反过来：交界一侧只有一个字符时不算断点（旧规则会切出「在的 | 。」这种）
-    const thin = `${'那'.repeat(25)}A`;
-    assert.deepEqual(splitForChat(thin), [thin], '右边只有一个字符 → 不认这个交界');
+  test('混排的一句话保留空格和中英文交界', () => {
+    for (const text of [
+      '你先看看这版 React 组件能否直接复用到设置页',
+      '这个页面里的OpenAI模型设置需要挪到高级选项里',
+      '帮我检查一下　server.ts 里面处理这个事件的分支',
+      '这个文件大小现在是128MB需要重新压缩一遍',
+    ]) {
+      assert.ok(charCount(text) > SPLIT_MAX_CHARS);
+      assert.deepEqual(splitForChat(text), [text]);
+    }
   });
 
-  test('有空格时在空格处断开（但空格后还是汉字就不算边界）', () => {
-    // 空格后是 ASCII（真正的词边界）：可以在那儿断
-    const spaced = `${'那'.repeat(15)} ABC${'么'.repeat(10)}`;
-    const out = splitForChat(spaced);
-    assert.ok(out.length > 1, `该在空格处断开：${JSON.stringify(out)}`);
-    assert.equal(out.join(''), spaced.replace(' ', ''), '断开处除空格外不丢字');
+  test('英文词间的空格不会把一句话切成多条', () => {
+    const english = 'We can go over the details today';
+    assert.deepEqual(splitForChat(english), [english]);
+    const mixed = `先看看这句 ${english}`;
+    assert.deepEqual(splitForChat(mixed), [mixed]);
+  });
 
-    // 空格后还是汉字：那是中英混排的习惯性空格，不是词边界——
-    // 在那儿切会切出「slice、I11 | 的 data/events」这种把定语劈开的形态
-    const cjkAfter = `${'那'.repeat(15)} 么${'么'.repeat(10)}`;
-    assert.deepEqual(splitForChat(cjkAfter), [cjkAfter], '空格两边都是汉字 → 不当断点');
+  test('混排的长段可以在标点或主动换行处分段', () => {
+    const first = '我觉得 React 可以再试试';
+    const second = '其他几个方案明天再确认';
+    assert.deepEqual(splitForChat(`${first}？${second}`), [`${first}？`, second]);
+    assert.deepEqual(splitForChat(`${first}\n${second}`), [first, second]);
   });
 });
 
-describe('分段 · 破折号化开（用户 2026-10-02 的口径）', () => {
-  test('「——」按加权随机换成 ，/~ /.../。/！，越往后越少见', () => {
-    // 权重表 40/25/15/12/8：用确定的随机源逐个命中每一档（roll 落在哪一段就取哪个）
-    const table = ['，', '~', '...', '。', '！'];
-    const rolls = [0, 0.4, 0.65, 0.8, 0.92];
-    for (const [index, roll] of rolls.entries()) {
-      const out = softenDashes('不要这样——我说过了', () => roll);
-      assert.equal(out, `不要这样${table[index]}我说过了`, `roll=${roll} 应落到「${table[index]}」`);
+describe('分段 · 破折号保留原样', () => {
+  test('短句和配对失败的文本照样保留破折号', () => {
+    for (const text of ['这个——再说吧', '（这个——再找个时间详细说说吧。']) {
+      assert.deepEqual(splitForChat(text), [text]);
     }
   });
 
-  test('分布确实是递减的（不是均匀随机）', () => {
-    const counts = new Map<string, number>();
-    for (let i = 0; i < 4000; i += 1) {
-      const out = softenDashes('a——b');
-      counts.set(out.slice(1, -1), (counts.get(out.slice(1, -1)) ?? 0) + 1);
+  test('长段在破折号后切分时保留该符号，代码围栏内也保留原文', () => {
+    const first = `${'那'.repeat(18)}——`;
+    assert.deepEqual(splitForChat(`${first}再说点别的`), [first, '再说点别的']);
+    for (const fence of ['```', '~~~']) {
+      const code = `${fence}\nnpm run build -- --watch\n// a——b\n${fence}`;
+      assert.deepEqual(splitForChat(`看这段\n${code}\n就这样`), ['看这段', code, '就这样']);
     }
-    const order = ['，', '~', '...', '。', '！'];
-    const seen = order.map((mark) => counts.get(mark) ?? 0);
-    for (let i = 1; i < seen.length; i += 1) {
-      assert.ok(seen[i]! <= seen[i - 1]!, `「${order[i]}」不该比「${order[i - 1]}」更常见：${JSON.stringify(seen)}`);
-    }
-    assert.ok(seen[0]! > seen[4]! * 2, `首尾差距要明显（40 vs 8）：${JSON.stringify(seen)}`);
-  });
-
-  test('代码块与 ASCII 连字符一律不动', () => {
-    const fenced = '看这段\n```\nnpm run build -- --watch\n// a——b\n```\n就这样';
-    assert.equal(softenDashes(fenced), fenced, '围栏里是她的原文，改写等于篡改');
-    assert.equal(softenDashes('用 --flag 跑 pwsh -NoProfile'), '用 --flag 跑 pwsh -NoProfile', 'ASCII 连字符是词的一部分');
   });
 });

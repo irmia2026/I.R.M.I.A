@@ -985,9 +985,9 @@ describe('M5-10 前缀命中：连续 step 的历史段逐字节冻结', () => {
 
     // ⑤ 抖动只允许出现在"每轮本就变化的部分"：此刻层（时刻行 + 任务卡 step 号）
     const nowVariants = new Set(h.requests.map(r => nowLayerOf(r)));
-    assert.equal(nowVariants.size, STEPS, '此刻层逐 step 变化（它本来就不构成命中单元）');
+    assert.equal(nowVariants.size, 2, '固定时钟下此刻层只有首步和续步两种');
     const taskCards = new Set(h.requests.map(r => /当前任务：[^\n]*/.exec(nowLayerOf(r))?.[0] ?? ''));
-    assert.equal(taskCards.size, STEPS, '任务卡段逐 step 变化');
+    assert.equal(taskCards.size, 1, '同一任务的标题不随步数改变');
   });
 
   test('同一历史 + 不同 now：只有状态层时间行变化，其余字节全冻结', () => {
@@ -1127,7 +1127,7 @@ describe('M5-10 前缀命中：连续 step 的历史段逐字节冻结', () => {
 
     // 抖动确实只在"每个 step 本就该变"的那一条上（时刻 + 任务卡的步数）
     const nowVariants = new Set(h.requests.map(r => nowLayerOf(r)));
-    assert.equal(nowVariants.size, STEPS, '此刻层逐 step 变化');
+    assert.equal(nowVariants.size, 2, '固定时钟下此刻层只有首步和续步两种');
   });
 });
 

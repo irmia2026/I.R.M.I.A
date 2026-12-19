@@ -136,9 +136,13 @@ describe('persona-edit', () => {
   });
 
   test('允许编辑 RELATIONSHIPS/ 下一级（不存在则创建）', async () => {
+    const book = [
+      '---', 'kind: person', 'target: 用户', 'identities:', '  - onebot:12345', 'sessions: []',
+      'updated: 2026-12-16', 'sources: []', '---', '', '## 关系', '喜欢安静。', '',
+    ].join('\n');
     const res = await api('/api/commands/persona-edit', {
       method: 'POST',
-      body: JSON.stringify({ file: 'RELATIONSHIPS/用户.md', content: '# 用户\n\n喜欢安静。\n' }),
+      body: JSON.stringify({ file: 'RELATIONSHIPS/用户.md', content: book }),
     });
     assert.equal(res.status, 200);
     const created = readFileSync(join(dir, 'data', 'persona', 'RELATIONSHIPS', '用户.md'), 'utf8');

@@ -63,7 +63,6 @@ const Map<String, int> kPendingCopy = <String, int>{
   //（新增导航标签是唯一允许抬高的情形，已在此注明）。
   // 2026-11-05：新增「子代理」导航标签（更多 → 子代理）⇒ 34 → 35；同上。
   'lib/app.dart': 35,
-  'lib/pages/memory_page.dart': 28,
   'lib/pages/logs_widgets.dart': 24,
   'lib/ui_kit.dart': 25,
   'lib/auth_gate.dart': 19,

@@ -19,7 +19,9 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
+import { defaultConfig } from '../src/config/config.ts';
 import { EventLog } from '../src/log/event-log.ts';
 import type {
   AppEvent, AssistantMessage, BudgetConsumed, InputClaimed, InputRequeued, ModelLane, ModelReasoningEcho, Projection,
@@ -33,10 +35,14 @@ import {
   accumulateReasoningEchoTotals, deriveRequest, runTurn, STEP_PREWARM_TIMEOUT_MS,
   type AgentLoopDeps, type AgentLoopPersona,
 } from '../src/runtime/agent-loop.ts';
+import { createSubagentTools, SubagentManager } from '../src/runtime/subagent-manager.ts';
 import type { ReasoningEchoRepair } from '../src/model/render.ts';
+import { recover } from '../src/runtime/recover.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { ToolRegistry, type ToolDefinition } from '../src/tools/registry.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { createAdminTools } from '../src/tools/admin.ts';
+import { TimerStore } from '../src/wake/timer-store.ts';
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
 
@@ -189,6 +195,455 @@ function ofType<T extends AppEvent>(events: AppEvent[], type: T['type']): T[] {
 function wakeManual(harness: Harness, note = '看一眼日志'): AppEvent {
   return harness.append('wake/manual', { note });
 }
+
+function channelInput(harness: Harness, text: string, chatId = 'A', attachments?: unknown[]): AppEvent {
+  return harness.append('wake/channel', { channel: 'onebot', chatType: 'c2c', person: chatId, chatId,
+    text, messageId: `message-${harness.log.latestSeq() + 1}`, msgSeq: harness.log.latestSeq() + 1,
+    ...(attachments === undefined ? {} : { attachments }),
+  });
+}
+
+function registerRealSpeak(harness: Harness, extra: Record<string, unknown> = {}): {
+  registry: ToolRegistry; posted: string[];
+} {
+  const posted: string[] = [];
+  const tools = createAdminTools({ timers: new TimerStore(null),
+    emit: (type, data) => { harness.append(type, data); },
+    speakTyping: { typingEffect: false, charsPerMinute: 90 },
+    replyPoster: { post: async (_target, text) => { posted.push(text); return { ok: true, status: 200 }; } },
+    ...extra,
+  });
+  const registry = makeRegistry();
+  registry.register(tools.byName('speak'));
+  return { registry, posted };
+}
+
+test('开轮批次渲染：同批文字和表情包合成一条 user utterance', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '今晚看电影哦');
+  const sticker = channelInput(h, '', 'A', [{ type: 'image', name: 'smile.webp' }]);
+  const { registry } = registerRealSpeak(h);
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'say', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"看电影呀"}' }] },
+    { text: '' },
+  ]);
+  await runTurn(h.depsOf(model.ds, { registry }), [opener, sticker]);
+  const input = model.requests[0]!.input;
+  const merged = input.filter(item => item.role === 'user'
+    && JSON.stringify(item.content).includes('smile.webp'));
+  assert.equal(merged.length, 1, '同一批的文字与表情必须合在一个 user 消息里');
+  assert.match(JSON.stringify(merged[0]!.content), /今晚看电影哦/);
+  assert.match(JSON.stringify(merged[0]!.content), /同一会话连发 2 条/);
+  assert.doesNotMatch(JSON.stringify(input), /本轮追加输入/);
+});
+
+test('开轮后批次外的同会话补充：本轮不答，deferred 留给下一轮', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '帮我改图');
+  const supplement = channelInput(h, '保留原来的颜色');
+  const { registry, posted } = registerRealSpeak(h);
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'old', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"按旧要求改好了"}' }] },
+    { text: '' },
+  ]);
+  const reason = await runTurn(h.depsOf(model.ds, { registry }), [opener]);
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.deepEqual(posted, [], '没看到补充之前，第一段不能发出去');
+  assert.equal(model.requests.length, 1);
+  assert.doesNotMatch(JSON.stringify(model.requests[0]!.input), /保留原来的颜色/,
+    '批次外的补充不能进本轮请求');
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [supplement.seq]);
+  const claims = ofType<InputClaimed>(await h.readAll(), 'input/claimed');
+  assert.deepEqual(claims.map(claim => claim.data.wakeSeqs), [[opener.seq]]);
+});
+
+test('后台轮：请求前排队的目标会话消息不打断 speak，也不提前认领', async t => {
+  const h = await makeHarness(t);
+  const timer = h.append('wake/timer', { timerId: 'notice', scheduledAt: NOW, firedAt: NOW });
+  const queued = channelInput(h, '后台开轮前已收到');
+  const { registry, posted } = registerRealSpeak(h);
+  let beforeSecondRequest!: AppEvent;
+  registry.register({ name: 'work', description: '准备提醒', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { beforeSecondRequest = channelInput(h, '第二次请求前已收到'); return { content: '完成' }; },
+  });
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'say1', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"提醒你一件事"}' },
+      { callId: 'work', name: 'work', arguments: '{}' }] },
+    { toolCalls: [{ callId: 'say2', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"提醒的补充说明"}' }] },
+    { text: '' },
+  ]);
+  assert.deepEqual(await runTurn(h.depsOf(model.ds, { registry }), [timer]), { kind: 'completed' });
+  assert.deepEqual(posted, ['提醒你一件事', '提醒的补充说明']);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [queued.seq, beforeSecondRequest.seq]);
+});
+
+test('后台轮：请求后真的来消息，同一步后续 speak 也不再发送', async t => {
+  const h = await makeHarness(t);
+  const timer = h.append('wake/timer', { timerId: 'notice', scheduledAt: NOW, firedAt: NOW });
+  const { registry, posted } = registerRealSpeak(h);
+  const model = fakeModel([{ toolCalls: [
+    { callId: 'first', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"等下提醒你"}' },
+    { callId: 'second', name: 'speak', arguments: '{"to":"onebot:c2c:B","text":"另一条待发的话"}' },
+  ] }]);
+  let late!: AppEvent;
+  const stream = model.ds.stream.bind(model.ds);
+  t.mock.method(model.ds, 'stream', async (request: DsRequest) => {
+    late = channelInput(h, '模型请求发出后收到');
+    return stream(request);
+  });
+
+  assert.deepEqual(await runTurn(h.depsOf(model.ds, { registry }), [timer]), { kind: 'deferred' });
+  assert.deepEqual(posted, []);
+  assert.equal(model.requests.length, 1);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [late.seq]);
+  const results = ofType<ToolResult>(await h.readAll(), 'tool/result');
+  assert.match(results[0]!.data.content, /发言被打断/);
+  const skipped = (await h.readAll()).find(event => event.type === 'tool/skipped' && event.data.callId === 'second');
+  assert.ok(skipped?.type === 'tool/skipped');
+  assert.match(skipped.data.content, /本轮已让位/);
+});
+
+test('委托人改令可以打断发往另一会话的首个 speak', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '去给 B 发消息');
+  const { registry, posted } = registerRealSpeak(h);
+  const model = fakeModel([{ toolCalls: [
+    { callId: 'say', name: 'speak', arguments: '{"to":"onebot:c2c:B","text":"在吗？"}' },
+  ] }]);
+  const stream = model.ds.stream.bind(model.ds);
+  let correction!: AppEvent;
+  t.mock.method(model.ds, 'stream', async (request: DsRequest) => {
+    correction = channelInput(h, '别发，先给我看');
+    return stream(request);
+  });
+  assert.deepEqual(await runTurn(h.depsOf(model.ds, { registry }), [opener]), { kind: 'deferred' });
+  assert.deepEqual(posted, []);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [correction.seq]);
+  assert.match(ofType<ToolResult>(await h.readAll(), 'tool/result')[0]!.data.content, /发言被打断/);
+});
+
+test('非 speak 工具结束后：新消息 deferred，下一轮再处理', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '开始处理');
+  const { registry } = registerRealSpeak(h);
+  let late!: AppEvent;
+  registry.register({ name: 'work', description: '执行一次操作', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { late = channelInput(h, '补充一句'); return { content: '完成' }; },
+  });
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'work', name: 'work', arguments: '{}' }] },
+    { text: '不该走到这一步' },
+  ]);
+  const reason = await runTurn(h.depsOf(model.ds, { registry }), [opener]);
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.equal(model.requests.length, 1, '工具结束后不再向同一轮追加请求');
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [late.seq]);
+
+  const lateEvent = (await h.readAll()).find(event => event.seq === late.seq)!;
+  const model2 = fakeModel([
+    { toolCalls: [{ callId: 'say', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"收到补充"}' }] },
+    { text: '' },
+  ]);
+  const reason2 = await runTurn(h.depsOf(model2.ds, { registry }), [lateEvent]);
+  assert.deepEqual(reason2, { kind: 'completed' });
+  assert.deepEqual(h.projection.pending, []);
+});
+
+test('同一批读完收到先别写：保留读回执，跳过下一组并在新一轮只认领一次', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '先读再写');
+  const { registry } = registerRealSpeak(h);
+  let correction!: AppEvent;
+  let writes = 0;
+  registry.register({ name: 'read_probe', description: '读取', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { correction = channelInput(h, '先别写'); return { content: '读到原文' }; },
+  });
+  registry.register({ name: 'write_probe', description: '写入', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'destructive', timeoutMs: 1000,
+    handler: async () => { writes += 1; return { content: '已写入' }; },
+  });
+  const model = fakeModel([{ toolCalls: [
+    { callId: 'read', name: 'read_probe', arguments: '{}' },
+    { callId: 'write', name: 'write_probe', arguments: '{}' },
+  ] }]);
+  assert.deepEqual(await runTurn(h.depsOf(model.ds, { registry }), [opener]), { kind: 'deferred' });
+  assert.equal(writes, 0);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [correction.seq]);
+  const events = await h.readAll();
+  assert.equal(events.filter(e => e.type === 'tool/call' && e.data.callId === 'write').length, 0);
+  assert.equal(events.filter(e => e.type === 'tool/skipped' && e.data.callId === 'write').length, 1);
+
+  const next = fakeModel([{ text: '收到，先不写。' }]);
+  await runTurn(h.depsOf(next.ds, { registry }), [correction]);
+  const input = next.requests[0]!.input;
+  assert.equal(input.filter(item => item.type === 'message' && item.role === 'user'
+    && JSON.stringify(item.content).includes('先别写')).length, 1);
+  assert.ok(input.some(item => item.type === 'function_call_output' && item.call_id === 'read' && item.output === '读到原文'));
+  assert.ok(input.some(item => item.type === 'function_call_output' && item.call_id === 'write' && item.output.includes('未执行')));
+  assert.deepEqual(ofType<InputClaimed>(await h.readAll(), 'input/claimed').map(event => event.data.wakeSeqs),
+    [[opener.seq], [correction.seq]]);
+
+  const later = channelInput(h, '再核对一次');
+  const replay = fakeModel([{ text: '已核对' }]);
+  await runTurn(h.depsOf(replay.ds, { registry }), [later]);
+  const history = replay.requests[0]!.input;
+  const firstCall = history.findIndex(item => item.type === 'function_call' && item.call_id === 'read');
+  assert.notEqual(firstCall, -1);
+  assert.deepEqual(history.slice(firstCall, firstCall + 4).map(item =>
+    'call_id' in item ? [item.type, item.call_id] : [item.type]), [
+    ['function_call', 'read'], ['function_call', 'write'],
+    ['function_call_output', 'read'], ['function_call_output', 'write'],
+  ], '后续历史仍应成批回传，不被当时到达的补充消息拆开');
+});
+
+test('同群另一人的新消息按原规则排队，不提前拦下发起人的下一组工具', async t => {
+  const h = await makeHarness(t);
+  const send = (person: string, text: string) => h.append('wake/channel', {
+    channel: 'onebot', chatType: 'group', chatId: 'G', person, text, messageId: person,
+  });
+  const opener = send('A', '开始两组工作');
+  let other!: AppEvent;
+  let checks = 0;
+  h.registry.register({ name: 'first_probe', description: '第一组', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { other = send('B', '另一位群成员有个问题'); return { content: '完成' }; },
+  });
+  h.registry.register({ name: 'second_probe', description: '第二组', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { checks += 1; return { content: '完成' }; },
+  });
+  const model = fakeModel([{ toolCalls: [
+    { callId: 'first', name: 'first_probe', arguments: '{}' },
+    { callId: 'second', name: 'second_probe', arguments: '{}' },
+  ] }]);
+  assert.deepEqual(await runTurn(h.depsOf(model.ds, { registry: h.registry }), [opener]), { kind: 'deferred' });
+  assert.equal(checks, 1);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [other.seq]);
+});
+
+test('子代理显式改令：当前工具收尾，旧步骤未执行，同一调用重投只接续一次', async t => {
+  const h = await makeHarness(t);
+  const model = fakeModel([{ toolCalls: [
+    { callId: 'child-read', name: 'safe_read', arguments: '{}' },
+    { callId: 'child-next', name: 'grep', arguments: '{}' },
+  ] }, { text: '已经调整任务。' }]);
+  const dataDir = h.depsOf(model.ds).workspaceRoot!;
+  const config = defaultConfig(dataDir);
+  config.subagents.enabled = true;
+  const manager = new SubagentManager({ dataDir, log: h.log, registry: h.registry,
+    projection: h.projection, persona: PERSONA, ds: model.ds, config: () => config,
+    now: () => NOW, timezone: TIMEZONE,
+  });
+  const control = createSubagentTools(manager).find(tool => tool.name === 'subagent')!;
+  let agentId = '';
+  let nextCalls = 0;
+  const sendCorrection = () => control.handler({ action: 'message', agentId, message: '先别继续旧步骤', interrupt: true },
+    { callId: 'interrupt-child', turn: 1 } as never);
+  h.registry.register({ name: 'safe_read', description: '读取', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { await sendCorrection(); await sendCorrection(); return { content: '原始结果' }; },
+  });
+  h.registry.register({ name: 'grep', description: '后续步骤', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { nextCalls += 1; return { content: '旧要求' }; },
+  });
+  await manager.start();
+  ({ agentId } = await manager.delegate({ task: '按原要求处理' }, { callId: 'delegate-one', turn: 1 }));
+  for (let i = 0; i < 300 && manager.status(agentId)?.status !== 'completed'; i++) await delay(10);
+  assert.equal(nextCalls, 0);
+  assert.equal(manager.status(agentId)?.status, 'completed');
+  assert.equal(model.requests.length, 2);
+  assert.ok(model.requests[1]!.input.some(item => item.type === 'function_call_output' && item.output === '原始结果'));
+  const events = (await h.readAll()).filter(event => event.agentId === agentId);
+  assert.deepEqual(ofType<TurnEnd>(events, 'turn/end').map(e => e.data.reason.kind), ['deferred', 'completed']);
+  assert.equal(events.filter(e => e.type === 'wake/manual' && e.data.note.includes('先别继续旧步骤')).length, 1);
+});
+
+test('子代理重启：未完成的改令可续接，已完成的改令从日志确认消费', async t => {
+  for (const phase of ['accepted', 'claimed', 'committed'] as const) {
+    const labels = {accepted: '改令入队，续轮尚未开始', claimed: '已认领改令，模型轮尚未结束',
+      committed: '轮次已提交，会话文件尚未确认'};
+    await t.test(labels[phase], {timeout: 7000}, async t => {
+      const h = await makeHarness(t);
+      let release!: () => void;
+      const crashBoundary = new Promise<void>(resolve => { release = resolve; });
+      const stall = () => new Promise<never>(() => {});
+      const model = fakeModel([{ text: '原任务完成' }, { text: '收到改令' }]);
+      const { workspaceRoot: dataDir = '' } = h.depsOf(model.ds);
+      const config = defaultConfig(dataDir);
+      config.subagents.enabled = true;
+      const setup = { dataDir, registry: h.registry, persona: PERSONA, config: () => config,
+        now: () => NOW, timezone: TIMEZONE };
+      const manager = new SubagentManager({ ...setup, log: h.log, projection: h.projection,
+        ds: model.ds,
+        runTurnFn: async (deps, wakes) => {
+          if (!wakes.some(wake => wake.type === 'wake/manual' && wake.data.note.includes('先别写文件'))) {
+            if (phase === 'accepted') {
+              await runTurn(deps, wakes);
+              release();
+              return stall();
+            }
+            return runTurn(deps, wakes);
+          }
+          if (phase === 'committed') {
+            await runTurn(deps, wakes);
+          } else {
+            const stream = deps.ds.stream.bind(deps.ds);
+            t.mock.method(deps.ds, 'stream', async (request: DsRequest) => {
+              if (!JSON.stringify(request.input).includes('先别写文件')) return stream(request);
+              release();
+              return stall();
+            });
+            return runTurn(deps, wakes);
+          }
+          release();
+          return stall();
+        },
+      });
+      await manager.start();
+      const { agentId } = await manager.delegate({ task: '原任务' }, { callId: 'before-crash', turn: 1 });
+      if (phase === 'accepted') {
+        await crashBoundary;
+        assert.equal(manager.status(agentId)?.status, 'running');
+      } else {
+        for (let i = 0; i < 300 && manager.status(agentId)?.status !== 'completed'; i++) await delay(10);
+        assert.equal(manager.status(agentId)?.status, 'completed');
+      }
+      const correction = { interrupt: true, requestId: 'before-crash-correction' };
+      manager.message(agentId, '先别写文件', correction);
+      await crashBoundary;
+      h.log.close();
+
+      const recovered = await recover({ dataDir, now: () => new Date(NOW) });
+      try {
+        const resumed = fakeModel([{ text: '重新接续。' }]);
+        const reopened = new SubagentManager({ ...setup, log: recovered.log, projection: recovered.projection,
+          ds: resumed.ds });
+        await reopened.start();
+        assert.equal(reopened.status(agentId)?.status, 'interrupted');
+        reopened.message(agentId, '先别写文件', correction);
+        assert.equal(reopened.status(agentId)?.status, 'interrupted', '重复请求不得自行开启恢复');
+        if (phase !== 'committed') {
+          reopened.resume(agentId);
+          for (let i = 0; i < 300 && reopened.status(agentId)?.status !== 'completed'; i++) await delay(10);
+          assert.equal(reopened.status(agentId)?.status, 'completed');
+          assert.equal(resumed.requests.length, 1);
+          assert.equal(resumed.requests[0]!.input.filter(item => item.type === 'message' && item.role === 'user'
+            && JSON.stringify(item.content).includes('先别写文件')).length, 1);
+        } else {
+          assert.equal(resumed.requests.length, 0);
+        }
+        const wakes = [];
+        for await (const event of recovered.log.readAll()) {
+          if (event.type === 'wake/manual' && event.agentId === agentId && event.data.note.includes('先别写文件')) wakes.push(event.seq);
+        }
+        assert.equal(wakes.length, 1, '两次启动仍指向同一条原始改令');
+      } finally {
+        recovered.log.close();
+        recovered.lock.release();
+      }
+    });
+  }
+});
+
+test('单批上限 8 条：余下消息不混进同一轮，第二拍处理', async t => {
+  const h = await makeHarness(t);
+  const inputs = Array.from({ length: 11 }, (_, i) => channelInput(h, `补充 ${i}`));
+  const { registry, posted } = registerRealSpeak(h);
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'say', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"一起收到"}' }] },
+    { text: '' },
+  ]);
+  const reason = await runTurn(h.depsOf(model.ds, { registry }), inputs.slice(0, 8));
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.deepEqual(posted, [], '还有三条没进来，不能先答');
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), inputs.slice(8).map(item => item.seq));
+
+  const all = await h.readAll();
+  const receipt = ofType<ToolResult>(all, 'tool/result')[0]!.data.content;
+  assert.match(receipt, /发言暂缓/);
+  assert.doesNotMatch(receipt, /刚|被打断/);
+  const rest = inputs.slice(8).map(item => all.find(event => event.seq === item.seq)!);
+  const model2 = fakeModel([
+    { toolCalls: [{ callId: 'say2', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"剩下的也收到"}' }] },
+    { text: '' },
+  ]);
+  const reason2 = await runTurn(h.depsOf(model2.ds, { registry }), rest);
+  assert.deepEqual(reason2, { kind: 'completed' });
+  assert.deepEqual(posted, ['剩下的也收到']);
+  assert.deepEqual(h.projection.pending, []);
+});
+
+test('被事件过滤器排除的输入不因工具回执水位被认领；本轮 deferred', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '你好');
+  const registry = makeRegistry();
+  let hidden!: AppEvent;
+  registry.register({ name: 'work', description: '执行一次操作', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'none', timeoutMs: 1000,
+    handler: async () => { hidden = channelInput(h, '这条没有进入请求'); return { content: '完成' }; },
+  });
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'work', name: 'work', arguments: '{}' }] },
+    { text: '结束' },
+  ]);
+  const reason = await runTurn(h.depsOf(model.ds, {
+    registry, eventFilter: event => event.seq !== hidden?.seq,
+  }), [opener]);
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.equal(model.requests.length, 1);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [hidden.seq]);
+});
+
+test('已发送一段后插话：保留已送达段，剩余不补发，deferred', async t => {
+  const h = await makeHarness(t);
+  const opener = channelInput(h, '你好');
+  const sent: string[] = [];
+  let late!: AppEvent;
+  const { registry } = registerRealSpeak(h, { replyPoster: { post: async (_target, text) => {
+    sent.push(text);
+    if (sent.length === 1) late = channelInput(h, '我补充一句');
+    return { ok: true, status: 200 };
+  } } });
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'old', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"甲乙丙丁戊，己庚辛壬癸子"}' }] },
+    { text: '' },
+  ]);
+  const reason = await runTurn(h.depsOf(model.ds, { registry }), [opener]);
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.deepEqual(sent, ['甲乙丙丁戊'], '已送达的保留，剩余段不再补发');
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [late.seq]);
+  const results = (await h.readAll()).filter(event => event.type === 'tool/result');
+  assert.match(results[0]!.data.content, /己庚辛壬癸子/);
+});
+
+test('跨会话插话：GUI 轮被 QQ 消息打断，本轮同样 deferred', async t => {
+  const h = await makeHarness(t);
+  const opener = wakeManual(h, '打开界面');
+  let late!: AppEvent;
+  const registry = makeRegistry();
+  registry.register({
+    name: 'fake_speak', description: '发言替身', parameters: {}, executionMode: 'exclusive',
+    sideEffect: 'idempotent', timeoutMs: 1000,
+    handler: async (_args, ctx) => {
+      // 轮从 GUI(local) 开，插话来自 QQ；不是同一个会话，但人确实开口了。
+      late = channelInput(h, 'QQ 里补一句');
+      ctx.deferTurn?.();
+      return { content: '发言被打断：他紧接着又补了一句「QQ 里补一句」。' };
+    },
+  });
+  const model = fakeModel([
+    { toolCalls: [{ callId: 'say', name: 'fake_speak', arguments: '{}' }] },
+    { text: '不该继续这一步' },
+  ]);
+  const reason = await runTurn(h.depsOf(model.ds, { registry }), [opener]);
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.equal(model.requests.length, 1, '跨会话插话之后也不许继续跑同一轮');
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [late.seq]);
+});
 
 // ──────────────────────────────── ① 循环退出 ────────────────────────────────
 
@@ -809,23 +1264,20 @@ test('v31 回归：todo 工具写进 STATE 的清单，在同轮后续 step 的�
   assert.equal(blockCountOf(0), 1, '第 1 步有固定块');
   assert.ok(!nowLayerOf(0).includes('未完成计划：'), '第 1 步：清单是这一步才写的');
 
-  // ② 第 2 步起：固定块没了，但**待办照样在**——这正是这条用例要守的那条性质
-  for (const n of [1, 2]) {
-    assert.equal(blockCountOf(n), 0, `第 ${n + 1} 步不再发固定块（v31）`);
-    const now = nowLayerOf(n);
-    assert.ok(now.includes('当前任务：看目录'), `第 ${n + 1} 步：任务卡读 STATE 的当前任务`);
-    assert.ok(now.includes('未完成计划：'), `第 ${n + 1} 步：未完成计划还在（她动手期间看得见待办）`);
-    assert.ok(now.includes('- 看目录'), `第 ${n + 1} 步：第一项在`);
-    assert.ok(now.includes('- 看日志尾部'), `第 ${n + 1} 步：第二项在`);
-    assert.ok(now.includes('- 写结论'), `第 ${n + 1} 步：第三项在`);
-    assert.ok(now.includes(`已 ${n + 1} 步`), `第 ${n + 1} 步：步数跟着这一 step 走`);
-  }
-
-  // ③ 她第 3 步把第一项划掉 → 第 4 步的请求里那一项就没了（清单跟着 STATE 走，不是一份死快照）
+  assert.equal(blockCountOf(1), 0);
+  assert.equal(blockCountOf(2), 0);
+  assert.match(nowLayerOf(1), /^当前任务：看目录$/mu);
+  assert.doesNotMatch(nowLayerOf(1), /- 看目录/u);
+  assert.match(nowLayerOf(1), /- 看日志尾部/u);
+  assert.match(nowLayerOf(1), /- 写结论/u);
+  assert.match(nowLayerOf(2), /^当前任务：看目录$/mu);
+  assert.match(nowLayerOf(2), /未完成计划：共 3 项。完整清单可用 todo 查询/u);
+  assert.doesNotMatch(nowLayerOf(2), /- 看日志尾部|- 写结论/u);
   const last = nowLayerOf(3);
-  assert.ok(last.includes('未完成计划：'), '第 4 步：清单还在');
-  assert.ok(!last.includes('- 看目录'), '第 4 步：划掉的那一项不进"未完成计划"');
-  assert.ok(last.includes('- 看日志尾部') && last.includes('- 写结论'), '第 4 步：没划掉的两项照旧在');
+  assert.match(last, /^当前任务：看日志尾部$/mu);
+  assert.match(last, /未完成计划：共 2 项/u);
+  assert.doesNotMatch(last, /看目录|- 看日志尾部/u);
+  assert.match(last, /- 写结论/u);
 });
 
 test('M2-2 请求可重建：同一批日志事件重新派生，请求字节一致', async (t) => {
@@ -1156,69 +1608,22 @@ function speakStandIn(
   };
 }
 
-test('中途插话销账：她看见的那条输入当场记进本轮账，下一轮不再被认领（同一问题不答两遍）', async (t) => {
+test('中途插话不销账：工具结束后 deferred，消息留在队列等下一轮', async (t) => {
   const harness = await makeHarness(t);
   const opener = wakeManual(harness, '你能看见框架的告警吗');
   const stand = speakStandIn(harness, { claim: true });
-  // interruptEpoch 与销账口同门：真实装配里两者一起给（子代理链两样都没有，见 agent-loop）
-  const depsOf = (ds: DsClient): AgentLoopDeps =>
-    harness.depsOf(ds, { registry: stand.registry, interruptEpoch: () => 0 });
-
   const model = fakeModel([
     { text: '我先回一句。', toolCalls: [{ callId: 'call_1', name: 'fake_speak', arguments: '{}' }] },
     { text: '好，我重新说。' },
   ]);
-  await runTurn(depsOf(model.ds), [opener]);
-
+  const reason = await runTurn(harness.depsOf(model.ds, { registry: stand.registry }), [opener]);
+  assert.deepEqual(reason, { kind: 'deferred' });
+  assert.equal(model.requests.length, 1, '本轮到此收住，不再为插话追加请求');
   const claims = ofType<InputClaimed>(await harness.readAll(), 'input/claimed');
-  assert.equal(claims.length, 2, '本轮两笔账：turn 开头一笔 + 被打断时补记一笔');
+  assert.equal(claims.length, 1, '本 turn 只认领开轮那一批；插话不销账');
   assert.deepEqual(claims[0]!.data, { turn: 1, wakeSeqs: [opener.seq], claimCounts: [0] });
-  assert.deepEqual(claims[1]!.data, {
-    turn: 1, wakeSeqs: [stand.interjected().seq], claimCounts: [0],
-  }, '补记的那笔挂在**同一个 turn** 上（销账要能挡住下一轮的重答）');
-  assert.deepEqual(harness.projection.pending, [], '她看见了它，它就不该留在队列里');
-
-  // 下一轮：那条插话不许再被认领——旧代码正是在这里把它又答了一遍
-  const next = wakeManual(harness, '好吧，我去检查一下');
-  const model2 = fakeModel([{ text: '嗯。' }]);
-  await runTurn(depsOf(model2.ds), [next]);
-  const last = ofType<InputClaimed>(await harness.readAll(), 'input/claimed').at(-1)!;
-  assert.deepEqual(last.data.wakeSeqs, [next.seq], '下一轮只认领新到的那条');
-});
-
-test('中途插话销账（新口径）：进了哪一份请求就销哪一笔——她先看到再开口也不会被重答一遍', async (t) => {
-  // 2026-10-02 实测：打断不一定发生在"她开口的那一下"。他说话时她可能正在想、正在跑工具，
-  // 于是她**先看到、再开口**——旧口径（只在 speak 的打断分支销账）这时不销账，那条唤醒留在
-  // 队列里，下一轮又被认领一次，同一个问题答两遍（样本：wake/channel seq 7969 在 turn 168
-  // 已经答过，turn 169 的 input/claimed 里又出现一次）。
-  //
-  // 新口径：**送进这一份请求的输入就是她看见的输入**，在组装请求的那一步销账。
-  const harness = await makeHarness(t);
-  const opener = wakeManual(harness, '在忙吗');
-  const stand = speakStandIn(harness, { claim: false });
-  const depsOf = (ds: DsClient): AgentLoopDeps =>
-    harness.depsOf(ds, { registry: stand.registry, interruptEpoch: () => 0 });
-
-  const model = fakeModel([
-    { text: '我看一眼。', toolCalls: [{ callId: 'call_1', name: 'fake_speak', arguments: '{}' }] },
-    { text: '看完了，你说的那句我也接住了。' },
-  ]);
-  await runTurn(depsOf(model.ds), [opener]);
-
-  const claims = ofType<InputClaimed>(await harness.readAll(), 'input/claimed');
-  assert.equal(claims.length, 2, '本轮两笔账：turn 开头一笔 + 那条插话进了下一步的请求、当场补记一笔');
-  assert.deepEqual(claims[0]!.data, { turn: 1, wakeSeqs: [opener.seq], claimCounts: [0] });
-  assert.deepEqual(claims[1]!.data, {
-    turn: 1, wakeSeqs: [stand.interjected().seq], claimCounts: [0],
-  }, '补记的那笔挂在**同一个 turn** 上（销账要能挡住下一轮的重答）');
-  assert.deepEqual(harness.projection.pending, [], '她看见了它，它就不该留在队列里');
-
-  // 下一轮：那条插话不许再被认领——旧代码正是在这里把它又答了一遍
-  const next = wakeManual(harness, '好吧，我去检查一下');
-  const model2 = fakeModel([{ text: '嗯。' }]);
-  await runTurn(depsOf(model2.ds), [next]);
-  const last = ofType<InputClaimed>(await harness.readAll(), 'input/claimed').at(-1)!;
-  assert.deepEqual(last.data.wakeSeqs, [next.seq], '下一轮只认领新到的那条');
+  assert.deepEqual(harness.projection.pending.map(item => item.wakeSeq), [stand.interjected().seq],
+    '没进过本轮请求的输入必须留在队列里，下一轮完整处理');
 });
 
 test('没进过任何请求的输入不许销账：它留在队列里等下一轮（不许吞掉她没看见的消息）', async (t) => {
@@ -1734,7 +2139,8 @@ function channelWakeData(person: string, messageId: string, msgSeq: number): unk
 test('★ v76①：通道轮 ⇒ 本轮那条带名字；历史那条仍是裸 openid（真循环链路）', async (t) => {
   const harness = await makeHarness(t);
   // 历史里先有一条旧通道消息（她上一次被叫醒的那条）
-  harness.append('wake/channel', channelWakeData('OLDOPENID-0001', 'm-old', 10));
+  const old = harness.append('wake/channel', channelWakeData('OLDOPENID-0001', 'm-old', 10));
+  harness.append('input/claimed', { turn: 0, wakeSeqs: [old.seq], claimCounts: [0] });
   // 本轮叫醒她的是一条**新的**通道消息
   const wake = harness.append('wake/channel', channelWakeData('NEWOPENID-0002', 'm-new', 11));
   const model = fakeModel([{ text: '好。' }]);
@@ -1755,7 +2161,8 @@ test('★ v76①：通道轮 ⇒ 本轮那条带名字；历史那条仍是裸 o
 test('★ v76 P4：同一 turn 内历史前段被改写 ⇒ 写一条 render/history-rewrite（只留痕、请求照发）', async (t) => {
   const harness = await makeHarness(t);
   // 历史里先有一条**带图**的通道消息：它进历史 item 的字节里带 input_image。
-  harness.append('wake/channel', { ...(channelWakeData('OPENID', 'm-cat', 1) as object), attachments: [{ type: 'image/png', name: 'cat.png', url: CAT_URL }] });
+  const old = harness.append('wake/channel', { ...(channelWakeData('OPENID', 'm-cat', 1) as object), attachments: [{ type: 'image/png', name: 'cat.png', url: CAT_URL }] });
+  harness.append('input/claimed', { turn: 0, wakeSeqs: [old.seq], claimCounts: [0] });
   const wake = wakeManual(harness, '再走一步');
   const model = fakeModel([
     { text: '第一步。', toolCalls: [{ callId: 'call_1', name: 'read_file', arguments: '{"file_path":"a.txt"}' }] },

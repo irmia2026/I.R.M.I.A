@@ -9,11 +9,14 @@ import 'package:irmia_gui/pages/overview_page.dart';
 import 'package:irmia_gui/theme.dart';
 import 'package:irmia_gui/ui_kit.dart';
 
-/// 运行情况页的两张新卡（v33）：「外部会话」与「框架提示」。
+/// 运行情况页的「框架提示」卡（v33）。
 ///
-/// 数据用 IrmiaApi 替身直接喂，不发真实请求——断言的是一行摆成什么样（名字退到 openid、
-/// 未读徽章只在该有的时候出现、空态是灰字而不是空表），以及**两张卡各自的三态**：
-/// 一张读失败不该把另一张或整页拖进错误态。
+/// 数据用 IrmiaApi 替身直接喂，不发真实请求——断言的是一条提示摆成什么样（徽章、理由、
+/// 引用、来源、时刻），以及这张卡自己的三态：读失败或正在读时不该把整页拖进错误态。
+///
+/// 2026-12-14：「外部会话」卡已从本页移走（会话清单并进聊天页的第二个视图），
+/// 这张文件里的会话卡用例随之删掉；「本页不再读 /api/sessions」由
+/// `overview_sessions_poll_test.dart` 钉着。
 class _FakeApi extends IrmiaApi {
   _FakeApi(this.routes, {this.fail = const <String>{}, this.gate}) : super(baseUrl: 'http://127.0.0.1:1');
 
@@ -22,14 +25,14 @@ class _FakeApi extends IrmiaApi {
   /// 要抛错的路径（模拟单条端点读不到）
   final Set<String> fail;
 
-  /// 非空时这两条端点先挂住，直到 [release]——用来观察"数据还没到"那一态
+  /// 非空时框架提示端点先挂住，直到 [release]——用来观察"数据还没到"那一态
   final Completer<void>? gate;
 
   void release() => gate?.complete();
 
   @override
   Future<dynamic> get(String path, {Duration? timeout}) async {
-    if (gate != null && (path == '/api/sessions' || path == '/api/framework-notes')) {
+    if (gate != null && path == '/api/framework-notes') {
       await gate!.future;
     }
     if (fail.contains(path)) throw const ApiError(500, '主进程没有响应');
@@ -37,7 +40,7 @@ class _FakeApi extends IrmiaApi {
   }
 }
 
-/// 基础数据：状态与用量照常（两张卡之外的页面内容不该受影响）
+/// 基础数据：状态与用量照常（框架提示卡之外的页面内容不该受影响）
 Map<String, dynamic> _base() => {
       '/api/stats/dashboard': {
         'state': 'idle',
@@ -54,29 +57,6 @@ Map<String, dynamic> _base() => {
       // 「当前上下文构成」那一块：这里只负责让它**读到数**（空态），
       // 免得这份用例里多出一行跟它无关的「读取失败」——四态本身由 overview_context_test 钉
       '/api/context/breakdown': {'empty': true},
-    };
-
-/// 三个会话：一个群@（有未读、有名字）、一个群（没名字、没未读）、一个单聊
-Map<String, dynamic> _sessions() => {
-      'sessions': [
-        {
-          'sid': 'qq:group-at:G001', 'channel': 'qq-official', 'chatType': 'group-at', 'chatId': 'G001',
-          'person': 'OPENID-A', 'name': '技术群', 'messages': 12, 'unread': 3, 'readUpToSeq': 9,
-          'lastText': '在吗', 'lastSeenAt': '2026-09-30T02:00:00.000Z',
-        },
-        {
-          'sid': 'qq:group:G002', 'channel': 'qq-official', 'chatType': 'group', 'chatId': 'G002',
-          'person': 'OPENID-B', 'name': null, 'messages': 40, 'unread': 0, 'readUpToSeq': 40,
-          'lastText': '聊完了', 'lastSeenAt': '2026-09-30T01:00:00.000Z',
-        },
-        {
-          'sid': 'qq:c2c:OPENID-C', 'channel': 'qq-official', 'chatType': 'c2c', 'chatId': 'OPENID-C',
-          'person': 'OPENID-C', 'name': '用户', 'messages': 5, 'unread': 0, 'readUpToSeq': 5,
-          'lastText': '晚安', 'lastSeenAt': '2026-09-30T00:30:00.000Z',
-        },
-      ],
-      'contacts': {'qq:group-at:G001': '技术群', 'qq:c2c:OPENID-C': '用户'},
-      'unreadTotal': 3,
     };
 
 /// 一条注入预警 + 一条严重告警 + 上下文审计两类（缓存破坏哨兵 / 上下文归因）
@@ -119,19 +99,17 @@ Map<String, dynamic> _notes() => {
     };
 
 _FakeApi _apiWith({
-  Map<String, dynamic>? sessions,
   Map<String, dynamic>? notes,
   Set<String> fail = const <String>{},
   Completer<void>? gate,
 }) {
   return _FakeApi({
     ..._base(),
-    '/api/sessions': sessions ?? _sessions(),
     '/api/framework-notes': notes ?? _notes(),
   }, fail: fail, gate: gate);
 }
 
-/// 页面比视口高：不给足高度的话 ListView 不会把那两张卡建出来，finder 就找不到东西
+/// 页面比视口高：不给足高度的话 ListView 不会把下面那张卡建出来，finder 就找不到东西
 Future<void> _pump(WidgetTester tester, _FakeApi api) async {
   final state = AppState(api: api);
   addTearDown(state.dispose);
@@ -151,60 +129,17 @@ Future<void> _pumpState(WidgetTester tester, AppState state) async {
 }
 
 void main() {
-  testWidgets('外部会话卡：有未读的那行把数字摆出来，0 条的那行不摆徽章', (tester) async {
+  testWidgets('外部会话卡已移除：页面上不再有那张卡，其余卡片照常', (tester) async {
+    // 2026-12-14 用户要求：会话清单并进了聊天页的第二个视图，运行情况页不再重复摆一份。
+    // 本文件只留一句反向断言；「整页不再请求 /api/sessions」由
+    // `overview_sessions_poll_test.dart` 从请求那一侧钉着。
     await _pump(tester, _apiWith());
 
-    expect(find.text('外部会话'), findsOneWidget);
-    // 摘要行：几个群聊 / 几个单聊 / 合计多少条未读
-    expect(find.text('2 个群聊 · 1 个单聊 · 合计 3 条未读'), findsOneWidget);
-
-    // 三行各按"人起的名字"与"退到 openid"显示
-    expect(find.text('技术群'), findsOneWidget);
-    expect(find.text('G002'), findsOneWidget, reason: '群聊没起名字时退回会话的 openid（不是最后发言那位）');
-    expect(find.text('用户'), findsOneWidget);
-
-    // 本卡的底线：有未读必须看得见那个数字
-    expect(find.text('未读 3'), findsOneWidget);
-    expect(find.text('未读 0'), findsNothing, reason: '0 条不摆徽章——每行挂一个的话，真有未读的那行就不显眼了');
-    expect(find.text('来过 12 条'), findsOneWidget);
-    expect(find.text('群聊@'), findsOneWidget);
-
-    // 副标题（用户 ② 指定）：只讲这张卡收什么、消息去哪
-    // 2026-10-04 改准：原来是"消息**自动**存入信箱"——那把我们做不到的那半（官方 Bot 得先推
-    // 给我们）说成了自动成立的事实。现在这句只承诺我们这侧真做得到的那半：**推过来的**进信箱。
-    expect(find.text('经由消息适配器添加的会话。平台推给我们的消息存入信箱，由 Agent 自行查看。'), findsOneWidget);
-    expect(find.textContaining('消息自动存入信箱'), findsNothing,
-        reason: '"自动"是那句做不到的承诺，改准之后不许再回来');
-    expect(find.textContaining('官方接口只推'), findsNothing,
-        reason: '用户 ② 把这句换掉了——原先它是防误读用的，现在挂在哪由他定');
-  });
-
-  testWidgets('外部会话卡：一条未读都没有时给一行灰字，不摆那几行', (tester) async {
-    final read = _sessions();
-    read['sessions'] = [
-      for (final row in read['sessions'] as List)
-        {...(row as Map).cast<String, dynamic>(), 'unread': 0},
-    ];
-    await _pump(tester, _apiWith(sessions: read));
-
-    expect(find.text('2 个群聊 · 1 个单聊 · 合计 0 条未读'), findsOneWidget,
-        reason: '摘要行照常答"她有几个群聊"');
-    expect(find.text('没有积累的消息（信箱里是空的；群里没 @ 她的消息，要官方 Bot 先推给我们才进得来）。'),
-        findsOneWidget,
-        reason: '空态要连"为什么可能是空的"一起说：光写"没有消息"会把"根本没送到"糊成"没有"');
-    expect(find.text('技术群'), findsNothing, reason: '安静是常态：不摆一屏"来过 N 条"的零信息行');
-  });
-
-  testWidgets('外部会话卡：读不到时走 StateBlock.error，另一张卡与整页照常', (tester) async {
-    await _pump(tester, _apiWith(fail: {'/api/sessions'}));
-
-    expect(find.textContaining('外部会话读取失败'), findsOneWidget);
-    expect(find.text('重试'), findsOneWidget, reason: '失败态要带重试，别让人只能刷新整页');
-
-    // 一张卡读失败不拖累另一张，也不把整页打成错误态
-    expect(find.text('框架提示'), findsOneWidget);
-    expect(find.text('注入预警'), findsOneWidget);
-    expect(find.text('无法获取运行数据'), findsNothing);
+    expect(find.text('外部会话'), findsNothing);
+    expect(find.textContaining('未读'), findsNothing, reason: '未读徽章随卡一起移走');
+    expect(find.text('框架提示'), findsOneWidget, reason: '卡走了，页面其余部分还在');
+    expect(find.text('今日用量'), findsOneWidget);
+    expect(find.text('当前上下文构成'), findsOneWidget);
   });
 
   testWidgets('框架提示卡：注入预警摆出理由与引用，告警摆出等级与来源', (tester) async {
@@ -273,30 +208,29 @@ void main() {
     expect(find.textContaining('读取失败'), findsNothing, reason: '空数组不是错，不许走失败态');
   });
 
-  testWidgets('框架提示卡：读不到时走 StateBlock.error，外部会话卡照常', (tester) async {
+  testWidgets('框架提示卡：读不到时走 StateBlock.error，页面其余部分照常', (tester) async {
     await _pump(tester, _apiWith(fail: {'/api/framework-notes'}));
 
     expect(find.textContaining('框架提示读取失败'), findsOneWidget);
-    expect(find.text('未读 3'), findsOneWidget, reason: '两张卡的三态互不牵连');
+    expect(find.text('无法获取运行数据'), findsNothing, reason: '一张附加卡读不到不许把整页打成错误态');
+    expect(find.text('今日用量'), findsOneWidget);
+    expect(find.text('当前上下文构成'), findsOneWidget);
   });
 
-  testWidgets('两张卡都在三态里：数据没到之前是加载态，不是空态', (tester) async {
-    // 挂住那两条端点：这时主数据已到（整页加载态已过），两张卡停在"正在读"
+  testWidgets('框架提示卡：数据没到之前是加载态，不是空态', (tester) async {
+    // 挂住框架提示端点：这时主数据已到（整页加载态已过），卡片停在"正在读"
     final gate = Completer<void>();
     final api = _apiWith(gate: gate);
     await _pump(tester, api);
 
-    expect(find.text('正在读外部会话…'), findsOneWidget);
     expect(find.text('正在读框架提示…'), findsOneWidget);
-    expect(find.text('没有积累的消息（信箱里是空的；群里没 @ 她的消息，要官方 Bot 先推给我们才进得来）。'),
-        findsNothing, reason: '"还没读到"与"真的没有"糊成一句话，人就分不清了');
-    expect(find.text('没有需要你知道的事。'), findsNothing);
+    expect(find.text('没有需要你知道的事。'), findsNothing, reason: '"还没读到"与"真的没有"糊成一句话，人就分不清了');
 
     api.release();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byType(StateBlock), findsNothing, reason: '数据到了之后三态块要收干净');
-    expect(find.text('未读 3'), findsOneWidget);
+    expect(find.text('注入预警'), findsOneWidget);
   });
 
   // ── 已恢复的告警：不该再显示成「红色严重」（服务端标了「已恢复」） ──
@@ -391,7 +325,6 @@ void main() {
     dashboard['stateNote'] = '预算暂停已解除（turn 层）：当刻没有一层停在撞线状态，照常值守';
     final api = _FakeApi({
       ...routes,
-      '/api/sessions': _sessions(),
       '/api/framework-notes': _notes(),
     });
     // 状态词来自轮询那一拍（`pollOnce`）；先跑一拍，再建页面看它摆了哪句话

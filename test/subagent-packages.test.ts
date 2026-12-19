@@ -97,7 +97,7 @@ test('P4.4 真安装 researcher：解锁并运行；篡改包后 verify 重新�
   t.after(() => log.close());
   const registry = new ToolRegistry();
   for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'safe_write', 'safe_edit', 'multi_edit',
-    'http_get', 'http_post', 'http_download', 'web_search', 'report', 'delegate', 'subagent', 'task']) {
+    'http_get', 'http_post', 'http_download', 'web_search', 'report', 'subagent', 'task']) {
     registry.register(tool(name));
   }
   const config = defaultConfig(dir);

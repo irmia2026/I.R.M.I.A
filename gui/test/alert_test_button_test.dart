@@ -86,6 +86,9 @@ void main() {
     addTearDown(tester.view.reset);
     final api = _FakeApi({
       '/api/config': _config(),
+      '/api/config?source=saved': {
+        'channels': {'qqOfficial': {'commandWrites': ['message.recall']}},
+      },
       '/api/keys': {
         'qqAppId': {'configured': false, 'mask': null},
         'qqClientSecret': {'configured': false, 'mask': null},
@@ -111,6 +114,28 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
   }
+
+  testWidgets('QQ 群授权保留待重启配置，只提交用户选中的变更', (tester) async {
+    final api = await pump(tester);
+    final panel = find.byKey(const ValueKey('qq-group-controls'));
+    await tester.ensureVisible(panel);
+    await tester.tap(find.text('群管理').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final mute = find.byKey(const ValueKey('qq-grant-group.mute'));
+    await tester.ensureVisible(mute);
+    await tester.tap(mute);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final save = find.text('保存（1 项改动）');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(api.posts.last.body['fields'], {
+      'channels.qqOfficial.commandWrites': ['message.recall', 'group.mute'],
+    });
+  });
 
   Finder testBtn() => find.byKey(const ValueKey('alert-test'));
 

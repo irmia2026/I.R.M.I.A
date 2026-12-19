@@ -312,6 +312,8 @@ export function noticeLineText(
   const duration = secs === undefined ? '' : ` ${secs} 秒`;
 
   switch (notice.noticeType) {
+    case 'qq_group_update':
+      return notice.channel === 'qq-official' && notice.detail?.['label'] ? '['+notice.detail['label']+']' : null;
     case 'group_ban': {
       /**
        * **全员禁言**与"某个人被禁言"的分界是**协议事实**，两条判据任一成立即算：

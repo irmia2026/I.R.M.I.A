@@ -107,7 +107,7 @@ test('服务：目录里没有入口 → not-installed，并且说清该怎么�
   const svc = new ManagedProtocolService({ dir, discover: () => null });
   const status = await svc.start();
   assert.equal(status.state, 'not-installed');
-  assert.match(status.detail, /下载/);
+  assert.match(status.detail, /请先准备该平台的协议端发行包/);
 });
 
 test('服务：端到端——拉起假协议端 → 探到端口 → 读出配置 → ready → 停掉', async () => {

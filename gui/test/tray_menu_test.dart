@@ -13,6 +13,11 @@ import 'package:irmia_gui/shell/tray.dart';
 /// 这一组只钉菜单与分发（不碰插件、不弹真托盘）：`trayMenuItems` 与 `dispatchTrayMenu`
 /// 都是纯函数，正好可以把"哪一项做什么、写得说不说得清"钉住。
 void main() {
+  test('Linux 托盘可以重启后台，同时保留独立的退出策略', () {
+    final items = trayMenuItems(const ZhStrings(), includeSystemActions: false, includeRestart: true);
+    expect(items.any((item) => item.key == kTrayKeyRestart && item.label == '重启后台'), isTrue);
+    expect(items.any((item) => item.key == kTrayKeyQuitAll), isFalse);
+  });
   group('菜单内容', () {
     test('五项 + 两个分隔线：顺序与 key 固定', () {
       final items = trayMenuItems(const ZhStrings());

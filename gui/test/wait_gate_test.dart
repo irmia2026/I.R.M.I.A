@@ -86,6 +86,8 @@ void main() {
       final api = _FakeApi();
       final state = AppState(api: api);
       addTearDown(state.dispose);
+      // 这一组测的是「运行情况」页的重挂取数；默认首页已改为会话管理，先切过去。
+      state.setPage('overview');
       tester.view.physicalSize = const Size(1400, 1800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);

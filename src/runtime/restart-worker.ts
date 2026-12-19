@@ -79,6 +79,9 @@ import {
 export const SELF_RESTART_PATH = 'self-restart' as const;
 
 export interface RestartWorkerOptions {
+  /** Linux desktop instances keep their separate config/data roots and chosen port. */
+  preserveInstance?: boolean;
+  configPath?: string;
   /** 旧实例的 pid（可能两个：进程自己的 pid + `lock.json` 里那个；都要等它们消失） */
   oldPids: number[];
   /** 安装根（新实例的 cwd） */
@@ -122,7 +125,7 @@ export interface RestartWorkerIo {
    */
   probeHealth: (host: string, port: number, timeoutMs: number) => Promise<HealthProbe>;
   /** 起新的后端；返回它的 pid（起不来就抛） */
-  spawnBackend: (input: { nodeExe: string; entry: string; root: string; logPath: string }) => number;
+  spawnBackend: (input: { nodeExe: string; entry: string; root: string; logPath: string; instanceArgs?: string[] }) => number;
   /** 停掉 GUI 进程（按 exe 全路径匹配，分隔符/大小写无关）；返回停掉的 pid */
   stopGui: (guiExe: string) => number[];
   /** 拉起 GUI；返回它的 pid（起不来就返回 0） */
@@ -207,6 +210,8 @@ export function parseRestartWorkerArgs(argv: readonly string[]): WorkerArgsResul
   return {
     ok: true,
     options: {
+      ...(argv.includes('--preserve-instance') ? { preserveInstance: true } : {}),
+      ...(argValue(argv, '--config-file') === null ? {} : { configPath: argValue(argv, '--config-file')! }),
       oldPids,
       root,
       nodeExe,
@@ -228,6 +233,11 @@ export function parseRestartWorkerArgs(argv: readonly string[]): WorkerArgsResul
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ', 1)[0];
+      if (state === 'Z' || state === 'X') return false;
+    }
     process.kill(pid, 0);
     return true;
   } catch (err) {
@@ -395,6 +405,9 @@ export async function runRestartWorker(options: RestartWorkerOptions, io: Restar
   try {
     spawned = io.spawnBackend({
       nodeExe: options.nodeExe, entry: options.entry, root: options.root, logPath: options.backendLog,
+      ...(options.preserveInstance ? { instanceArgs: [
+        '--config', options.configPath ?? options.root, '--data-dir', options.dataDir, '--port', String(options.port),
+      ] } : {}),
     });
     io.log(`[拉起器] 已拉起新实例 pid=${spawned}（cwd=${options.root}）`);
   } catch (err) {
@@ -660,11 +673,11 @@ export function backendSpawnArgv(entry: string, maxOldSpaceMb: number = MAX_OLD_
  * 拉起器是 detached 起的，它的环境就是服务端那一刻的环境——所以"临时调大一次"只需
  * 在起服务端之前设这个变量，不必改任何脚本。
  */
-function spawnBackendDetached(input: { nodeExe: string; entry: string; root: string; logPath: string }): number {
+function spawnBackendDetached(input: { nodeExe: string; entry: string; root: string; logPath: string; instanceArgs?: string[] }): number {
   if (!existsSync(input.nodeExe)) throw new Error(`没有这个 node 运行时：${input.nodeExe}`);
   if (!existsSync(input.entry)) throw new Error(`没有这个入口：${input.entry}`);
   const fd = openSync(input.logPath, 'a');
-  const child = spawn(input.nodeExe, backendSpawnArgv(input.entry, resolveMaxOldSpaceMb(process.env)), {
+  const child = spawn(input.nodeExe, [...backendSpawnArgv(input.entry, resolveMaxOldSpaceMb(process.env)), ...(input.instanceArgs ?? [])], {
     cwd: input.root,
     detached: true,
     windowsHide: true,
@@ -700,6 +713,9 @@ async function main(argv: readonly string[]): Promise<number> {
     return 2;
   }
   const options = parsed.options;
+  // Only the Linux desktop launcher opens an IPC channel. Do not retire the old
+  // backend until this worker has validated its arguments and acknowledged startup.
+  process.send?.({ type: 'irmia-restart-ready', pid: process.pid });
   const io = realIo();
   io.trace = (line) => {
     appendTrace(options.traceLog, line);

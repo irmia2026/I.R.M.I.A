@@ -68,6 +68,13 @@ export type TurnEndReason =
   | { kind: 'aborted'; cause: 'user' | 'signal' | 'shutdown' | 'stop' }
   | { kind: 'interrupted' }
   /**
+   * 本 turn 主动让位给入轮后到达的同会话新消息（v98，见 `docs/message-burst-design.md`）。
+   *
+   * 与 `interrupted` 的区别：这不是异常，也不是用户停机；工具已经跑完、已发内容保留，
+   * 新消息没有被认领，下一拍会作为一个完整批次开新 turn。
+   */
+  | { kind: 'deferred' }
+  /**
    * **这一轮没能正常说完，但已收到的部分留着、输入不退回**（2026-10-18；两处来源，各带自己的
    * `reason`，观测面上一眼可分）：
    *
@@ -221,6 +228,7 @@ export interface ChannelRenderContext {
 }
 
 export interface StepStart extends EventEnvelope<'step/start', {
+  relationshipScope?: string | null;
   affect?: AffectStepReceipt;
   /** 独立亲密层的本步渲染收据；老日志与关闭/非私聊轮次没有。 */
   intimacy?: IntimacyStepReceipt;
@@ -351,6 +359,73 @@ export interface ToolResult extends EventEnvelope<'tool/result', {
   error?: { message: string; code: string };
 }> {}
 
+/** One atomic receipt for a proposed call that never acquired a dispatch record. */
+export interface ToolSkipped extends EventEnvelope<'tool/skipped', {
+  turn: number; step: number; callId: string; name: string; arguments: string; content: string;
+}> {}
+
+/**
+ * PTC（2026-12-16）：pwsh 脚本通过 `irmia-ptc` 桥发起的嵌套工具调用。
+ * **internal**——中间结果不让模型直接看到（模型只看父 pwsh 的最终 stdout），
+ * 但调用与结果必须留审计；`parentCallId` 指回父 `tool/call` 的 callId。
+ */
+export interface PtcCall extends EventEnvelope<'ptc/call', {
+  turn: number; step: number;
+  parentCallId: string;
+  callId: string;
+  tool: string;
+  /** 原始 JSON 文本；与 tool/call 一样保留原文，失败时也便于复盘。 */
+  arguments: string;
+}> {}
+
+/** PTC 嵌套调用结果（internal；只存预览，完整 content 只回给脚本）。 */
+export interface PtcResult extends EventEnvelope<'ptc/result', {
+  turn: number; step: number;
+  parentCallId: string;
+  callId: string;
+  tool: string;
+  status: ToolResultStatus;
+  /** 嵌套工具返回的原始字符数（截断前） */
+  chars: number;
+  /** 实际回给脚本的字符数 */
+  returnedChars: number;
+  truncated: boolean;
+  preview: string;
+  durationMs: number;
+  error?: { message: string; code: string };
+}> {}
+
+/**
+ * 紧急通知的投递审计（2026-12-16）：
+ *   - `owner-alert`：给主人的模型余额不足 / 连续失败通知；
+ *   - `blocked-session`：给被拉黑会话本身的一次性通知。
+ * internal：不进模型上下文；余额不足类的“给 IRMIA 看见”走独立的 `notice/visible`。
+ */
+export interface NoticeSent extends EventEnvelope<'notice/sent', {
+  kind: 'owner-alert' | 'blocked-session';
+  category: string;
+  targetSid: string;
+  /** 外部会话 key：拉黑提示要能进那条会话的时间线（owner-alert 留空）。 */
+  targetKey?: string;
+  text: string;
+  ok: boolean;
+  error?: string;
+  actor?: string;
+  actorKind?: 'owner' | 'agent';
+}> {}
+
+/**
+ * 余额不足类通知的 model-visible 回显：让 IRMIA 下一轮知道“已经通知主人（或失败）”。
+ * **不唤醒她**；只随下一条请求进入上下文。拉黑/连续失败不写这条。
+ */
+export interface NoticeVisible extends EventEnvelope<'notice/visible', {
+  category: string;
+  text: string;
+  ok: boolean;
+  targetSids: string[];
+  fingerprint?: string;
+}> {}
+
 // ──────────────────────────────── 唤醒与定时器 ────────────────────────────────
 
 export interface WakeTimer extends EventEnvelope<'wake/timer', {
@@ -479,8 +554,7 @@ export interface WakeManual extends EventEnvelope<'wake/manual', {
    *     `noteUserSpoke` 的绕行）都靠 `via !== undefined` 一刀切，所以这一种自动沿用；
    *   • 与 `'dream'` / `'mcp'` 同：这条 note **不是用户打的话**（界面该走框架卡片）。
    *
-   * **它不受 `maintenanceWindowOf` 那道 6 小时闸约束**：那条闸管的是此刻层那一行提示，
-   * 而这一种是**独立的一条真唤醒**（判据与迟滞写在 `real-loop.ts` 的
+   * 这条唤醒独立于维护窗口的六小时间隔（判据与迟滞写在 `real-loop.ts` 的
    * `handleCompactionSoonWarning` 方法头里——一句话：**每个压缩周期每档（80% / 95%）只报一次**）。
    */
   /**
@@ -1050,6 +1124,8 @@ export interface ChannelTopic extends EventEnvelope<'channel/topic', {
  * 自己不读字节——render 是纯函数。
  */
 export interface ImageAttached extends EventEnvelope<'image/attached', {
+  /** Native desktop images carry their producing call, including batched tool calls. */
+  callId?: string;
   /** 宿主可解析的图片标识（当前就是工作目录内的路径） */
   key: string;
   /** MIME：`image/png` / `image/jpeg` …，用于拼 data URL */
@@ -1578,6 +1654,7 @@ export interface InstanceTakeover extends EventEnvelope<'instance/takeover', {
 
 export interface InputClaimed extends EventEnvelope<'input/claimed', {
   turn: number; wakeSeqs: number[]; claimCounts: number[];
+  reason?: 'conversation-blocked';
 }> {}
 
 export interface InputDeadLetter extends EventEnvelope<'input/dead-letter', {
@@ -1722,6 +1799,8 @@ export interface SnapshotCheckpoint extends EventEnvelope<'snapshot/checkpoint',
 
 export interface CompactionSummary extends EventEnvelope<'compaction/summary', {
   coveredUpToSeq: number; summary: string;
+  /** 她主动 compact/reset 时写下的原因（可选；自动压缩没有这一格）。 */
+  reason?: string;
 }> {}
 
 /**
@@ -1790,22 +1869,8 @@ export interface CompactionDecision extends EventEnvelope<'compaction/decision',
    */
   trigger?: 'history-tokens' | 'echo-chars';
   /**
-   * **本轮给出的维护窗口**（2026-10-11 加，可选；internal 观测面）。
-   *
-   * 为什么寄在这条事件上、而不是另立一个事件类型：它是**每轮恰好一条**的那张留痕
-   * （`TurnRunner.run` 收尾写一次），而"这一轮该不该给她一条维护窗口信号"与压缩判定是
-   * **同一批材料算出来的**（`historyTokens` / `thresholdTokens` 就是那三个窗口里的第一个）。
-   * 一 turn 一行 ⇒ "上一次维护窗口是哪一刻给的"在日志里只有这一处答案（那道 6 小时的闸
-   * 就是从它读的，见 `render.ts` 的 `lastMaintenanceWindowAt`），不必把状态记在进程内存里
-   * ——重启之后内存里那份就没了，而这道闸恰恰要跨重启成立。
-   *
-   * **它是 Internal 观测**：`compaction/decision` 本来就不进她的上下文（`visibility: 'internal'`），
-   * 所以这一格**不改请求字节、不动 `RENDER_VERSION`**。真正进她上下文的是此刻层那一行
-   * （`维护窗口：…`），它在**渲染**那一侧、由宿主算好递进去——两者是同一件事的两面：
-   * 这一格回答"框架给过没有"（复盘/限流），那一行是她看到的话。
-   *
-   * **缺席 = 这一轮没有窗口**（绝大多数轮次都是这一支）：不许写成 `reason: null` 那种占位，
-   * 那会把"没给"与"给了但没记"混成一种形状。
+   * 本轮维护窗口的判定结果，仅供内部观测。没有窗口时省略此字段。
+   * 上一次窗口的时间用于跨重启维持六小时间隔。
    */
   maintenanceWindow?: {
     /** 触发的是哪一条（三个之一；顺序即优先级，见 `render.ts` 的 `maintenanceWindowOf`） */
@@ -1945,8 +2010,15 @@ export interface ConfigChanged extends EventEnvelope<'config/changed', {
  * 四操作枚举是写入路径与存储之间的稳定接口；计数与文件真实动作一一对应（internal，不进上下文）。
  */
 export interface MemoryMaintained extends EventEnvelope<'memory/maintained', {
-  /** 整理日期（YYYY-MM-DD，与 budget/rollover 同口径） */
+  /** 整理执行日期；新日志使用声明的业务时区，旧日志为 UTC 日期。 */
   date: string;
+  timezone?: string;
+  diaryDate?: string;
+  diarySources?: string[];
+  mergedSources?: string[];
+  diaryStatus?: 'written' | 'fallback' | 'existing' | 'no-material' | 'failed';
+  diaries?: Array<{ date: string; sources: string[]; file: string | null; status: 'written' | 'fallback' | 'existing' | 'no-material' | 'failed' }>;
+  diaryDeferredDates?: string[];
   ops: { add: number; update: number; invalidate: number; noop: number };
   /** 被合并的 episode 份数 */
   mergedCount: number;
@@ -2785,6 +2857,9 @@ export interface HookFired extends EventEnvelope<'hook/fired', {
 
 export interface SpeakSent extends EventEnvelope<'speak/sent', {
   channel: 'log' | 'notify' | 'reply-url'; chars: number;
+  media?: { type: string; name?: string; previewRef?: string };
+  /** Each delivered bubble already has a separate external archive receipt. */
+  recordedBubbles?: true;
   /**
    * 投递到了哪个会话（`log` 路不带：那是本机对话流，没有会话 id）。
    *
@@ -3554,6 +3629,8 @@ export interface StickerSent extends EventEnvelope<'sticker/sent', {
   source: 'active' | 'passive';
   tag: string;
   stickerId: string;
+  sid?: string;
+  messageId?: string;
   position: 'after' | 'before' | 'only';
   dice?: number;
   affect?: { dominant: string; value: number };
@@ -3653,7 +3730,36 @@ export interface WakeSubagent extends EventEnvelope<'wake/subagent', {
 
 // ──────────────────────────────── 联合类型 ────────────────────────────────
 
+export type ExternalChange =
+  | { kind: 'policy'; key: string; values: { blocked?: boolean | null; blockedBy?: 'owner' | 'agent' | null;
+      reply?: 'normal' | 'mention' | 'record' | null; proactive?: boolean | null; relationship?: boolean | null } }
+  | { kind: 'identity'; key: string; personId: string | null; name?: string; role?: 'contact' | 'trusted' | 'owner'; evidenceSeq?: number }
+  | { kind: 'relationship'; key: string; agreements: string; observations: string; sourceSeqs: number[]; actor: 'local' | 'agent' | 'light';
+      reviewed?: { key: string; throughSeq: number } }
+  | { kind: 'review'; key: string; throughSeq: number }
+  | { kind: 'read'; key: string; throughSeq: number }
+  // 删除会话（墓碑，2026-12-14）：**不删日志**——只记下"这个会话到此为止"，目录/时间线据此
+  // 过滤 `seq <= 删除事件 seq` 的行。之后的新入站 seq 必然更大，会话会重新出现在目录里
+  // （除非再删一次）；接收本身不阻断，拉黑仍走 policy.blocked，两件事不混用。
+  | { kind: 'deleted'; key: string };
+export type ExternalUpdated = EventEnvelope<'external/updated', ExternalChange>;
+export type ExternalRelationshipContext = EventEnvelope<'external/relationship-context', {
+  scope: string; cycle: number; revision: number; wakeSeq: number; text: string;
+  /**
+   * 来源（v113）：`'file'` = 文件化关系本（冻结卡，在当前上下文窗口内累积、不再按 scope 隐藏）；
+   * 缺省/`'legacy'` = 旧事件本（旧注入已摘除；仅旧日志回放保留“只看当前 scope”兼容）。
+   */
+  source?: 'file' | 'legacy';
+}>;
+export type ExternalDeliveryFailed = EventEnvelope<'external/delivery-failed', {
+  key: string; kind: 'text' | 'image' | 'video' | 'voice' | 'file'; text: string; reason: string;
+}>;
+export type ExternalSpeakBubble = EventEnvelope<'external/speak-bubble', {
+  sid: string; text: string; messageId?: string;
+}>;
+
 export type AppEvent =
+  | ExternalUpdated | ExternalRelationshipContext | ExternalDeliveryFailed | ExternalSpeakBubble
   | AffectAppraised
   | IntimacyUpdated
   | StickerSent | StickerSkipped | StickerHarvested | StickerTagged | StickerReviewed | StickerUnknownTag
@@ -3663,7 +3769,8 @@ export type AppEvent =
   | RuntimeRestart
   | TurnStart | TurnEnd | StepStart | StepEnd | StepReasoningProgress
   | UserMessage | AssistantMessage | ReasoningMessage | DeveloperMessage
-  | ToolCall | ToolResult
+  | ToolCall | ToolResult | ToolSkipped | PtcCall | PtcResult
+  | NoticeSent | NoticeVisible
   | WakeTimer | WakeFile | WakeWebhook | WakeManual | WakeHeartbeat | WakeIntention | WakeJob | WakeChannel
   | ChannelMessage | ChannelNotice | ChannelSelfAction | ChannelRead | ChannelTopic | InjectionFlagged | InjectionNoted
   | ImageAttached | ImageTrace
@@ -3751,7 +3858,9 @@ export const EVENT_VISIBILITY: Record<string, Visibility> = {
   // 它进 `input` ⇒ 与 v67 逐字节不可比 ⇒ **同批递增 `RENDER_VERSION` 67 → 68**（v73 是回传集合变了，
   // 又递了一代 72 → 73）。
   'message/reasoning': 'model',
-  'tool/call': 'model', 'tool/result': 'model',
+  'tool/call': 'model', 'tool/result': 'model', 'tool/skipped': 'model',
+  'ptc/call': 'internal', 'ptc/result': 'internal',
+  'notice/sent': 'internal', 'notice/visible': 'model',
   'wake/timer': 'model', 'wake/file': 'model', 'wake/webhook': 'model',
   'authz/denied': 'internal',
   'wake/manual': 'model', 'wake/heartbeat': 'model', 'wake/intention': 'model', 'wake/job': 'model',
@@ -3760,6 +3869,8 @@ export const EVENT_VISIBILITY: Record<string, Visibility> = {
   // 它们不写在这里也走 defaultVisibility 的 internal，写出来是为了让"这条线是有意画的"看得见
   // ——她通过未读计数知晓它存在，想看就用 read_channel 现取（README/review v32 记了这次取舍）。
   'channel/message': 'internal', 'channel/read': 'internal', 'channel/topic': 'internal',
+  'external/updated': 'internal', 'external/relationship-context': 'model', 'external/delivery-failed': 'internal',
+  'external/speak-bubble': 'internal',
   // 群里的动静（notice：管理动作/入群退群/撤回）与消息**同一条纪律**：internal、不唤醒，
   // 她想看用 read_channel 现取。写出来（而不是靠 defaultVisibility 兜底）是为了让
   // "这条线是有意画的"看得见——理由与上面那三行逐字相同，见 ChannelNotice 的注释。

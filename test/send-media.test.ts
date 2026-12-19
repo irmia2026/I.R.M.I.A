@@ -40,6 +40,7 @@ import { ToolRegistry } from '../src/tools/registry.ts';
 import type { ToolHandlerResult } from '../src/tools/types.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { createWorkspaceMediaPoster } from '../src/channel/media-poster.ts';
+import { readSentImage } from '../src/channel/attachment-store.ts';
 import { ONEBOT_CHANNEL_NAME, oneBotMediaCall } from '../src/channel/onebot.ts';
 import { QqMessageSender, type ChannelAdapter } from '../src/channel/qq-official.ts';
 import {
@@ -384,6 +385,7 @@ function realPosterToolkit(options: {
     timers: new TimerStore(null),
     emit: (type, data) => { emitted.push({ type, data: data as Record<string, unknown> }); },
     mediaPoster: poster,
+    dataDir: options.dataDir,
   });
   return { tool: tk.byName('send_media'), seen, emitted };
 }
@@ -559,6 +561,21 @@ test('媒体回执带平台 messageId：`speak/sent` 里看得见它', async () 
   assert.equal(sent.data['channel'], 'reply-url', '只有这一档才算"真送进了会话"');
   assert.equal(sent.data['messageId'], 'PLAT-IMG-77', '平台 id 必须一路传到凭据里（否则撤不掉）');
   assert.match(String(sent.data['text']), /［图］/u);
+});
+
+test('send_media retains a preview of a successfully sent local image after its source is removed', async () => {
+  const dir = await tempDir('irmia-sent-image-');
+  const { tool, emitted } = realPosterToolkit({ dataDir: dir, protectedPaths: [] });
+  const path = join(dir, 'picture.gif');
+  const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  await writeFile(path, bytes);
+  const result = await tool.handler({ path, kind: 'image', to: 'onebot:c2c:10001' }, OPEN_CTX);
+  assert.equal(result.isError, undefined, String(result.content));
+  const sent = emitted.find(event => event.type === 'speak/sent');
+  const media = sent?.data['media'] as { previewRef?: string } | undefined;
+  assert.ok(media?.previewRef);
+  rmSync(path);
+  assert.deepEqual(await readSentImage(dir, media.previewRef), { bytes, mediaType: 'image/gif' });
 });
 
 test('通道给不出 id（文件上传那条只回 file_id）：这一格**缺席**，不是空串', async () => {

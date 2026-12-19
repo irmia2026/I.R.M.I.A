@@ -13,10 +13,10 @@
  * 编译输出由 rewriteRelativeImportExtensions 改回 .js。
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { AppEvent, Visibility, WakeChannel } from './log/types.js';
 // 值导入：工具侧写入点的**可见性判据**（表说 model 的事件省略可见性即抛，见它的注释）
@@ -33,11 +33,14 @@ import { StickerStore } from './stickers/store.ts';
 import { StickerTagger } from './stickers/tagger.ts';
 import { ManagedProtocolService, readEndpointFromConfig, resolveServiceDir } from './services/snowluma.ts';
 import { normalizeSid, parseAliases } from './channel/sessions.ts';
+import { reflectBlockedInbound } from './channel/blocked-reflection.ts';
+import { ExternalConversations, externalKey, externalKeyFromReply, externalKeyOf } from './channel/external-conversations.ts';
 import { isOwnerChannelMessage, ownerIdsFrom } from './runtime/trust.ts';
 import { createNotifier } from './alert/notifier.ts';
+import { createUrgentNotice, type UrgentNotice } from './alert/urgent-notice.ts';
 import { notifyStartupRecoveryDetailed } from './alert/startup.ts';
 import {
-  CONFIG_FILE_NAME, lightLaneKeyPolicy, loadConfig, modelKeyGroups, readApiKey, trustBoundaryRoot,
+  CONFIG_FILE_NAME, DEFAULT_WORKSPACE_DIR_NAME, lightLaneKeyPolicy, loadConfig, modelKeyGroups, readApiKey, trustBoundaryRoot,
   configHash, type AppConfig, type LoadedConfig,
 } from './config/config.ts';
 import { ConfigWatcher } from './config/watcher.ts';
@@ -45,11 +48,15 @@ import { ensurePersonaSeeds, loadPersona, type PersonaAssets } from './persona/l
 import { ensureMemorySeeds } from './persona/memory-maintain.ts';
 import { ensureMemoryIndex } from './persona/memory-injection.ts';
 import { DsClient, type DsResponse } from './model/ds-client.ts';
-import { DeepSeekBalanceService, isDeepSeekBaseUrl } from './model/deepseek-balance.ts';
 import type { SwitchDecision } from './model/transport/registry.ts';
 import { makeMcpImageAttacher } from './mcp/attach-image.ts';
 import { McpClientPool, type McpClientPoolOptions, type McpDeclarationChange, type McpServerEntry } from './mcp/client.ts';
 import { buildCatalogRegistry } from './tools/catalog.ts';
+import { BrowserExtension } from './browser/extension.ts';
+import { DEFAULT_BROWSER_CONFIG } from './browser/config.ts';
+import { ComputerExtension } from './computer/extension.ts';
+import { DEFAULT_COMPUTER_CONFIG } from './computer/config.ts';
+import { migrateLegacyComputerFile } from './computer/migration.ts';
 import { createDepsManager, summarizeNotReady } from './deps/manager.ts';
 import { repairPipIni } from './deps/pip.ts';
 import { applyInstallProfile } from './runtime/install-profile.ts';
@@ -64,6 +71,12 @@ import {
   HookRunner, digestProjection, hookConfigPath, loadHookConfig, protectedHookPaths,
 } from './hook/hooks.ts';
 import { RealLoop, memoryHostingEnabled } from './runtime/real-loop.ts';
+import { createUnifiedCommandRegistry } from './commands/unified.ts';
+import { createCommandTool } from './commands/tool.ts';
+import { oneBotActions } from './channel/onebot-actions.ts';
+import { officialActions } from './channel/qq-official-actions.ts';
+import { connectQQ } from './services/qq-bridge.ts';
+import { RelationshipBookStore } from './persona/relationship-book.ts';
 import { BudgetGuard } from './runtime/budget-guard.ts';
 import { foldTopUps } from './runtime/topup.ts';
 import { instanceIdOf, startWebServer, type WebServer } from './web/server.ts';
@@ -129,7 +142,7 @@ import { parseReplyUrlAny, replyUrlForWake } from './tools/admin.ts';
 import { EVENT_LOG_DIR_NAME, TIMER_FILE_NAME, recover, type RecoverResult } from './runtime/recover.ts';
 import { TimerStore } from './wake/timer-store.ts';
 import {
-  QqOfficialChannel, createChannelReplyPoster,
+  QqOfficialChannel, createChannelReplyPoster, QQ_INTENTS_GROUP_AND_C2C, QQ_INTENTS_GROUP_MEMBER,
 } from './channel/qq-official.ts';
 // 「这条是不是我自己发的」的判据（**只此一处**，见 onChannelMessage 上面那段）：
 // 标识集合与那个问句都从这一个模块来，两条通道共用同一份实现。
@@ -164,10 +177,16 @@ import {
  * （**具体是第几个内测版、版号是什么，以这一行的字面量为准**——别把版号抄进注释：
  * 出包脚本只改版号那一行、不改注释，抄一处就留一处对不上）。
  */
-export const AGENT_VERSION = '0.1.0-beta.16';
+export const AGENT_VERSION = '0.1.0-beta.31';
 /** 事件形状版本（docs/schema.md） */
 export const SCHEMA_VERSION = '1';
 export const DEFAULT_DATA_DIR_NAME = 'data';
+/**
+ * 应用根（安装版是安装根，开发时是仓库根）：随包资源（`skills/`、`packs/`、`runtime/`）
+ * 的基准。**不要用 `process.cwd()` 代替它**：安装版后端的 cwd 是 `<dataDir>/workspace`，
+ * 数据目录搬出安装目录之后两者不再重合。
+ */
+export const APPLICATION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export type SessionEndReason = 'shutdown' | 'error' | 'signal';
 
@@ -380,6 +399,7 @@ export async function resolveStartupPaths(input: {
   cwd: string;
 }): Promise<StartupPaths> {
   const configDir = normalizeConfigDir(input.configPath, input.cwd);
+  await migrateLegacyComputerFile(join(configDir, CONFIG_FILE_NAME));
   const loaded = await loadConfig(configDir);
   const written = loaded.dataDirWritten;
   const resolved = resolveDataDir({
@@ -538,20 +558,6 @@ export function renderStartupSummary(input: {
   return lines.join('\n');
 }
 
-/**
- * 恢复开始前读一眼盘上的定时器 hint 表，记下"此刻已过期"的条目。
- * 用途见 runMain 里的补记逻辑：恢复流程对第一条过期条目是同步结算的，
- * 那一刻的回调只写日志，不产生 wake/timer——所以要在外面把事实补回来。
- */
-async function overdueHints(timers: TimerStore, now: () => Date): Promise<Map<string, string>> {
-  await timers.load();
-  const nowMs = now().getTime();
-  const overdue = new Map<string, string>();
-  for (const entry of timers.list()) {
-    if (Date.parse(entry.at) <= nowMs) overdue.set(entry.timerId, entry.at);
-  }
-  return overdue;
-}
 
 // ──────────────────────────────── 编排 ────────────────────────────────
 
@@ -1065,6 +1071,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   const loadedConfig = startup.loaded;
   const config = loadedConfig.config;
   const dataDir = startup.dataDir;
+  const workspaceRoot = join(dataDir, DEFAULT_WORKSPACE_DIR_NAME);
   markStartup('config');
 
   /**
@@ -1165,10 +1172,11 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     const raw = (process.argv[1] ?? '').trim();
     return raw === '' ? '' : resolve(raw);
   })();
+  const desktopDefaultDataDir = process.platform === 'linux' ? process.env['IRMIA_DESKTOP_DEFAULT_DATA_DIR'] ?? '' : '';
   const isDefaultInstance = isDefaultDataDir({
     entry: entryPath,
     dataDir,
-    configDataDir: startup.configDataDir,
+    configDataDir: isAbsolute(desktopDefaultDataDir) ? desktopDefaultDataDir : startup.configDataDir,
   });
   /** 每实例一份的端口文件路径（bind 成功那一刻才定得下来：端口是文件名的一部分） */
   let perInstancePortPath: string | null = null;
@@ -1232,6 +1240,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       pid: process.pid,
       nodeExe: process.execPath,
       entry: entryPath,
+      ...(process.platform === 'linux' ? { configPath: loadedConfig.path } : {}),
       isDefault: isDefaultInstance,
       now,
       out: write,
@@ -1293,7 +1302,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // 定时器表由宿主创建并交给恢复流程：唤醒源必须在同一份表上挂 onDue 回调。
   // 若让 recover 自建一份，它的回调只写日志，到期事实不会变成 wake/timer 事件。
   const timers = new TimerStore(join(dataDir, TIMER_FILE_NAME), { now });
-  const overdue = await overdueHints(timers, now);
+  await timers.load();
   markStartup('workspace');
 
   const lockState: { takeover: TakeoverRecord | null } = { takeover: null };
@@ -1330,6 +1339,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       {
         dataDir,
         timers,
+        deferTimerStart: true,
         log: (level, message, extra) => {
           write(`[恢复/${level}] ${message}${extra === undefined ? '' : ` ${JSON.stringify(extra)}`}`);
         },
@@ -1368,6 +1378,17 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   markStartup('recover');
 
   const { log, lock } = recovery;
+  const externalConversations = new ExternalConversations(log, now);
+  await externalConversations.start();
+  const isExternalOwner = (message: { channel: string; chatType: 'private' | 'group'; chatId: string; senderId: string }): boolean => {
+    if (message.chatType !== 'private') return message.senderId !== ''
+      && ownerIdsFrom(config.persona.contacts, config.persona.owner).has(message.senderId);
+    const key = externalKey(message.channel, 'c2c', message.chatId);
+    const binding = externalConversations.binding(key);
+    return binding === null
+      ? isOwnerChannelMessage(message, new Map(Object.entries(config.persona.contacts)), config.persona.owner)
+      : binding.personId !== null && binding.role === 'owner';
+  };
 
   const append = (type: string, data: unknown, visibility: Visibility): AppEvent => {
     const event = {
@@ -1452,7 +1473,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   const pluginStartupBudgetGuard = new BudgetGuard(config.budget);
   pluginStartupBudgetGuard.setTopUps(foldTopUps(topUpEvents));
   markStartup('startupHistory');
-  let pluginRuntime = composePluginRuntime(pluginManager, config.mcp.extraLaunchers);
+  let pluginRuntime = composePluginRuntime(pluginManager, config.mcp.extraLaunchers, workspaceRoot);
   let pluginMcpOwners = new Map<string, { pluginId: string; contentHash: string }>();
   let circuitBreaker: PluginCircuitBreaker | null = null;
   let replacePluginHooks: (entries: Parameters<HookRunner['setEntries']>[0]) => void = () => {};
@@ -1478,7 +1499,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     return run;
   };
   const applyPluginRuntime = (): Promise<void> => applyRuntimeDeclarations(async (currentDeclarations) => {
-    pluginRuntime = composePluginRuntime(pluginManager, config.mcp.extraLaunchers);
+    pluginRuntime = composePluginRuntime(pluginManager, config.mcp.extraLaunchers, workspaceRoot);
     const owners = mapPluginMcpOwners(config.mcp.servers, pluginRuntime.packages, config.mcp.extraLaunchers);
     pluginMcpOwners = owners;
     replacePluginSkills(pluginRuntime.skillRoots);
@@ -1540,8 +1561,10 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * 并发的第二个进程会在拿锁时就被挡住，于是"两个进程同时往 `<dataDir>/skills` 复制"
    * 这种半成品现场根本不会出现；事件顺序也就自然是"这一任起来了 → 它补了哪些出厂技能"。
    */
-  const launchCwd = process.cwd();
-  const skillsSeed = ensureSkillsSeed(dataDir, join(launchCwd, SKILLS_DIR_NAME));
+  const installedSkills = process.env['IRMIA_SKILLS_SEED_DIR'];
+  // 出厂种子与兼容根在**应用根**，不是后端 cwd：安装版 cwd 是 `<dataDir>/workspace`，
+  // 数据目录一搬走，`cwd/skills` 就指到一个不存在的目录，首次运行会复制不到技能。
+  const skillsSeed = ensureSkillsSeed(dataDir, installedSkills || join(APPLICATION_ROOT, SKILLS_DIR_NAME));
   if (skillsSeed.state === 'created') {
     append('skill/seed', {
       source: SKILLS_DIR_NAME,
@@ -1565,7 +1588,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * 读的是同一份输入（数据目录 + cwd 兼容根）。`SkillManager` 内部按同一函数现算，
    * 所以两处不可能给出两种说法（`planSkillRoots` 是唯一判据）。
    */
-  const skillRoots: SkillRootRef[] = planSkillRoots(dataDir, launchCwd);
+  const skillRoots: SkillRootRef[] = planSkillRoots(dataDir, APPLICATION_ROOT);
 
   /**
    * ── `%TEMP%` 兜底扫（2026-10-21）：**启动时一次**（每日整理那一拍还会再来一次）──
@@ -1614,6 +1637,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
 
   // 告警出口在启动期就建好，并与真循环共用同一个实例：限流窗口只有一份（M3-10），
   // 启动告警与运行期告警才不会各自持一份窗口、互相绕开对方的限流。
+  // 紧急通知服务在外部通道/关系本就绪后才创建；onDelivered 用取值器，避免装配顺序倒挂。
+  const urgentRef: { current: UrgentNotice | null } = { current: null };
   const notifier = createNotifier({
     config: config.alerts,
     dataDir,
@@ -1621,6 +1646,9 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       append(type, data, visibility);
     },
     now,
+    onDelivered: async (input, fingerprint) => {
+      await urgentRef.current?.onAlertDelivered(input, fingerprint);
+    },
   });
 
   /**
@@ -1712,10 +1740,6 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   const heavyKey = readApiKey(config.models.heavy, process.env, config.dataDir, 'heavy');
   const lightKey = readApiKey(config.models.light, process.env, config.dataDir, 'light');
   const apiKey = heavyKey;
-  // 只有 heavy 端点确实是 DeepSeek 时才轮询余额；余额是宿主事实，不写事件日志。
-  const balanceService = heavyKey !== null && isDeepSeekBaseUrl(config.models.heavy.baseUrl)
-    ? new DeepSeekBalanceService({ baseUrl: config.models.heavy.baseUrl, apiKey: heavyKey })
-    : null;
   /** light 那一格最终递给 `DsClient` 的密钥：见上面那三条（`undefined` = 沿用 heavy） */
   const lightKeyPolicy = lightLaneKeyPolicy(config, lightKey);
   const lightLaneKey: string | null | undefined = lightKeyPolicy === 'own'
@@ -1795,6 +1819,41 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   if (greyHarborChannel !== null) channels.set(greyHarborChannel.name, greyHarborChannel);
 
   /**
+   * 通道学到的「我自己的标识」按通道名落盘。
+   *
+   * 为什么要落盘：QQ 官方的 openid 要等探针/群事件才学得到，OneBot 的 self_id 要等握手；
+   * 进程重启或通道暂时关闭时，现读口是空的 —— 界面上的 Bot ID 就永远是「未知」。
+   * 缓存只用于**展示与身份判据**，不参与发送；取不到就不写，不猜。
+   */
+  const selfIdCachePath = join(dataDir, 'self-ids.json');
+  const selfIdCache: Record<string, string[]> = (() => {
+    try {
+      const raw = JSON.parse(readFileSync(selfIdCachePath, 'utf8')) as unknown;
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      const out: Record<string, string[]> = {};
+      for (const [channel, values] of Object.entries(raw)) {
+        if (!Array.isArray(values)) continue;
+        out[channel] = values.filter(
+          (value): value is string => typeof value === 'string' && value.trim() !== '',
+        );
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  })();
+  const rememberSelfId = (channel: string, id: string): void => {
+    const key = id.trim();
+    if (key === '' || (selfIdCache[channel] ?? []).includes(key)) return;
+    selfIdCache[channel] = [...(selfIdCache[channel] ?? []), key];
+    try {
+      writeFileSync(selfIdCachePath, `${JSON.stringify(selfIdCache, null, 2)}\n`, 'utf8');
+    } catch (error) {
+      write(`[通道] 记下自己的标识失败（${channel}）：${String(error)}`);
+    }
+  };
+
+  /**
    * `read_channel` 内部附件解析口：只查临时 URL，不下载字节。
    * 解析发生在 agent 主动读会话时；它不是模型工具。
    */
@@ -1835,8 +1894,14 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   const onSelfId = (id: string): void => {
     for (const listener of selfIdListeners) listener(id);
   };
-  qqChannel?.setSelfIdListener?.(onSelfId);
-  onebotChannel?.setSelfIdListener?.(onSelfId);
+  const rememberSelfIdOf = (channel: string) => (id: string): void => {
+    onSelfId(id);
+    rememberSelfId(channel, id);
+  };
+  const rememberQqSelfId = rememberSelfIdOf('qq-official');
+  const rememberOnebotSelfId = rememberSelfIdOf('onebot');
+  qqChannel?.setSelfIdListener?.(rememberQqSelfId);
+  onebotChannel?.setSelfIdListener?.(rememberOnebotSelfId);
 
   /**
    * **「这条是不是我自己发的」——判据只此一处**（2026-10-11 用户裁决的落点）。
@@ -1876,10 +1941,19 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     () => onebotChannel?.selfIds() ?? [],
     () => greyHarborChannel?.selfIds() ?? [],
   ]);
+  // 缓存里的旧标识也进判据：重启后通道还没握手时，回声仍认得出。
+  for (const ids of Object.values(selfIdCache)) {
+    for (const id of ids) selfIdentity.add(id);
+  }
+  if (greyHarborChannel !== null) {
+    for (const id of greyHarborChannel.selfIds?.() ?? []) {
+      rememberSelfId(greyHarborChannel.name, id);
+    }
+  }
   selfIdListeners.push((id) => { selfIdentity.add(id); });
   // 两条通道建好之后可能已经知道一点了（构造时的握手）；listen 回调会把当下那份补推一次
-  qqChannel?.setSelfIdListener?.(onSelfId);
-  onebotChannel?.setSelfIdListener?.(onSelfId);
+  qqChannel?.setSelfIdListener?.(rememberQqSelfId);
+  onebotChannel?.setSelfIdListener?.(rememberOnebotSelfId);
   /**
    * 认出/认不出自己都**留一行痕**（不许静默）：这一行只在启动时打一次，而且是**事实**不是承诺——
    * 官方那侧的 `GET /users/@me` 探针与群事件里的 `mentions` 都会随后补进这个集合。
@@ -1967,9 +2041,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // 胶水抽到 `channel/media-poster.ts` 了（原来写在这里，一次都没被测过）：
   // 白名单、大小、字节读取那三条规则现在有主，见 `test/media-poster.test.ts`。
   //
-  // `workspaceRoot` 传 `process.cwd()`：这是 fs 工具族真正的根（`agent-loop.ts` 里
-  // `deps.workspaceRoot ?? process.cwd()`，而 real-loop 不传它）。**不要**用下面
-  // `launch()` 里那个 `join(dataDir, 'workspace')`——那是磁盘事实快照的根，不是工具的根。
+  // 相对路径与 RealLoop 告诉模型的工作区一致；安装目录只用于寻找程序资源。
+  // 不改变进程 cwd：技能种子、启动器和插件资源仍可能以它为基准。
   //
   // 受保护路径（**一份名单、两处消费**）：定义了「谁能改我」的钩子配置 + 本机凭据。
   //   · fs 写入口（catalog 的 `protectedPaths`）拒绝改写它们；
@@ -1986,12 +2059,13 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     join(dataDir, AUTH_FILE_NAME),                        // data/.auth.json：界面密码与会话凭据
     join(dataDir, WEBHOOK_SECRET_FILE_NAME),              // data/.webhook-secret.json：webhook 专用凭据
     join(dataDir, UI_TOKEN_FILE),                         // data/.ui-token：遗留共享 token（只读兼容）
+    join(dataDir, 'browser', 'profile'),                   // 浏览器登录资料：禁止改写与外发
   ];
   const baseMediaPoster: MediaPoster | null = channels.size === 0
     ? null
     : createWorkspaceMediaPoster({
       dataDir,
-      workspaceRoot: process.cwd(),
+      workspaceRoot,
       channels,
       protectedPaths,
     });
@@ -2048,7 +2122,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       const wake = realLoopRef.current?.wakeChannel() ?? null;
       if (wake === null) return { ok: false, reason: '当前没有正在处理的会话，插件消息没有回投地址' };
       if (message.text === undefined && message.media === undefined) return { ok: false, reason: '没有要发的内容' };
-      const target = { url: replyUrlForWake(wake), idempotencyKey: `plugin-${Date.now()}` };
+      const target = { url: replyUrlForWake(wake), idempotencyKey: `plugin-${Date.now()}`,
+        ...(wake.messageId ? { msgId: wake.messageId } : {}) };
       if (outboundRef.reply === null) return { ok: false, reason: '没有可用通道（回投口未装配）' };
       if (message.text !== undefined) {
         const outcome = await outboundRef.reply.post(target, message.text);
@@ -2097,12 +2172,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
      * 直接复用 `trustOfWake`（c2c 联系人表里的用户名字 + 已声明的用户 id），
      * 与"她眼里谁是用户"同一份口径。
      */
-    isOwnerMessage: (message) => isOwnerChannelMessage(
-      message,
-      new Map(Object.entries(config.persona.contacts)),
-      config.persona.owner,
-      ownerIdsFrom(config.persona.contacts, config.persona.owner),
-    ),
+    isOwnerMessage: isExternalOwner,
   });
   pluginHostRef.host = pluginHost;
   // 管理视图与卸载：pid/uptime 从宿主读；删目录之前先在宿主里收尸（同步口）
@@ -2145,11 +2215,19 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   const wrapReplyPoster = (inner: ReplyPoster): ReplyPoster => ({
     async post(target, text) {
       const where = parseReplyUrlAny(target.url);
+      const key = externalKeyFromReply(target.url);
+      const denied = () => key !== null && (externalConversations.policy(key).blocked
+        || (!target.msgId && !externalConversations.policy(key).proactive));
+      if (denied()) return { ok: false, reason: '目标会话已拉黑或禁止主动联系' };
       const decorated = await pluginHost.decorateReply({
         ...(where.ok ? { channel: where.channel, chatId: where.chatId } : {}),
         text,
       });
+      if (denied()) return { ok: false, reason: '目标会话已拉黑或禁止主动联系' };
       const outcome = await inner.post(target, decorated.text);
+      if (!outcome.ok && key !== null) externalConversations.recordFailure({
+        key, kind: 'text', text: decorated.text.slice(0, 4000), reason: 'transport-failed',
+      });
       pluginHost.noteMessageSent({ channel: where.ok ? where.channel : 'unknown', chatId: where.ok ? where.chatId : '', ok: outcome.ok, text: decorated.text });
       for (const media of decorated.extraMedia) {
         if (outboundRef.media === null) continue;
@@ -2160,18 +2238,23 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
           write(`[插件] 附加媒体投递异常：${describeError(error)}`);
         }
       }
-      return outcome;
+      return outcome.ok && decorated.text !== text ? { ...outcome, deliveredText: decorated.text } : outcome;
     },
   });
   const wrapMediaPoster = (inner: MediaPoster): MediaPoster => ({
     async post(target, media) {
       const where = parseReplyUrlAny(target.url);
+      const key = externalKeyFromReply(target.url);
+      const denied = () => key !== null && (externalConversations.policy(key).blocked
+        || (!target.msgId && !externalConversations.policy(key).proactive));
+      if (denied()) return { ok: false, reason: '目标会话已拉黑或禁止主动联系' };
       if (pluginHost.hasHook('reply.decorate')) {
         const decorated = await pluginHost.decorateReply({
           ...(where.ok ? { channel: where.channel, chatId: where.chatId } : {}),
           text: '',
         });
         for (const extra of decorated.extraMedia) {
+          if (denied()) return { ok: false, reason: '目标会话已拉黑或禁止主动联系' };
           try {
             const receipt = await inner.post(target, mediaRequestOf(extra));
             if (!receipt.ok) write(`[插件] reply.decorate 的附加媒体没发出去：${receipt.reason}`);
@@ -2180,7 +2263,12 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
           }
         }
       }
+      if (denied()) return { ok: false, reason: '目标会话已拉黑或禁止主动联系' };
       const outcome = await inner.post(target, media);
+      if (!outcome.ok && key !== null) externalConversations.recordFailure({
+        key, kind: media.fileType === 1 ? 'image' : media.fileType === 2 ? 'video' : media.fileType === 3 ? 'voice' : 'file',
+        text: media.name ?? '', reason: 'transport-failed',
+      });
       pluginHost.noteMessageSent({ channel: where.ok ? where.channel : 'unknown', chatId: where.ok ? where.chatId : '', ok: outcome.ok });
       return outcome;
     },
@@ -2195,6 +2283,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   outboundRef.media = mediaPoster;
 
   let toolRegistry: ToolRegistry | undefined;
+  const browserExtension = new BrowserExtension(dataDir, config.tools.browser ?? DEFAULT_BROWSER_CONFIG, protectedPaths);
   // destructive 工具的开关（三态）归一到布尔：true 或非空名单都表示「开着」——
   // 名单模式的逐件过滤由注册表的 includeDestructive 负责，装配层只需知道要不要把它们造出来。
   const destructiveTools = config.tools.destructiveEnabled === true
@@ -2241,7 +2330,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       write,
     });
     if (firstRun.found) {
-      write(`[安装配置] 首启应用：Office=${firstRun.office} MCP 预设=${firstRun.deskhand}`
+      write(`[安装配置] 首启应用：Office=${firstRun.office} 计算机操作=${firstRun.deskhand}`
         + (firstRun.errors.length === 0 ? '' : `；${firstRun.errors.join('；')}`));
     }
   } catch (error) {
@@ -2317,6 +2406,17 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       },
       onSkip: (reason) => { write(`[MCP] 图片没进上下文：${reason}`); },
     });
+  const computerExtension = new ComputerExtension(dataDir, config.tools.computer ?? DEFAULT_COMPUTER_CONFIG, {
+    resolvePython: async () => (await deps.get('python')).path || 'python',
+    attachImage: (image, context) => {
+      if (config.vision.imagesToContext !== true || config.vision.maxContextImages <= 0) return false;
+      append('image/attached', { ...image, callId: context.callId }, resolveEventVisibility('image/attached', 'model'));
+      return true;
+    },
+  });
+  log.onAppend(event => {
+    if (event.type === 'turn/end') void computerExtension.session.release(event.data.turn);
+  });
   const mcpPool = new McpClientPool({
     // 声明面 = `config.json` + 已启用插件贡献的 server（同一个合并口，索引读的也是它）
     servers: mcpDeclarations(),
@@ -2670,7 +2770,6 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       set: (entry) => { emit('timer/set', entry, 'internal'); },
       cancelled: (timerId) => { emit('timer/cancelled', { timerId }, 'internal'); },
     });
-    const workspaceRoot = join(dataDir, 'workspace');
     mkdirSync(workspaceRoot, { recursive: true });
 
     /**
@@ -2682,7 +2781,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
      * 没有 `log` / `nextSeq()`），所以这条账只能由宿主写。实测 64 次真实请求零记账。
      *
      * **只在真发出去一次模型请求时记一条**（工具层负责那条判据，见 `VisionToolsOptions.onUsage`）：
-     * `inline:true`（不调模型）与 `vision_query` / `vision_read` 命中缓存（纯缓存读）**一条都不记**。
+     * `inline:true`（不调模型）与 `vision_read(action:'query')` 命中缓存（纯缓存读）**一条都不记**。
      *
      * 字段与 `channel/topic.ts` 的 `account()` 逐字段同形（既有的 light 记账写法），
      * 差别只有 `origin`（区分是谁花的）与 `turn`/`step`（工具层从 `ctx.turn`/`ctx.step` 交出来，
@@ -2796,6 +2895,11 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       dataDir,
       timers,
       emit,
+      // PTC 只读工具桥（2026-12-16）：registryRef 在 catalog 造好后填；真正调用时已有。
+      // 实验开关：启动时设 IRMIA_PTC_DISABLED=1 即关闭 PTC（装配时读一次，重启生效）。
+      ...(process.env['IRMIA_PTC_DISABLED'] === '1'
+        ? {}
+        : { ptcRegistry: () => registryRef.registry }),
       visionClient,
       stickerRuntime,
       // vision 的用量账落点（2026-10-11）：工具层只交事实（原样的 `DsResponse` 与它那一步的
@@ -2815,6 +2919,10 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       deps,
       // 条件注册的工具不出现时必须说出来：静默少一件能力比启动失败更难查
       onNote: write,
+      // 投递失败的**原始原因**只进宿主日志：回执保持人能读的短句，排障时还能看到平台原话。
+      onDeliveryFailure: (info) => write(
+        `[投递失败] ${info.where} · ${info.target} · ${info.sent}/${info.total}：${info.reason}`,
+      ),
       // 图片直通（design §4.20）：开了它，QQ 发来的图片会直接进上下文，
       // 并且 vision_read 的 inline 参数可用（把指定图放进上下文而不是转述）
       visionImagesToContext: config.vision.imagesToContext,
@@ -2837,6 +2945,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // 她自己在这个会话里说过的话（2026-10-04 用户："read channel 返回的结果里应该包含 bot
       // 自己的 speak"）。同一个循环层的口——它读的是 speak 的投递回执，工具层不碰日志。
       channelSpokenReader: async (sid) => await realLoopRef.current?.readChannelSpoken(sid) ?? [],
+      qqGroupRecall: !!qqChannel && !!config.channels.qqOfficial.commandWrites?.includes('message.recall'),
       // 群里发生过的事（2026-10-11）：同一个循环层、同一个日志，只是**另一种事件**
       //（`channel/notice`：谁开了全员禁言、谁入群退群、谁撤回了一条……）。
       // 不接这一根线，notice 就"只进不出"——落库了、可见性也对，可她永远看不见。
@@ -2933,6 +3042,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     visionRecorder = recordVisionUsage;
     // 工具开关（设置界面的禁用名单）：从配置装载到内存注册表。关掉的工具不进模型请求，
     // 界面仍列得出来（显示为关闭态）——名单外的名字由 setDisabled 自己忽略
+    browserExtension.bind(registry);
+    computerExtension.bind(registry);
     registry.setDisabled(config.tools.disabled);
     // 单件工具注册失败必须说出来：静默少一件能力，比启动失败更难查（§4.18 的描述预算）
     for (const problem of catalog.problems) write(`[工具] 未注册（已跳过）：${problem}`);
@@ -2965,15 +3076,15 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
      * 技能实体搬进数据目录之后，安装目录/仓库里的 `skills/` 只是出厂种子（`skill/seed.ts`
      * 首次运行复制一次），更新再也碰不到用户装的技能。
      *
-     * `compatBaseRoot: process.cwd()` 是**兼容根**（优先级最低）：数据目录里还没有这一份时
-     * 仍能扫到老安装/开发目录里的技能（`planSkillRoots` 的三条规则写在 `skills.ts` 里）。
+     * `compatBaseRoot: APPLICATION_ROOT` 是**兼容根**（优先级最低）：数据目录里还没有这一份时
+     * 仍能扫到应用根（安装目录/仓库）里的技能（`planSkillRoots` 的三条规则写在 `skills.ts` 里）。
      * 模型读正文的写法一个字节都没变（还是 `skills/<name>/SKILL.md`）：fs 工具的别名表把
      * `skills/` 接到 `<dataDir>/skills`（`tools/fs/env.ts` 的 `pathAliasesFor`）。
      * 只有过了信任门（skill/installed{by:'human'}）的 skill 才进 catalog——启动时把话说清楚。
      */
     const skills = new SkillManager({
       baseRoot: dataDir,
-      compatBaseRoot: launchCwd,
+      compatBaseRoot: APPLICATION_ROOT,
       // 插件贡献的技能根（只读、带 packageHash ⇒ 整包信任）：排在所有内置根之后
       packageRoots: pluginRuntime.skillRoots,
       out: write,
@@ -2994,7 +3105,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
         persona,
         ds: pluginModelClient,
         config: () => config,
-        projectRoots: [launchCwd],
+        projectRoots: [workspaceRoot, APPLICATION_ROOT],
+        defaultProjectRoot: workspaceRoot,
         now: () => now().toISOString(),
         timezone: config.timezone ?? 'Asia/Shanghai',
         ensurePython: async () => {
@@ -3019,9 +3131,9 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     }
     loop = new RealLoop({
       log, dataDir, projection: recovery.projection, now,
+      externalConversations,
       timezone: config.timezone ?? 'Asia/Shanghai',
       ds: pluginModelClient, registry, persona, config, out: write,
-      balance: balanceService,
       // MCP 索引与池读**同一份**合并声明面（config + 已启用插件）
       mcpDeclarations,
       // 插件组合变了 ⇒ 常驻索引必须在下一拍失效（否则撤走的 server 会留在模型索引里）
@@ -3102,6 +3214,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // ——界面要看得见清单与开关（上面那条注释的理由）。
     });
     toolRegistry = observed.registry;
+    browserExtension.bind(toolRegistry);
+    computerExtension.bind(toolRegistry);
     toolRegistry.setDisabled(config.tools.disabled);
     for (const problem of observed.problems) write(`[工具] 未注册（已跳过）：${problem}`);
     // 假循环下也把代码级插件拉起来：界面要看得见它们的工具与状态（这一支不会派发工具，
@@ -3115,6 +3229,104 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     write(`[工具] 假循环下仍装配 ${toolRegistry.listForModel({}).length} 件工具供界面查看与开关（不会被执行）`);
   }
   if (loop instanceof RealLoop) realLoopRef.current = loop;
+  let webServer: WebServer | null = null;
+  const relationshipBooks = new RelationshipBookStore(dataDir);
+  // 紧急外部通知：余额不足/连续失败→主人关系本里的 c2c（官 bot 优先）；拉黑→该会话本身。
+  // 主人告警走正常包装的 replyPoster（尊重 proactive/插件装饰）；只有拉黑那一条用原始
+  // baseReplyPoster 一次性绕过“已拉黑/禁止主动”门。
+  const urgentNotice = createUrgentNotice({
+    dataDir,
+    relationshipBooks,
+    replyPoster,
+    blockedReplyPoster: baseReplyPoster,
+    emit: (type, data, visibility) => { append(type, data, visibility ?? 'internal'); },
+  });
+  urgentRef.current = urgentNotice;
+  // 统一框架指令：先建注册表（handler 里用 lazy getter 读 realLoopRef），再以一件 `command` 工具暴露。
+  // 假循环分支也注册：list/help/session/status 仍可用；compact/reset/dream 会如实说主循环未就绪。
+  const commandRegistry = createUnifiedCommandRegistry({
+    adapters: [
+      ...(qqChannel ? [officialActions(qqChannel, config.channels.qqOfficial.commandWrites ?? [],
+        (type, data, visibility) => { append(type, data, visibility); })] : []),
+      ...(onebotChannel ? [oneBotActions(onebotChannel, config.channels.onebot.commandWrites ?? [],
+        (type, data, visibility) => { append(type, data, visibility); })] : []),
+    ],
+    getLoop: () => realLoopRef.current,
+    external: externalConversations,
+    relationshipBooks,
+    notifyBlocked: async (input) => { await urgentNotice.notifyBlocked(input); },
+    restart: async (input) => {
+      if (webServer === null) {
+        return { ok: false, summary: '重启失败：本机 Web 服务尚未就绪，没有可用的重启入口。', errorCode: 'restart-unavailable' };
+      }
+      const markerPath = join(dataDir, 'agent-restart.json');
+      const readMarker = (): { id?: unknown; reason?: unknown; at?: unknown } | null => {
+        try {
+          const parsed = JSON.parse(readFileSync(markerPath, 'utf8')) as unknown;
+          return typeof parsed === 'object' && parsed !== null ? parsed as { id?: unknown; reason?: unknown; at?: unknown } : null;
+        } catch { return null; }
+      };
+      const existing = readMarker();
+      const existingAt = typeof existing?.at === 'string' ? Date.parse(existing.at) : Number.NaN;
+      if (existing !== null && Number.isFinite(existingAt) && now().getTime() - existingAt <= 30 * 60_000) {
+        return { ok: false, summary: '已有一次重启在进行中（或刚成功、尚未被新实例消费）；本次未重复发出。', errorCode: 'restart-in-flight' };
+      }
+      const attemptId = randomUUID();
+      const removeOwnMarker = (): void => {
+        try {
+          const current = readMarker();
+          if (current !== null && current.id === attemptId) unlinkSync(markerPath);
+        } catch { /* 没写过或已消失 */ }
+      };
+      // 先写标记、再动进程：新实例起来时读到它，才会给她写那条“重启已完成”的通报。
+      // 失败时回滚标记；标记带 30 分钟有效期，旧标记不会在下次无关重启里冒充成功。
+      try {
+        writeFileSync(markerPath, JSON.stringify({ id: attemptId, reason: input.reason ?? '', at: now().toISOString() }), 'utf8');
+      } catch { /* 标记写不下不阻止重启（但新实例就不会有额外通报） */ }
+      let receipt: Record<string, unknown>;
+      try {
+        receipt = await webServer.performRestart({});
+      } catch (error) {
+        removeOwnMarker();
+        const message = error instanceof Error ? error.message : String(error);
+        return { ok: false, summary: `重启未执行：${message}`, errorCode: 'restart-failed' };
+      }
+      if (receipt['scriptStarted'] !== true) {
+        removeOwnMarker();
+        const note = typeof receipt['note'] === 'string' ? receipt['note'] : '拉起器没有确认启动';
+        return { ok: false, summary: `重启没有起来：${note}。当前后台仍在运行，没有发生重启。`, errorCode: 'restart-failed' };
+      }
+      const note = typeof receipt['note'] === 'string' ? ` ${receipt['note']}` : '';
+      return {
+        ok: true,
+        summary: `已发出重启（只重启后端）：当前回复/工具会被中断；新实例起来后你会收到一条进程重启通报，再接着做没做完的活。${note}`,
+        data: receipt,
+      };
+    },
+    getStatus: async () => {
+      const p = recovery.projection;
+      const directory = await externalConversations.directory();
+      const blocked = directory.filter((entry) => externalConversations.policy(entry.key).blocked).length;
+      const tools = toolRegistry?.listForModel({ includeDestructive: config.tools.destructiveEnabled }).length ?? 0;
+      const running = p.openTurn === null ? '空闲' : `运行中（turn ${p.openTurn.turn} step ${p.openTurn.step}）`;
+      return [
+        `状态：${running}；待处理输入：${p.pending.length} 条；外部会话：${directory.length} 个（已拉黑 ${blocked}）`,
+        `模型：heavy=${config.models.heavy.model}；light=${config.models.light.model}`,
+        `今日用量：${p.budget.tokensToday} tokens（heavy ${p.budget.tokensTodayHeavy} / light ${p.budget.tokensTodayLight}）；日上限 ${config.budget.dailyTokens}；当前可用工具 ${tools} 件`,
+      ].join('\n');
+    },
+  });
+  if (toolRegistry !== undefined) {
+    try {
+      toolRegistry.register(createCommandTool(commandRegistry));
+      // command 是在启动早期 setDisabled 之后才注册的；重放一遍名单，避免
+      // `tools.disabled: ["command"]` 在重启后静默失效（setDisabled 会忽略未注册名）。
+      toolRegistry.setDisabled(config.tools.disabled);
+    } catch (error) {
+      write(`[命令] command 工具未注册（${error instanceof Error ? error.message : String(error)}）`);
+    }
+  }
+  write(`[命令] 已装配 ${commandRegistry.listForAgent().length} 条可用指令（command 工具）`);
   markStartup('toolsAndPlugins');
 
   /**
@@ -3151,9 +3363,19 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // ── 观测前端与 webhook 的本地 HTTP 服务（design §4.15/§4.16）：真假循环都启动——
   // 它不依赖模型，假循环降级时照常可观可控。token 首启只打印一次（server.tokenCreated）。
   // 韧性：本地服务启动失败（如端口被占）只告警不拦启动——agent 的职责是干活，不是陪绑一个端口。
-  let webServer: WebServer | null = null;
   try {
     webServer = await startWebServer({
+      modelLoopActive: apiKey !== null,
+      externalConversations,
+      urgentNotice,
+      // 外部会话界面要显示「Bot ID」：按通道名现问那条通道自己知道的那串。
+      // 通道认不出自己就是空集，界面如实显示"未知"。
+      channelSelfIds: (channel) => [...new Set([
+      ...(channels.get(channel)?.selfIds?.() ?? []),
+      ...(selfIdCache[channel] ?? []),
+    ])],
+      browserExtension,
+      computerExtension,
       log,
       projection: recovery.projection,
       config,
@@ -3394,7 +3616,16 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * 这条函数存在的理由只有一条：**绝不因为插件坏了而丢用户消息**。它是同步的、没有 await，
    * 与改造前逐字相同（`test/channel-onebot-c2c-wake.test.ts` 那条真链路靠的就是它）。
    */
+  const wakeForExternalMessage = (data: WakeChannel['data']): boolean => {
+    const policy = externalConversations.policy(externalKeyOf(data));
+    if (policy.blocked || policy.reply === 'record') return false;
+    if (policy.reply === 'normal') return true;
+    if (policy.reply === 'mention') return data.mentionsMe === true || data.chatType === 'group-at'
+      || mentionsKeyword(data.text, mentionKeywords);
+    return shouldWakeForChannelMessage(data, { watchedSids: watchedSidsOf(), mentionKeywords });
+  };
   const handleInboundLegacy = (data: WakeChannel['data']): void => {
+    if (externalConversations.policy(externalKeyOf(data)).blocked) return;
     // 文本提及（关键词）也算"在叫她"：判据在分流器里，这里只把**结论**记进事件
     // （`mentionsMe` 让渲染层说出"提到了你"而不是"@ 了你"——她据此判断该怎么接）。
     // **只有群聊才有"提及"这回事**：私聊里人家本来就在跟她说话，句子里带上名字是常事，
@@ -3402,7 +3633,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     const byKeyword = data.chatType !== 'c2c'
       && data.mentionsMe !== true
       && mentionsKeyword(data.text, mentionKeywords);
-    if (shouldWakeForChannelMessage(data, { watchedSids: watchedSidsOf(), mentionKeywords })) {
+    if (wakeForExternalMessage(data)) {
       loop.wake({ type: 'wake/channel', data: byKeyword ? { ...data, mentionsMe: true } : data });
       return;
     }
@@ -3432,11 +3663,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   });
   const harvestQuietly = (data: WakeChannel['data']): void => {
     void stickerHarvester.harvest(data, {
-      owner: isOwnerChannelMessage(
+      owner: isExternalOwner(
         { channel: data.channel, chatType: data.chatType === 'c2c' ? 'private' : 'group', chatId: data.chatId, senderId: data.person },
-        new Map(Object.entries(config.persona.contacts)),
-        config.persona.owner,
-        ownerIdsFrom(config.persona.contacts, config.persona.owner),
       ),
     }).catch(() => {
       emitStickerEvent('sticker/harvested', { chatType: data.chatType, sha256: '', result: 'rejected', reason: 'internal-error' });
@@ -3445,15 +3673,19 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
 
   const inboundPipeline = new InboundPipeline({
     plugins: pluginHost,
-    shouldWake: (data) => shouldWakeForChannelMessage(data, { watchedSids: watchedSidsOf(), mentionKeywords }),
+    shouldWake: wakeForExternalMessage,
     isMentioned: (text) => mentionsKeyword(text, mentionKeywords),
-    wake: (data) => { loop.wake({ type: 'wake/channel', data }); },
+    wake: (data) => {
+      if (!externalConversations.policy(externalKeyOf(data)).blocked) loop.wake({ type: 'wake/channel', data });
+    },
     inbox: (data) => {
+      if (externalConversations.policy(externalKeyOf(data)).blocked) return;
       appendWithSeq('channel/message', (seq) => ({ ...data, msgSeq: msgSeqOf(data, seq) }), 'internal');
     },
     // 指令回话：走与 speak 同一个回投口（reply.decorate / message.sent 也照常经过它）
     reply: async (reply, data) => {
-      const target = { url: replyUrlForWake(data), idempotencyKey: `plugin-command-${Date.now()}` };
+      const target = { url: replyUrlForWake(data), idempotencyKey: `plugin-command-${Date.now()}`,
+        ...(data.messageId ? { msgId: data.messageId } : {}) };
       if (reply.text !== undefined) {
         if (replyPoster === null) throw new Error('没有可用文本通道');
         const outcome = await replyPoster.post(target, reply.text);
@@ -3472,6 +3704,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   let inboundChain: Promise<void> = Promise.resolve();
 
   const onChannelMessage = (data: WakeChannel['data']): void => {
+    const policy = externalConversations.policy(externalKeyOf(data));
     // 我自己发出去的那条（平台推回来的副本）：不落库、不注册群成员、不计未读。
     // 放在所有分支**之前**：连下面那条关键词判定都不必做——它本来就不是"别人说的话"。
     // 判据是 `channelGate`（唯一一处实现，见 channel/self-message-gate.ts 的文件头）——
@@ -3485,12 +3718,33 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       write(`[通道] 收到一条我自己发的消息（${data.channel}），已按"自己的回声"丢弃：不落库、不注册成员、不计未读`);
       return;
     }
+    if (policy.blocked) {
+      // 拉黑不是静默丢弃：对方继续发来的每条消息都记进外部会话历史（不唤醒、不进模型上下文），
+      // 然后由框架用原始投递口自动反射同一条拉黑提示过去。放在自己的回声之后，免得自动提示
+      // 被平台回推时又触发一次反射。
+      reflectBlockedInbound(data, policy, {
+        recordIncoming: (incoming) => appendWithSeq(
+          'channel/message', seq => ({ ...incoming, msgSeq: msgSeqOf(incoming, seq) }), 'internal',
+        ),
+        notifyBlocked: input => urgentNotice.notifyBlocked(input),
+        onNotifyError: (error) => {
+          write(`[通道] 已拉黑会话的自动拉黑提示发送异常：${error instanceof Error ? error.message : String(error)}`);
+        },
+      });
+      return;
+    }
+    if (policy.reply === 'record' || (policy.reply === 'mention' && !wakeForExternalMessage(data))) {
+      appendWithSeq('channel/message', seq => ({ ...data, msgSeq: msgSeqOf(data, seq) }), 'internal');
+      return;
+    }
     harvestQuietly(data);
     if (!wantsInboundPlugins()) {
       handleInboundLegacy(data);
       return;
     }
     inboundChain = inboundChain.then(async () => {
+      const current = externalConversations.policy(externalKeyOf(data));
+      if (current.blocked) return;
       let failed = false;
       try {
         await inboundPipeline.handle(data);
@@ -3525,6 +3779,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * 这样将来若有人给 notice 算未读，口径不会分叉。
    */
   const onChannelNotice = (data: ChannelNoticeData): void => {
+    if (externalConversations.policy(externalKeyOf(data)).blocked) return;
     // 平台原样给的载荷先过一遍形状检查：**畸形不落库**（一条渲染不出来的事件会让
     // read_channel 每次翻到这儿都多一行空的）
     if (!isChannelNoticeData(data)) return;
@@ -3562,19 +3817,15 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     ...(greyHarborChannel === null ? [] : [greyHarborChannel]),
   ];
 
-  // 补记恢复期被静默结算的定时器：hint 表显示它启动时已过期、恢复后又不在表里，
-  // 而日志里仍留着它的 timer/set（没有被 timer/fired 结清）——说明它是恢复流程
-  // 同步触发的那一条，回调当时只写日志。事件由这里补，唤醒不丢。
-  let backfilled = 0;
-  for (const [timerId, at] of overdue) {
-    const stillDefined = recovery.projection.timers.some((entry) => entry.timerId === timerId);
-    if (stillDefined && timers.get(timerId) === null) {
-      timerSource.emitDue(timerId, at);
-      backfilled += 1;
-    }
-  }
-
+  // Recovery restores the log-derived table without firing it. All due timers,
+  // including entries absent from the old hint file, reach the durable wake sink.
   for (const source of sources) source.start();
+
+  // Bot ID：真实运行里可能很久都没有一条 QQ 消息触发探针；启动几秒后主动补问一次。
+  const selfProbeTimer = setTimeout(() => {
+    qqChannel?.probeSelfId();
+  }, 4000);
+  selfProbeTimer.unref?.();
 
   const manualSource = sources[1];
   if (manualSource instanceof ManualWatchSource) {
@@ -3592,9 +3843,6 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     persona,
     skills: skillRoots,
   }));
-  if (backfilled > 0) {
-    write(`[唤醒源/timer] 补记 ${backfilled} 条恢复期已触发的定时器（wake/timer 已入队）`);
-  }
 
   /**
    * ── 后端保活前端（A 项）：主进程看着界面，界面意外没了就把它拉回来 ──
@@ -3612,8 +3860,11 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
    * 界面那一半**已经接上**（v50 起：`gui/lib/gui_quit.dart` ⇒ `%APPDATA%\Irmia\gui-quit.marker`，关窗
    * `main.dart:85`／托盘 `tray.dart:150` 各写一次、**收进托盘不写**，b5d68ce）；**只有旧构建的界面**不写标记 ⇒ 那时主动关仍会被当崩溃拉回。
    */
-  const guardMode = resolveGuardMode(process.env, dataDir);
-  const guiFound = discoverGuiExe({ dataDir, env: process.env, fileExists: existsSync });
+  const guardMode = process.platform === 'win32'
+    ? resolveGuardMode(process.env, dataDir)
+    : {mode: 'off' as const, why: '当前系统不启用 Windows 界面保活'};
+  const guiFound = guardMode.mode === 'off'
+    ? null : discoverGuiExe({ dataDir, env: process.env, fileExists: existsSync });
   /**
    * 句柄要先于 `stop()` 声明：退出路径里第一件事就是把它停掉
    * （不再有"界面没了 ⇒ 又被拉回来"这种在退出过程中冒出来的动作）。
@@ -3676,6 +3927,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     // 更新检查的定时器跟着收掉：退出流程里不该再排一次 12 小时后的检测
     // （在飞的那一次请求由它自己的 8 秒上限收场，不拦退出）。
     updateService.stop();
+    await browserExtension.dispose();
+    await computerExtension.dispose();
     if (sweepTimer !== null) clearTimeout(sweepTimer);
 
     // 协议端是框架拉起来的，就得由框架收尸：先停它（killProcessTree 连子进程一起，
@@ -3778,6 +4031,28 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // 熔断器先于循环起拍：它那 1s 的定时器是半开探针的兜底（turn 边界只负责"踢一脚"）
   circuitBreaker?.start();
   loop.start();
+  // 她上一次主动 /restart 成功后、新实例起来时补一条进程重启通报（标记由旧实例在重启前写）。
+  // 等 loop.start() 之后再入队：此时循环已认领恢复现场，这条 wake 会在下一拍被正常处理。
+  if (loop instanceof RealLoop) {
+    const markerPath = join(dataDir, 'agent-restart.json');
+    if (existsSync(markerPath)) {
+      let raw: { reason?: unknown; at?: unknown } | null = null;
+      try {
+        raw = JSON.parse(readFileSync(markerPath, 'utf8')) as { reason?: unknown; at?: unknown };
+      } catch (error) {
+        write(`[重启] 主动重启标记读取失败：${describeError(error)}`);
+      } finally {
+        // 无论解析成功与否都消费掉：损坏/过期标记不能永久卡住下一次主动重启。
+        try { unlinkSync(markerPath); } catch { /* 已经不在 */ }
+      }
+      if (raw !== null) {
+        const atMs = typeof raw.at === 'string' ? Date.parse(raw.at) : Number.NaN;
+        const fresh = Number.isFinite(atMs) && now().getTime() - atMs <= 30 * 60_000;
+        if (fresh) loop.enqueueAgentRestartWake(typeof raw.reason === 'string' ? raw.reason : '');
+        else write('[重启] 丢弃过期的主动重启标记（超过 30 分钟），不补发通报');
+      }
+    }
+  }
   // 保活跟着主循环起拍（`start()` 会**先跑一拍**：布防当场就有一次"界面在不在"的读数）
   guiGuardRef.guard?.start();
   write(`[运行] 唤醒源 ${sources.length} 个已布防（日志目录 ${EVENT_LOG_DIR_NAME}/），假循环整装待发`);
@@ -3831,6 +4106,7 @@ function createQqChannelIfConfigured(
     warn: (line: string) => { write(line); },
   };
   const channel = new QqOfficialChannel({
+    intents: QQ_INTENTS_GROUP_AND_C2C | (channelConfig.groupMemberEvents ? QQ_INTENTS_GROUP_MEMBER : 0),
     appId,
     clientSecret,
     log,
@@ -3842,7 +4118,7 @@ function createQqChannelIfConfigured(
   // 值的来源照实说：环境变量里有就用环境变量，没有才是界面写进 data/.keys.json 的那份
   const fromEnv = (process.env[channelConfig.appIdEnv] ?? '').trim() !== '';
   const source = fromEnv ? `环境变量 ${channelConfig.appIdEnv}` : '本地密钥文件 data/.keys.json';
-  write(`[通道/QQ] 已装配（appId 来自${source}）：网关长连接，intents=1<<25（群@与单聊）`
+  write(`[通道/QQ] 已装配（appId 来自${source}）：网关长连接，群与单聊${channelConfig.groupMemberEvents ? '、群成员事件' : ''}`
     + `；群消息攒批 ${channelConfig.groupBatchMinutes} 分钟（0 = 每条都唤醒）`);
   return channel;
 }
@@ -3914,6 +4190,15 @@ function createOneBotChannelIfConfigured(
    * 重新问一次协议端的配置（读法与缓存见那个参数与 `OneBotEndpointMemo`）。原因见它的注释：
    * 装配这一刻读到的 null 不能固化——协议端的配置本来就可能在框架之后才写下来。
    */
+  const binding = channelConfig.bridge;
+  if (binding) {
+    write('[通道/OneBot] QQ Bridge 已启用，重连时将重新核验账号');
+    return new OneBotChannel({
+      wsUrl: 'ws://127.0.0.1/qq-bridge',
+      connect: (_, opts) => connectQQ(binding,opts),
+      log: {info: line => { write(line); }, warn: line => { write(line); }},
+    });
+  }
   const wsUrl = managedEndpoint?.wsUrl ?? channelConfig.wsUrl;
   const tokenFromEnv = managedEndpoint === null
     ? readApiKey({ apiKeyEnv: channelConfig.tokenEnv }, process.env, dataDir, 'onebotToken')
@@ -3992,4 +4277,3 @@ if (isDirectRun(import.meta.url)) {
     if (code !== 0) process.exit(code);
   });
 }
-

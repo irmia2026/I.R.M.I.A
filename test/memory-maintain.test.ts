@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { describe, type TestContext } from 'node:test';
 
@@ -21,13 +21,26 @@ import {
 } from '../src/persona/memory-maintain.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { listMemoryRevisions, readMemoryRevision } from '../src/persona/memory-history.ts';
+import { calendarDayOf, isCalendarDay, shiftCalendarDay } from '../src/util/calendar.ts';
 
 // ──────────────────────────────── 常量与夹具 ────────────────────────────────
 
 /** 固定"今天"：2026-02-14（UTC 日期段，与 budget/rollover 同口径） */
 const NOW = '2026-02-14T10:00:00.000+08:00';
-const TODAY = '2026-02-14';
+const YESTERDAY = '2026-02-13';
 const ZERO_USAGE: DsUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 };
+
+test('日历按声明时区取日期；前一日跨月、跨年、闰日和夏令时都正确', () => {
+  const instant = new Date('2026-11-19T20:00:00Z');
+  assert.equal(calendarDayOf(instant, 'Asia/Shanghai'), '2026-11-20');
+  assert.equal(calendarDayOf(instant, 'America/New_York'), '2026-11-19');
+  assert.equal(shiftCalendarDay('2026-01-01', -1), '2025-12-31');
+  assert.equal(shiftCalendarDay('2024-03-01', -1), '2024-02-29');
+  assert.equal(shiftCalendarDay(calendarDayOf(new Date('2026-03-09T05:00:00Z'), 'America/New_York'), -1), '2026-03-08');
+  assert.equal(isCalendarDay('2026-02-30'), false);
+  assert.equal(isCalendarDay('2024-02-29'), true);
+});
 
 interface Harness {
   dataDir: string;
@@ -130,6 +143,160 @@ function diaryPayload(text: string): string {
   return JSON.stringify({ diary: text });
 }
 
+describe('日记日期与归档素材隔离', () => {
+  test('19号凌晨整理18号经历；09号归档材料和合并摘要不能混入日记', async t => {
+    const h = await makeHarness(t, request => isDiaryRequest(request)
+      ? { text: diaryPayload('这一日期的经历已回顾。') }
+      : { text: opsPayload([{ op: 'NOOP', reason: '旧事项已记过' }], 'OLD_MERGE_SUMMARY_09') });
+    h.writeEpisode('2026-11-09', 'OLD_EVENT_09：九号旧事。');
+    h.writeEpisode('2026-11-18', 'RECENT_EVENT_18：十八号完成了新事。');
+    const result = await maintainMemory(h.dataDir, h.options({
+      now: () => new Date('2026-11-19T04:00:00+08:00'), timezone: 'Asia/Shanghai',
+    }));
+    assert.deepEqual(result.merged, ['2026-11-09.md']);
+    assert.deepEqual(result.archived, ['2026-11-09.md']);
+    assert.equal(result.diaryDate, '2026-11-18');
+    assert.deepEqual(result.diarySources, ['MEMORIES/episodes/2026-11-18.md']);
+    assert.equal(result.diaryStatus, 'written');
+    assert.equal(result.diaryFile, join(diaryDir(h.dataDir), '2026-11-18.md'));
+    const diaryRequest = String(h.requests.find(isDiaryRequest)!.input);
+    assert.match(diaryRequest, /日记所属日期：2026-11-18/);
+    assert.match(diaryRequest, /整理执行日期：2026-11-19（Asia\/Shanghai）/);
+    assert.match(diaryRequest, /RECENT_EVENT_18/);
+    assert.doesNotMatch(diaryRequest, /OLD_EVENT_09|OLD_MERGE_SUMMARY_09/);
+    assert.ok(existsSync(join(h.memDir, 'episodes', '2026-11-18.md')));
+    const [event] = await h.ofType('memory/maintained');
+    assert.equal(event!.data.date, '2026-11-19');
+    assert.equal(event!.data.diaryDate, '2026-11-18');
+    assert.deepEqual(event!.data.diarySources, result.diarySources);
+    assert.deepEqual(event!.data.mergedSources, ['MEMORIES/episodes/2026-11-09.md']);
+    const oldDiary = result.diaries.find(diary => diary.date === '2026-11-09')!;
+    assert.equal(oldDiary.status, 'written');
+    assert.deepEqual(oldDiary.sources, ['MEMORIES/episodes/archive/2026-11-09.md']);
+    const oldRequest = h.requests.filter(isDiaryRequest)[1]!;
+    assert.match(String(oldRequest.input), /日记所属日期：2026-11-09/);
+    assert.match(String(oldRequest.input), /OLD_EVENT_09/);
+    assert.doesNotMatch(String(oldRequest.input), /RECENT_EVENT_18/);
+    assert.match(readFileSync(oldDiary.file!, 'utf8'), /^# 2026-11-09/u);
+  });
+
+  test('只有过期流水、没有所属日素材：正常归档，不伪造一篇当天日记', async t => {
+    const h = await makeHarness(t, [{ text: opsPayload([{ op: 'NOOP', reason: '已记过' }]) },
+      { text: diaryPayload('一号的旧事回顾。') }]);
+    h.writeEpisode('2026-02-01', '旧经历');
+    const result = await maintainMemory(h.dataDir, h.options());
+    assert.deepEqual(result.archived, ['2026-02-01.md']);
+    assert.equal(result.diaryStatus, 'no-material');
+    assert.equal(result.diaryFile, null);
+    assert.equal(result.lightCalls, 2, '旧事回顾单独落回一号，不能写进十三号');
+    assert.ok(existsSync(join(diaryDir(h.dataDir), '2026-02-01.md')));
+    assert.equal(h.requests.filter(isDiaryRequest).length, 1);
+    assert.match(result.reason, /不借用旧日流水/);
+  });
+
+  test('已有日记保留原字节；即使有新素材和 force 也不能静默覆盖', async t => {
+    const h = await makeHarness(t, [{ text: opsPayload([], '') }]);
+    h.writeEpisode('2026-02-13', '当天素材');
+    mkdirSync(diaryDir(h.dataDir), { recursive: true });
+    const path = join(diaryDir(h.dataDir), '2026-02-13.md');
+    const original = '# 2026-02-13\n\n她自己写的原稿。\n';
+    writeFileSync(path, original);
+    const result = await maintainMemory(h.dataDir, h.options({ diaryDate: '2026-02-13' }));
+    assert.equal(result.diaryStatus, 'existing');
+    assert.equal(readFileSync(path, 'utf8'), original);
+    assert.equal(h.requests.length, 0);
+    const forced = await maintainMemory(h.dataDir, h.options({ force: true, diaryDate: '2026-02-13' }));
+    assert.equal(forced.diaryStatus, 'existing');
+    assert.equal(readFileSync(path, 'utf8'), original);
+  });
+
+  test('模型生成期间有人写入日记：原子创建保住对方原稿，临时文件被清理', async t => {
+    const h = await makeHarness(t, request => {
+      assert.equal(isDiaryRequest(request), true);
+      writeFileSync(join(diaryDir(h.dataDir), '2026-02-13.md'), '生成期间写入的原稿');
+      return { text: diaryPayload('自动生成的正文') };
+    });
+    h.writeEpisode('2026-02-13', '当天素材');
+    const result = await maintainMemory(h.dataDir, h.options());
+    assert.equal(result.diaryStatus, 'existing');
+    assert.equal(readFileSync(result.diaryFile!, 'utf8'), '生成期间写入的原稿');
+    assert.equal(readdirSync(diaryDir(h.dataDir)).some(name => name.includes('.tmp.')), false);
+  });
+
+  test('成功响应但缺少 diary 字段：按生成失败留痕，不谎称模型通道不可用', async t => {
+    const h = await makeHarness(t, [{ text: '{"unexpected":"wrong shape"}' }, { text: diaryPayload('十三号的真实经历。') }]);
+    h.writeEpisode('2026-02-13', '真实的当日素材');
+    const result = await maintainMemory(h.dataDir, h.options());
+    assert.equal(result.diaryStatus, 'failed');
+    assert.equal(result.modelFailures, 1);
+    assert.equal(result.diaryFile, null, '失败不能伪装成一篇完成的日记');
+    assert.equal(existsSync(join(diaryDir(h.dataDir), '2026-02-13.md')), false);
+    assert.equal(readFileSync(join(h.memDir, 'episodes', '2026-02-13.md'), 'utf8'), '真实的当日素材');
+    assert.equal((await h.ofType('memory/maintained'))[0]!.data.diaryStatus, 'failed');
+    const retry = await maintainMemory(h.dataDir, h.options());
+    assert.equal(retry.diaryStatus, 'written', '失败日期保持未回顾状态，下一轮可以正常补写');
+    assert.match(readFileSync(retry.diaryFile!, 'utf8'), /十三号的真实经历/);
+  });
+
+  test('已在归档里的未回顾素材也补回原日期；每轮上限三日，后续接着补', async t => {
+    const h = await makeHarness(t, request => isDiaryRequest(request)
+      ? { text: diaryPayload('按所属日期回顾的经历。') }
+      : { text: opsPayload([{ op: 'NOOP', reason: '旧事实已记过' }]) });
+    h.writeEpisode(YESTERDAY, '昨天的记事');
+    const archive = join(h.memDir, 'episodes', 'archive');
+    mkdirSync(archive, { recursive: true });
+    for (let day = 1; day <= 5; day += 1) writeFileSync(join(archive, `2026-02-0${day}.md`), `二月${day}日独有的记事`);
+    const first = await maintainMemory(h.dataDir, h.options());
+    assert.deepEqual(first.diaries.filter(d => d.status === 'written').map(d => d.date), [YESTERDAY, '2026-02-01', '2026-02-02']);
+    assert.deepEqual(first.diaryDeferredDates, ['2026-02-03', '2026-02-04', '2026-02-05']);
+    assert.equal(first.lightCalls, 3);
+    const second = await maintainMemory(h.dataDir, h.options());
+    assert.deepEqual(second.diaries.filter(d => d.status === 'written').map(d => d.date), ['2026-02-03', '2026-02-04', '2026-02-05']);
+    assert.equal(second.lightCalls, 3);
+    assert.equal((await maintainMemory(h.dataDir, h.options())).lightCalls, 0);
+    assert.equal(readdirSync(archive).length, 5, '回顾日记不删除归档原件');
+  });
+
+  test('同日期的原件和归档版本一起回顾，其他日期不能混入；单日超限保留原件', async t => {
+    const h = await makeHarness(t, request => {
+      assert.equal(isDiaryRequest(request), true);
+      const input = String(request.input);
+      assert.match(input, /当天新增素材/);
+      assert.match(input, /当天归档素材/);
+      return { text: diaryPayload('两份同日记录的回顾。') };
+    });
+    h.writeEpisode(YESTERDAY, '当天新增素材');
+    const archive = join(h.memDir, 'episodes', 'archive');
+    mkdirSync(archive, { recursive: true });
+    writeFileSync(join(archive, `${YESTERDAY}.1.md`), '当天归档素材');
+    const result = await maintainMemory(h.dataDir, h.options());
+    assert.equal(result.lightCalls, 1);
+    assert.equal(result.diarySources.length, 2);
+
+    const bounded = await makeHarness(t, []);
+    const source = bounded.writeEpisode(YESTERDAY, '原始素材');
+    truncateSync(source, 8 * 1024 * 1024 + 1);
+    const limited = await maintainMemory(bounded.dataDir, bounded.options());
+    assert.equal(limited.diaryStatus, 'failed');
+    assert.equal(bounded.requests.length, 0);
+    assert.equal(statSync(source).size, 8 * 1024 * 1024 + 1);
+    assert.equal(limited.diaryFile, null);
+  });
+
+  test('手动补整理明确写当前日；非法日期和未来日期不被悄悄归一化', async t => {
+    const h = await makeHarness(t, request => isDiaryRequest(request)
+      ? { text: diaryPayload('当天的手动记录') } : { text: opsPayload([], '') });
+    h.writeEpisode('2026-02-14', '当天素材');
+    h.writeEpisode('2026-02-30', '不合法的文件名，不应归档');
+    const result = await maintainMemory(h.dataDir, h.options({ force: true }));
+    assert.equal(result.diaryDate, '2026-02-14');
+    assert.deepEqual(result.merged, []);
+    assert.equal(result.diaryStatus, 'written');
+    await assert.rejects(maintainMemory(h.dataDir, h.options({ diaryDate: '2026-02-30' })), /有效/);
+    await assert.rejects(maintainMemory(h.dataDir, h.options({ diaryDate: '2026-02-15' })), /不晚于/);
+  });
+});
+
 // ──────────────────────────────── M7-6 的单元面 ────────────────────────────────
 
 describe('memory-maintain 种子与结构', () => {
@@ -171,11 +338,14 @@ describe('memory-maintain 合并与四操作', () => {
         ], '这三天做了备份演练，换掉了咖啡机。'),
       },
       { text: diaryPayload('今天把三天的流水账收拢成事实，顺手送走了一条已经不准的旧结论。') },
+      { text: diaryPayload('六号的旧事回顾。') },
+      { text: diaryPayload('七号的旧事回顾。') },
     ]);
 
     // 8 天前（2026-02-06）该被合并；7 天前（2026-02-07）不该动
     h.writeEpisode('2026-02-06', '# 2026-02-06\n\n- 用户说周三晚上做备份演练\n- 旧咖啡机坏了，换了新的\n');
     h.writeEpisode('2026-02-07', '# 2026-02-07\n\n- 开会老迟到十分钟，他自己也知道\n');
+    h.writeEpisode(YESTERDAY, '# 2026-02-13\n\n- 昨天处理了备份演练\n');
 
     // 既有记忆：一条会被 UPDATE 命中、一条会被 INVALIDATE 命中、一条已过期、一条置顶且已过期
     const memDir = h.memDir;
@@ -205,7 +375,7 @@ describe('memory-maintain 合并与四操作', () => {
 
     // 原文件已移入 archive/，episodes/ 下只剩未到期的 7 天前那份
     const episodesDir = join(memDir, 'episodes');
-    assert.deepEqual(readdirSync(episodesDir).sort(), ['2026-02-07.md', 'archive']);
+    assert.deepEqual(readdirSync(episodesDir).sort(), ['2026-02-07.md', `${YESTERDAY}.md`, 'archive']);
     assert.equal(readFileSync(join(episodesDir, 'archive', '2026-02-06.md'), 'utf8'), '# 2026-02-06\n\n- 用户说周三晚上做备份演练\n- 旧咖啡机坏了，换了新的\n');
 
     const facts = h.readFacts();
@@ -222,21 +392,26 @@ describe('memory-maintain 合并与四操作', () => {
     assert.ok((archive ?? '').includes('项目 deadline 已过'));
 
     // 日记产出 + light 记账（两次调用都进当日预算账本）
-    assert.equal(result.diaryFile, join(diaryDir(h.dataDir), `${TODAY}.md`));
+    assert.equal(result.diaryFile, join(diaryDir(h.dataDir), `${YESTERDAY}.md`));
     const diary = readFileSync(result.diaryFile ?? '', 'utf8');
     assert.ok(diary.includes('今天把三天的流水账收拢成事实'), '日记正文取模型的叙事输出');
-    assert.equal(result.lightCalls, 2, '合并 1 次 + 日记 1 次');
-    assert.equal(result.lightTokens, 240, '两次调用各 120 token');
+    for (const path of ['MEMORIES/facts.md', 'MEMORIES/episodes/2026-02-06.md', 'MEMORIES/episodes/archive/2026-02-06.md', `diary/${YESTERDAY}.md`]) {
+      const versions = listMemoryRevisions(h.dataDir, path);
+      assert.ok(versions.length > 0, `${path} 的自动整理必须保留版本`);
+      assert.ok(versions.every(version => readMemoryRevision(h.dataDir, path, version.hash) !== null));
+    }
+    assert.equal(result.lightCalls, 4, '合并 1 次 + 三个日期的日记各 1 次');
+    assert.equal(result.lightTokens, 480, '四次调用各 120 token');
     assert.equal(result.modelFailures, 0);
 
     const consumed = await h.ofType('budget/consumed');
-    assert.equal(consumed.length, 2);
+    assert.equal(consumed.length, 4);
     for (const event of consumed) {
       assert.equal(event.data.lane, 'light', '整理只花 light 车道的钱');
       assert.equal(event.data.turn, 3);
       assert.equal(event.data.finishReason, 'completed');
     }
-    assert.equal(consumed[1]?.data.tokensTodayAccum, 240, '记账累进到当日总额');
+    assert.equal(consumed[3]?.data.tokensTodayAccum, 480, '记账累进到当日总额');
 
     // 整理留痕：事件里的计数与返回值一致
     const maintained = await h.ofType('memory/maintained');
@@ -245,26 +420,26 @@ describe('memory-maintain 合并与四操作', () => {
     assert.deepEqual(maintained[0]?.data.ops, result.ops);
     assert.equal(maintained[0]?.data.mergedCount, 1);
     assert.equal(maintained[0]?.data.expiredCount, 1);
-    assert.equal(maintained[0]?.data.lightTokens, 240);
+    assert.equal(maintained[0]?.data.lightTokens, 480);
 
     // 再来一次：没有到期 episode，零模型调用、facts.md 字节不变（幂等）
     const before = h.readFacts();
     const second = await maintainMemory(h.dataDir, h.options());
     assert.equal(second.ran, false);
     assert.equal(second.lightCalls, 0);
-    assert.equal(h.requests.length, 2, '第二次整理不该再调模型');
+    assert.equal(h.requests.length, 4, '第二次整理不该再调模型');
     assert.equal(h.readFacts(), before, '无操作时 facts.md 逐字节不变');
   });
 
   test('7 天及以内的 episode 不动（TTL 边界）', async (t) => {
-    const h = await makeHarness(t, [{ text: opsPayload([], '') }, { text: diaryPayload('无事。') }]);
+    const h = await makeHarness(t, [{ text: diaryPayload('昨天的记事。') }, { text: diaryPayload('七号的回顾。') }]);
     h.writeEpisode('2026-02-07', '7 天前：留到明天再整理。\n');
     h.writeEpisode('2026-02-13', '昨天：今天的流水账。\n');
     const result = await maintainMemory(h.dataDir, h.options());
-    assert.equal(result.ran, false);
+    assert.equal(result.ran, true, '没有过期流水仍应独立整理前一日的日记');
     assert.deepEqual(result.merged, []);
     assert.deepEqual(readdirSync(join(h.memDir, 'episodes')).sort(), ['2026-02-07.md', '2026-02-13.md']);
-    assert.equal(h.requests.length, 0);
+    assert.equal(h.requests.length, 2, '按两个日期写日记，不执行旧记忆合并');
     assert.equal(EPISODE_TTL_DAYS, 7);
   });
 
@@ -272,22 +447,24 @@ describe('memory-maintain 合并与四操作', () => {
     const h = await makeHarness(t, [
       { throws: new Error('light 通道 503') },
       { throws: new Error('light 通道 503') },
+      { throws: new Error('light 通道 503') },
     ]);
     h.writeEpisode('2026-02-05', '- 用户决定把部署窗口挪到周六凌晨\n');
+    h.writeEpisode(YESTERDAY, '- 昨天决定推迟部署\n');
     const result = await maintainMemory(h.dataDir, h.options());
 
     assert.equal(result.ran, true);
-    assert.equal(result.modelFailures, 2);
+    assert.equal(result.modelFailures, 3);
     assert.equal(result.ops.add, 1, '回退路径也要把内容记下来');
     const facts = h.readFacts();
     assert.ok(facts.includes('部署窗口挪到周六凌晨'), '回退条目必须落在 facts.md 里');
     assert.ok(facts.includes('(source: episode 2026-02-05)'));
-    assert.deepEqual(readdirSync(join(h.memDir, 'episodes')).sort(), ['archive']);
-    assert.notEqual(result.diaryFile, null, '日记走回退正文，仍然产出');
-    assert.ok(readFileSync(result.diaryFile ?? '', 'utf8').includes('没有可用的模型通道'));
+    assert.deepEqual(readdirSync(join(h.memDir, 'episodes')).sort(), [`${YESTERDAY}.md`, 'archive']);
+    assert.equal(result.diaryFile, null, '日记生成失败时不写伪完成文件，原始素材仍在');
+    assert.equal(result.diaryStatus, 'failed');
 
     const consumed = await h.ofType('budget/consumed');
-    assert.equal(consumed.length, 2);
+    assert.equal(consumed.length, 3);
     for (const event of consumed) {
       assert.equal(event.data.finishReason, 'failed', '失败也记账（否则 light 坏了 failStreak 永远为 0）');
       assert.equal(event.data.lane, 'light');
@@ -418,7 +595,7 @@ describe('memory-maintain P1-13 分块喂：大日子不再只喂头 4,000 字',
     const h = await makeHarness(t, request => isDiaryRequest(request)
       ? { text: diaryPayload('写完了。') }
       : { text: opsPayload([{ op: 'NOOP', reason: '只是流水' }], '读完了。') });
-    h.writeEpisode('2026-02-05', body);
+    h.writeEpisode(YESTERDAY, body);
 
     await maintainMemory(h.dataDir, h.options());
 

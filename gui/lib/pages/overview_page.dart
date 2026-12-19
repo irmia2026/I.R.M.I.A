@@ -5,6 +5,7 @@
 // 页面里 `final s = IrmiaStrings.of(context);` 之后取用，**别在页面里拼字符串**（语序因语言而异）。
 // 不许迁的：她的人设文案、她的发言/记忆正文、她说话的口吻——那是内容，不是界面的一层皮。
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
@@ -20,17 +21,20 @@ import '../theme.dart';
 // 新写的间距/字号/圆角一律走令牌（本轮新增的「配置引导」按钮就是这么摆的）
 import '../theme/design_tokens.dart';
 import '../ui_kit.dart';
-import '../win_trace.dart';
 import 'page_chrome.dart';
 
 /// 运行情况页（默认首页）——与 Web 端同构。
 /// 状态卡 → **一排三张卡**（今日用量 / 缓存命中率 / 当前上下文构成）→ 建议 →
-/// 外部会话 → 框架提示 → 最近事件（默认 8 条）。
+/// 框架提示 → 最近事件（默认 8 条）。
 ///
-/// 「外部会话」与「框架提示」两张卡（v33）答的是用户自己的两个问题：
-/// **她手边那个软件里攒了多少**（谁来过、她还没看的有几条）、**框架有没有替她留意到什么**
-/// （注入预警、告警）。数据分别来自 `GET /api/sessions` 与 `GET /api/framework-notes`，
-/// 两张卡**各有自己的三态**——它们读的是附加信息，读不到时该灰的是这张卡，不是整页。
+/// 「框架提示」卡（v33）答的是用户自己的一个问题：**框架有没有替她留意到什么**
+/// （注入预警、告警）。数据来自 `GET /api/framework-notes`，这张卡**有自己的三态**——
+/// 它读的是附加信息，读不到时该灰的是这张卡，不是整页。
+///
+/// 2026-12-14 用户要求把「外部会话」卡从本页移走：会话清单并进了聊天页的第二个视图
+/// （见 `chat_page.dart` 的分段控件），本页不再读 `GET /api/sessions`，也不再有那条
+/// 每 15 秒重读未读徽章的后台轮询。页面其余内容（状态、用量、上下文构成、框架提示、
+/// 最近事件）一张不少。
 ///
 /// 「当前上下文构成」那张卡（2026-10-25）答的是第三个问题：**她这一拍的请求有多大、由什么组成**。
 /// 数据来自 `GET /api/context/breakdown`（最近一条带 `context` 的 `budget/consumed`），
@@ -53,12 +57,6 @@ class _OverviewPageState extends State<OverviewPage> {
   String? error;
   bool loading = true;
 
-  /// 外部会话（她见过的会话 + 各自的积累）。`null` 有两种含义，靠 [sessionsError] 与
-  /// [sessionsLoading] 区分：还在读 / 读失败 / 读到了但是空的。
-  List<_SessionRow>? sessions;
-  String? sessionsError;
-  bool sessionsLoading = true;
-
   /// 框架提示（注入预警 + 告警）。空列表是**常态**，不是异常。
   List<_FrameworkNote>? notes;
   String? notesError;
@@ -73,18 +71,6 @@ class _OverviewPageState extends State<OverviewPage> {
   String? breakdownError;
   bool breakdownLoading = true;
 
-  /// 读「外部会话」的那条轮询（2026-10-24 用户报的 bug）。
-  ///
-  /// 为什么必须有一条：这张卡上的未读徽章是**那一刻**的事实（服务端每次请求现折日志，
-  /// `GET /api/sessions` → `collectSessions`），而这一页原来只在**进页/下拉/从离线回到在线**
-  /// 三种时刻读它一次。她那边 `read_channel` 之后写下的 `channel/read` 已经在日志里了，
-  /// 可屏幕上的数字还是她读之前那个——用户看到的就是「读过了，未读标签不消失」，
-  /// 而且**页面一直开着不动就永远不变**（"直到再次有未读消息"那句话的由来）。
-  ///
-  /// 窗口可见时每隔 15 秒刷新。收进托盘或最小化期间停止，窗口回来时立即回读。
-  Timer? _sessionsPoll;
-  int _sessionsRead = 0;
-
   /// 死信动作（重投 / 丢弃）上一次失败的原因。
   ///
   /// 为什么留在页面上而不是只弹一条 toast：toast 四秒就没了，而人真正需要读到的是
@@ -97,31 +83,12 @@ class _OverviewPageState extends State<OverviewPage> {
     super.initState();
     widget.state.addListener(_onStateChange);
     unawaited(load());
-    WinTrace.instance.visibilityChanges.addListener(_onVisibilityChange);
-    _onVisibilityChange(refresh: false);
   }
 
   @override
   void dispose() {
-    WinTrace.instance.visibilityChanges.removeListener(_onVisibilityChange);
-    _sessionsPoll?.cancel();
-    _sessionsPoll = null;
     widget.state.removeListener(_onStateChange);
     super.dispose();
-  }
-
-  /// 未读徽章那条轮询的间隔（见 `_sessionsPoll`）
-  static const Duration _sessionsPollEvery = Duration(seconds: 15);
-
-  void _onVisibilityChange({bool refresh = true}) {
-    _sessionsPoll?.cancel();
-    _sessionsPoll = null;
-    if (WinTrace.instance.visibility != WinVisibility.visible) return;
-
-    if (refresh) unawaited(_loadSessions(silent: true));
-    _sessionsPoll = Timer.periodic(_sessionsPollEvery, (_) {
-      unawaited(_loadSessions(silent: true));
-    });
   }
 
   void _onStateChange() {
@@ -130,9 +97,9 @@ class _OverviewPageState extends State<OverviewPage> {
 
   Future<void> load() async {
     final api = widget.state.api;
-    // 三块附加内容各自吃自己的错（内部 try/catch），但**和主数据一起等**：
+    // 两块附加内容各自吃自己的错（内部 try/catch），但**和主数据一起等**：
     // 下拉刷新等人等的应该是同一件事，而不是主卡先回来、附加卡等一下再跳出来
-    final extras = Future.wait([_loadSessions(), _loadNotes(), _loadBreakdown()]);
+    final extras = Future.wait([_loadNotes(), _loadBreakdown()]);
     try {
       final results = await Future.wait([
         api.get('/api/stats/dashboard'),
@@ -155,41 +122,6 @@ class _OverviewPageState extends State<OverviewPage> {
       }
     }
     await extras;
-  }
-
-  /// 会话清单：她见过谁、谁那里攒了多少条没看。
-  ///
-  /// 与 [`/api/stats/dashboard`] 分开取的理由不只是"职责清楚"：这段数据变了不影响状态卡，
-  /// 而读失败时**只有这张卡**该灰（卡片自己的三态），整页照常可用。
-  ///
-  /// `silent` = 轮询发起的那一次（2026-10-24）：不进 loading 态、失败也不把已经读到的行换成
-  /// 红字——后台刷新把卡片打回三态里的另外两态，比数字晚十几秒难看得多。人按的「重试」与
-  /// 进页那一次照旧走完整三态（`silent: false`）。
-  Future<void> _loadSessions({bool silent = false}) async {
-    if (silent && sessionsLoading) return;
-    final read = ++_sessionsRead;
-    if (mounted && !silent) setState(() => sessionsLoading = true);
-    try {
-      final data = await widget.state.api.get('/api/sessions');
-      final list = data is Map ? data['sessions'] : null;
-      if (!mounted || read != _sessionsRead) return;
-      // 非对象/缺字段当"读失败"而不是"没有会话"：说"没有"是断言，得先真的读到
-      final rows = list is List
-          ? [for (final item in list) _SessionRow.from(item)]
-          : null;
-      if (silent && rows == null) return;
-      setState(() {
-        sessions = rows;
-        sessionsError = rows == null ? IrmiaStrings.of(context).overviewSessionsNotList : null;
-        sessionsLoading = false;
-      });
-    } catch (err) {
-      if (!mounted || read != _sessionsRead || silent) return;
-      setState(() {
-        sessionsError = err.toString();
-        sessionsLoading = false;
-      });
-    }
   }
 
   /// 当前上下文构成：最近一次真实请求的 input 由哪几组、各占多少。
@@ -249,7 +181,7 @@ class _OverviewPageState extends State<OverviewPage> {
           child: RefreshIndicator(
             onRefresh: load,
             child: ListView(
-              padding: const EdgeInsets.fromLTRB(26, 16, 26, 30),
+              padding: const EdgeInsets.fromLTRB(26, 16, 26, 21),
               children: [
                 if (loading) const _Loading() else if (error != null) _ErrorBlock(message: error!, onRetry: load) else ...[
                   _HeroCard(
@@ -276,13 +208,6 @@ class _OverviewPageState extends State<OverviewPage> {
                     _SectionTitle(IrmiaStrings.of(context).overviewSectionAdvice),
                     CappedChildren(children: [for (final item in _advice) _adviceCardFor(item)]),
                   ],
-                  const SizedBox(height: 16),
-                  _ExternalSessionsCard(
-                    sessions: sessions,
-                    error: sessionsError,
-                    loading: sessionsLoading,
-                    onRetry: _loadSessions,
-                  ),
                   const SizedBox(height: 16),
                   _FrameworkNotesCard(
                     notes: notes,
@@ -577,7 +502,7 @@ class _HeroCard extends StatelessWidget {
   });
   final AppState state;
   final Map<String, dynamic>? stats;
-  final Future<void> Function() onRestart;
+  final Future<void> Function()? onRestart;
 
   /// 「配置引导」：打开首次引导卡（`OnboardingHost` 那张），可随时关掉
   final VoidCallback onConfigGuide;
@@ -591,7 +516,7 @@ class _HeroCard extends StatelessWidget {
       padding: const EdgeInsets.all(22),
       decoration: BoxDecoration(
         color: scheme.surface,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
         border: Border.all(color: scheme.outlineVariant),
         boxShadow: IrmiaTheme.hairline,
       ),
@@ -659,11 +584,13 @@ class _HeroCard extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: Space.x2),
-              FilledButton(
-                onPressed: () => unawaited(onRestart()),
-                child: Text(IrmiaStrings.of(context).trayRestart),
-              ),
+              if (onRestart case final restart?) ...[
+                const SizedBox(width: Space.x2),
+                FilledButton(
+                  onPressed: () => unawaited(restart()),
+                  child: Text(Platform.isLinux ? IrmiaStrings.of(context).restartBackend : IrmiaStrings.of(context).trayRestart),
+                ),
+              ],
             ],
           ),
         ],
@@ -1405,79 +1332,11 @@ class _AdviceCard extends StatelessWidget {
   }
 }
 
-// ──────────────────── 外部会话（GET /api/sessions） ────────────────────
-
-/// 一行外部会话。
-///
-/// 为什么不直接拿 Map 用：这一行有六七处取值（名字、类型、条数、未读、退路用的 openid），
-/// 散着写 `s['field']` 时字段改名只会静默变成 null——界面上就是"少了一句话"，
-/// 而没人会为此报错（设置页 `_DepEntry` 记过同一条纪律）。
-class _SessionRow {
-  const _SessionRow({
-    required this.sid,
-    required this.chatType,
-    required this.messages,
-    required this.unread,
-    required this.name,
-    required this.person,
-    required this.chatId,
-  });
-
-  final String sid;
-  final String chatType;
-
-  /// 这个会话里她一共收到过多少条
-  final int messages;
-
-  /// 她还没看的条数（0 = 都看过了）
-  final int unread;
-
-  /// 人给这个会话起的名字（`config.persona.contacts`）；没起过就是 null
-  final String? name;
-
-  /// 最近跟她说话的人（QQ 给的就是 openid）
-  final String person;
-
-  /// 会话本身的 id（群里是群的 openid）
-  final String chatId;
-
-  static _SessionRow from(Object? raw) {
-    final map = raw is Map ? raw.cast<String, dynamic>() : const <String, dynamic>{};
-    String text(String key) {
-      final value = map[key];
-      return value == null ? '' : '$value';
-    }
-
-    return _SessionRow(
-      sid: text('sid'),
-      chatType: text('chatType'),
-      messages: (map['messages'] as num?)?.toInt() ?? 0,
-      unread: (map['unread'] as num?)?.toInt() ?? 0,
-      name: text('name').isEmpty ? null : text('name'),
-      person: text('person'),
-      chatId: text('chatId'),
-    );
-  }
-
-  String typeLabel(AppStrings s) => _chatTypeLabel(s, chatType);
-
-  bool get isGroup => chatType == 'group' || chatType == 'group-at';
-
-  /// 行首那个名字：人起的名字 > 平台的 openid。
-  ///
-  /// 群聊退回**会话的 openid**（`chatId`）而不是最后说话的那位：`person` 是"最近发言的人"，
-  /// 拿它当群名等于把门牌换成路人（她会以为那个群就是那个人）。单聊两者本来就是同一个 id。
-  String displayName(AppStrings s) {
-    if (name != null) return name!;
-    for (final candidate in isGroup ? [chatId, person, sid] : [person, chatId, sid]) {
-      if (candidate.isNotEmpty) return candidate;
-    }
-    return s.overviewUnknownSession;
-  }
-}
-
-/// 会话类型显示词：与频道页 `_chatTypes`、`src/channel/sessions.ts` 的 `CHAT_TYPE_LABELS`
+/// 会话类型显示词：与频道页 `_chatTypeLabel`、`src/channel/sessions.ts` 的 `CHAT_TYPE_LABELS`
 /// 同一套词。认不出的类型原样显示——不猜成"群聊"，那会把频道说成群。
+///
+/// 「外部会话」卡 2026-12-14 从本页移走之后，这一处只剩框架提示的来源行还在用
+/// （注入预警挂在某个会话上，来源行要写清"单聊 / 群聊"）。
 String _chatTypeLabel(AppStrings s, String chatType) => switch (chatType) {
       'c2c' => s.overviewChatTypeDirect,
       'group-at' => s.overviewChatTypeGroupAt,
@@ -1485,137 +1344,6 @@ String _chatTypeLabel(AppStrings s, String chatType) => switch (chatType) {
       'guild' => s.overviewChatTypeGuild,
       _ => chatType.isEmpty ? s.overviewChatTypeUnknown : chatType,
     };
-
-/// 「外部会话」卡：她有几个群聊 / 几个单聊 / 合计多少条没看，以及每个会话攒了多少。
-///
-/// 为什么要有它：QQ 改成"她手边一个可以点开的软件"之后，**没叫醒她的消息**（`channel/message`）
-/// 只在她那边的会话清单里可见——人在这块屏幕上原先只看得到"有会话"，看不出"她在漏消息"。
-class _ExternalSessionsCard extends StatelessWidget {
-  const _ExternalSessionsCard({
-    required this.sessions,
-    required this.error,
-    required this.loading,
-    required this.onRetry,
-  });
-
-  final List<_SessionRow>? sessions;
-  final String? error;
-  final bool loading;
-  final Future<void> Function() onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final list = sessions ?? const <_SessionRow>[];
-    final groups = list.where((row) => row.isGroup).length;
-    final singles = list.where((row) => row.chatType == 'c2c').length;
-    // 认不出的类型单独报一个数，而不是并进"群聊"：数字对不上时人只会怀疑界面
-    final others = list.length - groups - singles;
-    final unread = list.fold<int>(0, (sum, row) => sum + row.unread);
-
-    return _Card(
-      title: IrmiaStrings.of(context).overviewExternalSessions,
-      // 用户 ② 指定的文案：只讲这张卡收什么、消息去哪。
-      // 这里原先挂着一句接口限制（"官方接口只推单聊与 @ 她的群消息——群里没 @ 的话到不了这里"），
-      // 它是**防误读**用的：不写它，"没有积累的消息"会被读成"她都看过了"，而真相可能是那些话
-      // 根本没送到（见 docs/review.md「欠账：信箱在 QQ 官方通道下收不到东西」）。用户要求换成
-      // 现在这句，所以那条限制目前不在这张卡上出现——它更像是通道的属性，落点记在修订清单 ②。
-      //
-      // 2026-10-04 改准：原来是"消息**自动**存入信箱"——那也是我们这一侧单方面做不到的一句，
-      // 它把"官方 Bot 先把事件推给我们"这个前提说成了自动成立的事实（用户已确认根因就在平台侧的
-      // 权限/订阅设置）。改成"推给我们的"——进信箱这件事我们照旧做，推不推照实说是平台的事。
-      note: IrmiaStrings.of(context).overviewExternalSessionsNote,
-      children: [
-        if (loading)
-          StateBlock.loading(hint: IrmiaStrings.of(context).overviewExternalSessionsLoading)
-        else if (error != null)
-          StateBlock.error(
-            message: IrmiaStrings.of(context).overviewExternalSessionsError('$error'),
-            hint: IrmiaStrings.of(context).overviewExternalSessionsErrorHint,
-            onRetry: () => unawaited(onRetry()),
-            padding: _inCardBlockPadding,
-          )
-        else ...[
-          Text(
-            [
-              IrmiaStrings.of(context).overviewGroupsCount(groups),
-              IrmiaStrings.of(context).overviewSinglesCount(singles),
-              if (others > 0) IrmiaStrings.of(context).overviewOthersCount(others),
-              IrmiaStrings.of(context).overviewUnreadTotal(unread),
-            ].join(' · '),
-            style: TextStyle(
-              fontSize: 12,
-              color: scheme.onSurfaceVariant,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          const SizedBox(height: 10),
-          // 一条未读都没有时**不摆那几行**：剩下的会是一屏"来过 N 条"的零信息行，
-          // 而安静是常态、不是异常——摘要行已经答了"她有几个群聊"，这里一句灰字收尾。
-          //
-          // 2026-10-04 改准：光写"没有积累的消息"会被读成"没有消息"或"她都看过了"，
-          // 而真相可能是"**根本没送到**"（docs/review.md:934-939 记过这条；现场就是
-          // 平台没推非 @ 群消息）。所以把"信箱里是空的"与"要官方 Bot 先推给我们"一起写出来：
-          // 这句话的任务是防误读，宁可长一点，也不能让人把"没送到"当成"没有"。
-          if (unread == 0)
-            _hintLine(IrmiaStrings.of(context).overviewNoAccumulatedMessages)
-          else
-            CappedChildren(children: [
-              for (var i = 0; i < list.length; i += 1) _SessionLine(row: list[i], divider: i > 0),
-            ]),
-        ],
-      ],
-    );
-  }
-}
-
-/// 一行会话：名字 + 类型徽章 + 来过多少条 + 未读徽章。
-class _SessionLine extends StatelessWidget {
-  const _SessionLine({required this.row, required this.divider});
-
-  final _SessionRow row;
-  final bool divider;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      decoration: BoxDecoration(
-        border: divider ? Border(top: BorderSide(color: scheme.outlineVariant)) : null,
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              row.displayName(IrmiaStrings.of(context)),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              // 有未读的行名字加重：徽章在一行末尾，扫一列时先看到的是名字
-              style: TextStyle(fontSize: 13.5, fontWeight: row.unread > 0 ? FontWeight.w600 : FontWeight.w500),
-            ),
-          ),
-          const SizedBox(width: 10),
-          _Badge(row.typeLabel(IrmiaStrings.of(context)), tone: scheme.onSurfaceVariant),
-          const SizedBox(width: 8),
-          Text(
-            IrmiaStrings.of(context).overviewMessagesSeen(row.messages),
-            style: TextStyle(
-              fontSize: 11.5,
-              color: scheme.onSurfaceVariant,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          // 0 条不摆徽章：0 不是信息，是噪音（摆上去会让每行都挂个橙点，真正有未读的那行就不显眼了）
-          if (row.unread > 0) ...[
-            const SizedBox(width: 8),
-            _Badge(IrmiaStrings.of(context).overviewUnreadBadge(row.unread), tone: IrmiaTheme.warn),
-          ],
-        ],
-      ),
-    );
-  }
-}
 
 // ──────────────────── 框架提示（GET /api/framework-notes） ────────────────────
 
@@ -1925,29 +1653,27 @@ class _QuoteBlock extends StatelessWidget {
   }
 }
 
-// ──────────────────── 三块卡共用的零件 ────────────────────
+// ──────────────────── 「框架提示」卡共用的零件 ────────────────────
 
-/// 卡片外壳：标题 + 一句说明 + 内容（与设置页 `_SectionCard` 同一形态：
+/// 卡片外壳：标题 + 内容（与设置页 `_SectionCard` 同一形态：
 /// surface 底、outlineVariant 描边、radiusCard 圆角、hairline 投影）。
 ///
 /// 原来右端还有一格 `trailing` 读数，只有「当前上下文构成」用它摆 `已用 / 压缩线 tok`；
 /// 2026-10-25 那张卡并进三卡一排之后，那个数挪进了卡内的第三行（见 [_ContextTile]）——
 /// 于是这一格连同它的参数一起删掉，免得留一个"永远没人传"的口子。
+///
+/// 2026-12-14「外部会话」卡移走之后，只剩「框架提示」还在用它；那张卡按用户 ② 的要求
+/// 不摆副标题（条目自带类别徽章，标题已经够用），所以这里的 `note` 副标题参数也一并删掉。
 class _Card extends StatelessWidget {
-  const _Card({required this.title, required this.children, this.note});
+  const _Card({required this.title, required this.children});
 
   final String title;
-
-  /// 副标题：一句话说清这张卡收什么。**不写就整块不占高度**——
-  /// 「框架提示」那张卡按用户 ② 的要求不摆副标题（条目自带类别徽章，标题已经够用）。
-  final String? note;
 
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final note = this.note;
     return Container(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
       decoration: BoxDecoration(
@@ -1960,12 +1686,6 @@ class _Card extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-          if (note != null && note.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(note,
-                  style: TextStyle(fontSize: 12.5, height: 1.5, color: scheme.onSurfaceVariant)),
-            ),
           const SizedBox(height: 12),
           ...children,
         ],
@@ -1975,7 +1695,7 @@ class _Card extends StatelessWidget {
 }
 
 /// 小圆角徽章：与设置页 `_badge` / 扩展页 `_badge` **同一形态**（12% 淡底、radiusCtl、11px 语义色），
-/// 色一律取 `IrmiaTheme` 的四色——两张卡不该长出自己的配色。
+/// 色一律取 `IrmiaTheme` 的四色——各卡不该长出自己的配色。
 class _Badge extends StatelessWidget {
   const _Badge(this.text, {required this.tone});
 
@@ -2649,7 +2369,7 @@ class _RecentList extends StatelessWidget {
   const _RecentList({required this.stats, required this.onWake});
 
   final Map<String, dynamic>? stats;
-  final VoidCallback onWake;
+  final VoidCallback? onWake;
 
   @override
   Widget build(BuildContext context) {

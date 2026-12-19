@@ -75,6 +75,8 @@ export interface FsToolOptions {
    * 默认覆盖 skills/ 与 .agents/skills/。
    */
   readOnlyPrefixes?: readonly string[];
+  /** 只读资产的真实根（前缀 → 绝对目录），不随工具相对基准变化。 */
+  readOnlyRoots?: Readonly<Record<string, string>>;
   /**
    * 每个只读区前缀 → **一句"那该走哪条路"**（相对前缀，键与前缀同字面量）。
    *

@@ -46,7 +46,7 @@ const String kRestartCommand = 'restart';
 const String kRestartEndpoint = '/api/commands/$kRestartCommand';
 
 /// 请求体：**界面把自己的可执行路径带上**（脚本不该猜界面装在哪；给了路径就必须连界面一起重启）。
-Map<String, dynamic> restartPayload({String? guiExe}) => <String, dynamic>{
+Map<String, dynamic> restartPayload({String? guiExe, bool? backendOnly}) => (backendOnly ?? Platform.isLinux) ? <String, dynamic>{} : <String, dynamic>{
       'guiExe': guiExe ?? Platform.resolvedExecutable,
     };
 
@@ -79,6 +79,7 @@ class RestartReceipt {
     required this.port,
     required this.note,
     required this.path,
+    this.previousBackendPid = 0,
   });
 
   /// 把响应体读成回执。**读不懂的字段一律按"没读到"处理**（老服务端没有这几格）——
@@ -96,6 +97,7 @@ class RestartReceipt {
       port: map['port']?.toString() ?? '',
       note: map['note']?.toString() ?? '',
       path: map['path']?.toString() ?? '',
+      previousBackendPid: map['previousBackendPid'] is num ? (map['previousBackendPid'] as num).toInt() : 0,
     );
   }
 
@@ -122,6 +124,7 @@ class RestartReceipt {
 
   /// 走的哪一条：`repo-script` / `packaged-script` / `self-restart`
   final String path;
+  final int previousBackendPid;
 
   /// **判据只有这一处**（见文件头：三态只认链条自己的话）。
   RestartVerdict get verdict {
@@ -214,7 +217,8 @@ Future<void> performRestart({
     say(strings.restartRefused(err.toString()), ToastKind.error);
     return;
   }
-  final report = restartReport(strings, RestartReceipt.of(result));
+  final receipt = RestartReceipt.of(result);
+  final report = restartReport(strings, receipt);
   say(report.message, report.kind);
   // 只有"已发出、结局未确认"才需要等：
   //   · 链条确认成功了 ⇒ 它已经拿真实新 pid 与端口证明过，再等下去只会在"后端根本没断过"
@@ -228,6 +232,11 @@ Future<void> performRestart({
     alive: alive,
     tick: tick,
     maxTicks: maxTicks,
+    readyAfterRestart: receipt.previousBackendPid <= 0 ? null : () async {
+      final health = await api.get('/api/health');
+      return health is Map && health['status'] == 'ready' && health['pid'] is num
+          && (health['pid'] as num).toInt() > 0 && health['pid'] != receipt.previousBackendPid;
+    },
   );
 }
 
@@ -245,20 +254,26 @@ Future<void> awaitBackendBack({
   bool Function() alive = _alwaysAlive,
   Duration tick = const Duration(seconds: 1),
   int maxTicks = 90,
+  Future<bool> Function()? readyAfterRestart,
 }) async {
   var sawOffline = false;
   for (var i = 0; i < maxTicks; i += 1) {
     await Future<void>.delayed(tick);
     if (!alive()) return;
     if (!online()) sawOffline = true;
-    if (sawOffline && online()) {
+    var confirmed = readyAfterRestart == null && sawOffline && online();
+    if (readyAfterRestart != null) {
+      try { confirmed = await readyAfterRestart(); } catch (_) { /* 后台正在退出或启动，继续等。 */ }
+    }
+    if (!alive()) return;
+    if (confirmed) {
       say(strings.restartBackReady, ToastKind.success);
       return;
     }
   }
   if (!alive()) return;
   say(
-    sawOffline
+    sawOffline || readyAfterRestart != null
         ? strings.restartBackTimeout(maxTicks * tick.inSeconds)
         : strings.restartNeverWentDown,
     ToastKind.error,

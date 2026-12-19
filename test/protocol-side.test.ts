@@ -29,6 +29,22 @@ import { startWebServer, type ProtocolSideHost, type WebServer } from '../src/we
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 const T0 = new Date('2026-02-14T10:00:00.000Z');
+
+test('QQ Bridge：拒绝未授权、非本地目录和离线绑定，解绑保留配置', async t => {
+  const fx = await setup(t,{withHost:false,boot:'disk',diskOnebot:dir=>({
+    enabled:true,bridge:{dir,uin:'12345'},commandWrites:['qq.like'],
+  })});
+  const req = {method:'POST',body:{dir:fx.serviceDir,uin:'12345'}};
+  const path = '/api/protocol-side';
+  assert.equal((await call(fx,path+'/accounts',{...req,token:null})).status,401);
+  assert.equal((await call(fx,path+'/accounts',{method:'POST',body:{dir:'../'}})).status,400);
+  assert.deepEqual((await call(fx,path+'/accounts',req)).body['accounts'],[]);
+  assert.equal((await call(fx,path+'/bind',req)).status,400);
+  assert.deepEqual((await call(fx,path)).body['bridge'],req.body);
+  assert.equal((await call(fx,path+'/unbind',req)).status,200);
+  assert.deepEqual(fx.readConfig()['channels'],{onebot:{enabled:false,commandWrites:['qq.like']}});
+  assert.equal((await call(fx,path)).body['restartRequired'],true);
+});
 const TEST_TOKEN = 'protocol-side-token-0123456789ab';
 /** 假协议端里那份**绝不能外泄**的凭据：断言时在整段响应文本里搜它 */
 const SECRET_TOKEN = 'tok-snowluma-secret-must-not-leak';

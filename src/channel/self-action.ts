@@ -143,8 +143,7 @@ type SelfActionScope = 'group' | 'user';
  *   · `set_group_sign` —— 群打卡（本机 server 的 `readOnly: false` 是它自己的原话，不替它降级）。
  *
  * **刻意不记的 4 件**（两条理由，都不是"忘了"）：
- *   · `delete_msg`：参数只有 `message_id`，**归不到会话**（`channel/message` 里能反查，
- *     但那要为此加一跳日志扫描——本批不做，登记为已知缺口）；
+ *   · `delete_msg` 仅有 message_id 时不记。message.recall 先核对群归属再补齐 group_id。
  *   · `set_group_add_request`：主键是一次性句柄 `flag`，**不含 `group_id`**，不猜它属于哪个群；
  *   · `send_like` / `set_friend_add_request`：不是群会话里的事（好友/单聊关系），
  *     摆进某个群那一屏就是噪音。
@@ -162,6 +161,10 @@ const WRITE_ACTIONS: Readonly<Record<string, { scope: SelfActionScope; label: st
   set_group_name: { scope: 'group', label: '改群名' },
   set_group_leave: { scope: 'group', label: '退群' },
   set_group_sign: { scope: 'group', label: '群打卡' },
+  // 仅在上层已核实并补齐 group_id 时入账。裸 message_id 仍然不记。
+  group_blacklist: {scope:'user',label:'群黑名单'},
+  group_review: {scope:'user',label:'入群审批'},
+  delete_msg: { scope: 'group', label: '撤回消息' },
 };
 
 /**
@@ -170,7 +173,7 @@ const WRITE_ACTIONS: Readonly<Record<string, { scope: SelfActionScope; label: st
  * `reason` 与 `group_name` 刻意不在：前者是自由文本（她写的拒绝理由，可达 200 字），
  * 后者是新值而它已经在渲染那一行里了。少抄一份，日志里就少一份用不上的东西。
  */
-const PARAM_KEYS = ['enable', 'duration', 'card', 'special_title'] as const;
+const PARAM_KEYS = ['enable', 'approve', 'duration', 'card', 'special_title'] as const;
 
 // ──────────────────────────────── 回执 → 事件载荷 ────────────────────────────────
 
@@ -240,7 +243,7 @@ export function actionRecordOf(receipt: SelfActionReceipt): ChannelSelfActionDat
     channel,
     // 会话口径的形态（`group`）：与 `sidKindOf` 同源——这一条只可能是群里的动作（见上面那格注释）
     chatType: 'group',
-    sid: normalizeSid(`${channel}:group:${groupId}`),
+    sid: normalizeSid(`${channel === 'qq-official' ? 'qq' : channel}:group:${groupId}`),
     chatId: groupId,
     action,
     server: receipt.server,
@@ -262,6 +265,7 @@ export function actionRecordOf(receipt: SelfActionReceipt): ChannelSelfActionDat
  * 换个名字或换台机器就**如实空着**——那一格只影响显示，不影响任何判据。
  */
 export function channelOfServer(server: string): string {
+  if (server === 'qq-official-command') return 'qq-official';
   if (server.startsWith('onebot')) return 'onebot';
   return '';
 }
@@ -359,6 +363,12 @@ function phraseOf(action: ChannelSelfActionData): { what: string; value: string;
   const params = action.params ?? {};
   const who = action.target === undefined || action.target === '' ? '' : action.target;
   switch (action.action) {
+    case 'group_blacklist':
+      return {what:'群黑名单',value:params['enable']?'加入':'移出',who};
+    case 'group_review':
+      return {what:'入群审批',value:params['approve']?'通过':'拒绝',who};
+    case 'delete_msg':
+      return { what: '撤回消息', value: '', who };
     case 'set_group_whole_ban':
       // `enable` 没给 ⇒ **整格不出现**（不说开还是关——不编一个方向出来）
       return { what: '全员禁言', value: params['enable'] === true ? '开启' : params['enable'] === false ? '解除' : '', who };

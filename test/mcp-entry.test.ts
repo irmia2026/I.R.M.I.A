@@ -559,7 +559,7 @@ test('④ 大结果走外置：清单超阈值 ⇒ 回执只剩预览 + blob 指
   //  2026-10-06 就现抓过一次。
   const pointerLine = result.content.split('\n').find((line) => line.startsWith('[完整结果'));
   assert.ok(pointerLine !== undefined, `回执里要有那一行指针（实际：${result.content.slice(-200)}）`);
-  const blobId = /data[\\/]blobs[\\/]([0-9a-f]{64})/u.exec(pointerLine)?.[1] ?? '';
+  const blobId = /blobs[\\/]([0-9a-f]{64})/u.exec(pointerLine)?.[1] ?? '';
   assert.notEqual(blobId, '', '指针里要有 blobId');
   const bytes = Number(/\[完整结果 (\d+) 字节/u.exec(pointerLine)?.[1] ?? '0');
   assert.ok(bytes > 0, '指针里要有全文字节数');

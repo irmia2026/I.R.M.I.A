@@ -21,12 +21,14 @@ import '../theme/design_tokens.dart';
 import '../ui_kit.dart';
 import '../ui_state.dart';
 import 'page_chrome.dart';
+import 'page_kit.dart';
 import 'plugins_panel.dart';
+import 'official_extensions_panel.dart';
 
 part 'extensions_kit.dart';
 
 /// 扩展页 —— 与 Web 端 #/extensions 同构，版式照 [ChannelsPage]：
-/// 左侧 260px 五项（技能 / 插件 / MCP / 内置工具 / Hooks）+ 右侧详情工作台；
+/// 左侧 260px 分区（技能 / 插件 / MCP / 内置工具 / 官方拓展 / Hooks）+ 右侧详情工作台；
 /// 窄窗（<900px）降级为「列表 ↔ 详情」单独视图，详情带「← 列表」返回入口。
 ///
 /// **为什么从"上面一排 tab、下面一列卡片"改成这个形状**：那排 tab 把四类东西压成三个
@@ -55,7 +57,7 @@ class ExtensionsPage extends StatefulWidget {
   State<ExtensionsPage> createState() => _ExtensionsPageState();
 }
 
-/// 五项的唯一清单（左列表与详情都照它摆）
+/// 分区的唯一清单（左列表与详情都照它摆）
 const _skillsSectionId = 'skills';
 
 List<_SectionDef> _sections(AppStrings s) => <_SectionDef>[
@@ -85,6 +87,12 @@ List<_SectionDef> _sections(AppStrings s) => <_SectionDef>[
     blurb: s.extSectionToolsBlurb,
   ),
   (
+    id: 'official-extensions',
+    title: s.extOfficialTitle,
+    icon: Icons.widgets_outlined,
+    blurb: s.extOfficialBlurb,
+  ),
+  (
     id: 'hooks',
     title: 'Hooks',
     icon: Icons.bolt_outlined,
@@ -103,13 +111,13 @@ const _sectionKeys = <String, List<String>>{
   'plugins': ['plugins'],
   'mcp': ['mcp', 'grants'],
   'tools': ['tools'],
+  'official-extensions': ['official-extensions'],
   'hooks': ['hooks'],
 };
 
-const _keys = ['skills', 'plugins', 'mcp', 'grants', 'tools', 'hooks'];
+const _keys = ['skills', 'plugins', 'mcp', 'grants', 'tools', 'hooks', 'official-extensions'];
 
 /// 列表宽度与窄窗阈值：与消息适配器页同宽（两页并排切过去时不该跳一下）
-const _sidebarWidth = 260.0;
 const _wideBreakpoint = 900.0;
 
 /// 「测试连接」超时的界面默认值：30 秒。
@@ -122,7 +130,7 @@ const _wideBreakpoint = 900.0;
 const _mcpTestTimeoutDefaultMs = 30_000;
 
 class _ExtensionsPageState extends State<ExtensionsPage> {
-  /// 选中的分区 id：五项在客户端定义，首项恒有效
+  /// 选中的分区 id：分区在客户端定义，首项恒有效
   String selectedId = _skillsSectionId;
 
   /// 窄窗视图位：false = 列表，true = 详情（宽窗两栏并排，这个位不参与）
@@ -350,23 +358,46 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         PageHeader(title: s.navExtensions, subtitle: s.extPageSubtitle),
-        _progressLine(_sectionLoading),
         Expanded(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // 宽窗：左列表 + 右详情并排；窄窗：一次只摆一个视图
-              if (constraints.maxWidth >= _wideBreakpoint) {
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SizedBox(width: _sidebarWidth, child: _listPane(context, narrow: false)),
-                    Container(width: 1, color: scheme.outlineVariant),
-                    Expanded(child: _detailPane(context, narrow: false)),
-                  ],
-                );
-              }
-              return narrowDetail ? _detailPane(context, narrow: true) : _listPane(context, narrow: true);
-            },
+          child: Padding(
+            padding: kPageBodyPadding,
+            child: Card(
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _progressLine(_sectionLoading),
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        // 宽窗：左列表 + 右详情并排；窄窗：一次只摆一个视图
+                        if (constraints.maxWidth >= _wideBreakpoint) {
+                          return Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              SizedBox(
+                                width: kRailWidth,
+                                child: ColoredBox(
+                                  color: scheme.surfaceContainerLow,
+                                  child: _listPane(context, narrow: false),
+                                ),
+                              ),
+                              Container(width: 1, color: scheme.outlineVariant),
+                              Expanded(
+                                child: _detailPane(context, narrow: false),
+                              ),
+                            ],
+                          );
+                        }
+                        return narrowDetail
+                            ? _detailPane(context, narrow: true)
+                            : _listPane(context, narrow: true);
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ],
@@ -382,12 +413,17 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: EdgeInsets.fromLTRB(narrow ? 26 : 20, 14, narrow ? 16 : 8, 4),
+          padding: EdgeInsets.fromLTRB(
+            narrow ? 26 : Space.x3,
+            narrow ? 14 : Space.x2,
+            narrow ? 16 : Space.x2,
+            Space.x1,
+          ),
           child: Row(
             children: [
               Text(s.extListHeader,
                   style: TextStyle(
-                      fontSize: 12.5, fontWeight: FontWeight.w600, letterSpacing: 0.3, color: scheme.onSurfaceVariant)),
+                      fontSize: 11.5, fontWeight: FontWeight.w600, letterSpacing: .2, color: scheme.onSurfaceVariant)),
               const Spacer(),
               _iconAction(context, icon: Icons.refresh_rounded, tooltip: s.chanReloadAction, onPressed: () => unawaited(loadAll())),
             ],
@@ -397,7 +433,12 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
           child: RefreshIndicator(
             onRefresh: loadAll,
             child: ListView(
-              padding: EdgeInsets.fromLTRB(narrow ? 18 : 12, 0, narrow ? 18 : 8, 24),
+              padding: EdgeInsets.fromLTRB(
+                narrow ? 18 : Space.x2,
+                0,
+                narrow ? 18 : Space.x2,
+                Space.x3,
+              ),
               children: [for (final def in _sections(s)) _sectionTile(context, def)],
             ),
           ),
@@ -412,17 +453,26 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
     final stat = _statOf(def);
     final selected = def.id == selectedId;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.only(bottom: 2),
       child: Material(
-        color: selected ? scheme.surfaceContainerHighest : Colors.transparent,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+        color: selected ? scheme.surface : Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+          side: selected
+              ? BorderSide(color: scheme.outlineVariant)
+              : BorderSide.none,
+        ),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           // 测试按 id 认行：文案会改，id 不会（widget 测试锁骨架靠它）
           key: ValueKey('ext-item-${def.id}'),
           borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
           onTap: () => _select(def.id),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(10, 9, 6, 9),
+            padding: const EdgeInsets.symmetric(
+              horizontal: Space.x2,
+              vertical: Space.x2,
+            ),
             child: Row(
               children: [
                 Icon(def.icon, size: 18, color: selected ? scheme.primary : scheme.onSurfaceVariant),
@@ -501,11 +551,21 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
           ),
         'mcp' => _mcpPanel(context, data['mcp']!),
         'tools' => _toolsPanel(context, data['tools']!),
+        'official-extensions' => OfficialExtensionsPanel(
+            view: data['official-extensions']!,
+            onCommand: (command, payload) async {
+              await widget.state.api.post('/api/commands/$command', payload);
+              if (mounted) {
+                await load('official-extensions', silent: true);
+                await load('tools', silent: true);
+              }
+            },
+          ),
         _ => _hooksPanel(context, data['hooks']!),
       };
     }
     return Padding(
-      padding: EdgeInsets.fromLTRB(narrow ? 26 : 10, narrow ? 10 : 14, 26, 0),
+      padding: EdgeInsets.fromLTRB(narrow ? 26 : Space.x4, narrow ? 10 : Space.x3, narrow ? 26 : Space.x6, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -523,7 +583,18 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
                 ),
               ),
             ),
-          Expanded(child: SingleChildScrollView(child: body)),
+          Expanded(
+            child: SingleChildScrollView(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: ConstrainedBox(
+                  // 详情工作台的内容列宽：长说明不要一行横穿整张卡。
+                  constraints: const BoxConstraints(maxWidth: 920),
+                  child: body,
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -1728,7 +1799,7 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
 
   Widget _toolsPanel(BuildContext context, Map<String, dynamic> view) {
     final s = IrmiaStrings.of(context);
-    final tools = _maps(view['tools']);
+    final tools = _nonOfficialTools(view);
     if (tools.isEmpty) {
       return _stack([
         _panelHeader(context, _defOf('tools')),
@@ -1743,7 +1814,7 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
     }
     // 分组的唯一清单在后端 tools/groups.ts：这里只按它给的顺序摆，不自己分组。
     // **容器按组遍历**是刻意的：今天只有「基本组」，明天加「computer use 组」时这里一个字都不用改。
-    final groups = _maps(view['groups']);
+    final groups = _maps(view['groups']).where((group) => !(group['id'] ?? '').toString().startsWith('official:')).toList();
     final labelOf = <String, String>{for (final g in groups) '${g['id']}': '${g['label'] ?? g['id']}'};
     final noteOf = <String, String>{for (final g in groups) '${g['id']}': '${g['note'] ?? ''}'};
     final byGroup = <String, List<Map<String, dynamic>>>{};
@@ -2194,9 +2265,13 @@ class _ExtensionsPageState extends State<ExtensionsPage> {
         final running = _int(view['runningCount']);
         return (kind: running > 0 ? 'running' : (servers.isEmpty ? 'sleeping' : 'idle'), summary: s.extStatMcp(servers.length, running));
       case 'tools':
-        final tools = _maps(view['tools']);
+        final tools = _nonOfficialTools(view);
         final on = tools.where((tool) => tool['enabled'] != false).length;
         return (kind: on > 0 ? 'running' : 'sleeping', summary: s.extStatTools(on, tools.length));
+      case 'official-extensions':
+        final extensions = ['browser', 'computer'].where((id) => view[id] is Map).map((id) => view[id] as Map).toList();
+        final on = extensions.where((extension) => (extension['config'] as Map?)?['enabled'] == true).length;
+        return (kind: on > 0 ? 'running' : 'sleeping', summary: s.extStatOfficial(on, extensions.length));
       default:
         final entries = _maps(view['entries']);
         final on = entries.where((entry) => entry['enabled'] != false).length;
@@ -2220,6 +2295,9 @@ typedef _SectionDef = ({String id, String title, IconData icon, String blurb});
 
 /// 列表行的状态点（kind 给 BreathDot）与一行摘要
 typedef _Stat = ({String kind, String summary});
+
+List<Map<String, dynamic>> _nonOfficialTools(Map<String, dynamic> view) =>
+    _maps(view['tools']).where((tool) => !(tool['group'] ?? '').toString().startsWith('official:')).toList();
 
 // ──────────────────── 申请单的顺序（她递的单子：最新在最上面） ────────────────────
 

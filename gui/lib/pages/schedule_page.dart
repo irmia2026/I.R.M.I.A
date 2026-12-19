@@ -103,6 +103,7 @@ class _SchedulePageState extends State<SchedulePage> {
 
   /// 周历那栏的形态：false = 周（时间轴）/ true = 列表
   bool calendarAsList = false;
+  final calendarScroll = ScrollController();
 
   String? cancellingId;
   String? actionError;
@@ -122,6 +123,7 @@ class _SchedulePageState extends State<SchedulePage> {
   @override
   void dispose() {
     widget.state.removeListener(_onStateChange);
+    calendarScroll.dispose();
     super.dispose();
   }
 
@@ -519,7 +521,7 @@ class _SchedulePageState extends State<SchedulePage> {
     );
   }
 
-  /// 不滚的那一版主体：回执（可有）+ 计数卡（定高）+ 工作区（Expanded）。
+  /// 主体：可选回执与填满剩余空间的周历、清单及详情。
   ///
   /// 页脚那句「安排只是一个行动机会 · 到点后…」2026-10-25 删掉了（用户点名）：
   /// 它是全页最大的一块"解释性"文字，而这一页的每一块已经各自说清了自己是什么。
@@ -534,8 +536,6 @@ class _SchedulePageState extends State<SchedulePage> {
             if (builtReceipt != null) _builtBlock(scheme, builtReceipt!),
             const SizedBox(height: 12),
           ],
-          _summary(),
-          const SizedBox(height: 14),
           Expanded(child: _workspace(box.maxHeight)),
         ],
       ),
@@ -570,64 +570,6 @@ class _SchedulePageState extends State<SchedulePage> {
                 _detailPanel(),
               ],
             ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ── 分区一：四张计数卡（设计稿的 .summary；都是真数） ──
-
-  Widget _summary() {
-    final s = IrmiaStrings.of(context);
-    final timers = _timers;
-    // 本周 = 今天所在那一周（周一起 7 天），与周历翻到哪一周无关
-    final weekStart = _weekStartOf(scheduleNow());
-    final thisWeek = timers.where((t) {
-      final at = _atOf(t);
-      if (at == null) return false;
-      final key = _dayKeyOf(at);
-      return key.compareTo(_dayKeyOf(weekStart)) >= 0 &&
-          key.compareTo(_dayKeyOf(weekStart.add(const Duration(days: 6)))) <= 0;
-    }).length;
-    final selfWork = timers.where((t) => _actionOf(t['payload']) == 'self').length;
-    return Row(
-      children: [
-        Expanded(
-          child: _Stat(
-            label: s.schedStatThisWeek,
-            value: thisWeek.toString().padLeft(2, '0'),
-            note: s.schedStatThisWeekNote,
-            icon: Icons.event_available_rounded,
-          ),
-        ),
-        const SizedBox(width: 13),
-        Expanded(
-          child: _Stat(
-            label: s.schedStatWaiting,
-            value: timers.length.toString().padLeft(2, '0'),
-            note: s.schedStatWaitingNote,
-            icon: Icons.alarm_rounded,
-          ),
-        ),
-        const SizedBox(width: 13),
-        Expanded(
-          child: _Stat(
-            label: s.schedStatSelfWork,
-            value: selfWork.toString().padLeft(2, '0'),
-            note: s.schedStatSelfWorkNote,
-            icon: Icons.auto_awesome_rounded,
-          ),
-        ),
-        const SizedBox(width: 13),
-        Expanded(
-          // 她的"草稿"今天**没有任何存储**（提示词里那句"把想说的话攒成草稿"而已）⇒ 0 是真的 0，
-          // 注脚把这件事说白：不是"零条草稿"，是"还没有落盘的地方"
-          child: _Stat(
-            label: s.schedStatDrafts,
-            value: '00',
-            note: s.schedStatDraftsNote,
-            icon: Icons.chat_bubble_outline_rounded,
           ),
         ),
       ],
@@ -742,7 +684,7 @@ class _SchedulePageState extends State<SchedulePage> {
           child: ClipRect(
             child: LayoutBuilder(
               builder: (context, box) => calendarAsList
-                  ? _calendarList(scheme, days, box.maxHeight)
+                  ? _calendarList(scheme, days)
                   : _timeGrid(
                       scheme,
                       days,
@@ -940,31 +882,20 @@ class _SchedulePageState extends State<SchedulePage> {
     );
   }
 
-  /// 「列表」形态：按天分组，每行 钟点 · 标题 · 说明 · 分类 chip（设计稿的 list-view）。
-  ///
-  /// ⚠ **它不滚**：这一块在"整页不滚、只有清单滚"的纪律里也算定高块。所以按拿到的
-  /// [maxHeight] 只摆放得下的那几行，剩下的**如实说一句**「还有 N 条，看右边的清单」——
-  /// 宁可少摆几行并说明，也不给这一栏加第二条滚动条、更不静默截断。
-  /// ⚠ **按天分组的表头也算进预算**（用户 2026-10-12 修 bug：上一版只算了条目行 ⇒ 表头把那几行
-  /// 顶出预算，压到图例上）。外面还有一层 `ClipRect` 兜底：真算漏了也只裁自己，不压别人。
-  /// ⚠ 同样只画用户向的（与时间轴一个判据）。
-  Widget _calendarList(ColorScheme scheme, List<DateTime> days, double maxHeight) {
+  /// 按天分组并按时刻排序；列表独立滚动，表头和底部图例保持原位。
+  Widget _calendarList(ColorScheme scheme, List<DateTime> days) {
     final s = IrmiaStrings.of(context);
-    const rowHeight = 30.0; // 一行（含内边距）的预算
-    const headerHeight = 24.0; // 一天的表头（周几 + 日期）
-    final budget = (maxHeight / rowHeight).floor();
+    const headerHeight = 24.0;
     final rows = <Widget>[];
-    var planned = 0;
-    var total = 0;
     for (final day in days) {
       final key = _dayKeyOf(day);
       // 与时间轴同一份槽位（周期条目在它的每个星期几上都出现一次）
       final items = [for (final slot in _slotsInWeek()) if (slot.dayKey == key) slot];
       if (items.isEmpty) continue;
-      total += items.length;
-      // 这一天的"表头 + 条目"整体摆不下就整天不摆（摆半截更像是画错了）
-      if (planned + 1 + items.length > budget) continue;
-      planned += 1 + items.length;
+      items.sort((a, b) {
+        final byTime = (a.hour * 60 + a.minute).compareTo(b.hour * 60 + b.minute);
+        return byTime != 0 ? byTime : '${a.timer['timerId']}'.compareTo('${b.timer['timerId']}');
+      });
       rows.add(SizedBox(
         height: headerHeight,
         child: Row(
@@ -1025,19 +956,20 @@ class _SchedulePageState extends State<SchedulePage> {
         child: Text(s.schedWeekEmpty, style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
       );
     }
-    final hidden = total - planned;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ...rows,
-        if (hidden > 0)
-          Text(s.schedWeekHidden(hidden),
-              style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant)),
-      ],
+    return Scrollbar(
+      controller: calendarScroll,
+      thumbVisibility: true,
+      child: ListView(
+        key: const ValueKey('schedule-calendar-list'),
+        controller: calendarScroll,
+        primary: false,
+        padding: const EdgeInsets.only(right: 12),
+        children: rows,
+      ),
     );
   }
 
-  // ── 分区三：安排清单（**这一块是整页唯一可滚的地方**） ──
+  // ── 分区三：安排清单（与左侧周历列表分别滚动） ──
 
   Widget _listPanel() {
     final s = IrmiaStrings.of(context);
@@ -1117,7 +1049,7 @@ class _SchedulePageState extends State<SchedulePage> {
                       hint: s.schedListEmptyHint,
                     ))
               : ListView.builder(
-                  // ⚠ 整页唯一可滚的一处（用例钉着这一条：页面里只许有这一个 Scrollable）
+                  // 清单独立滚动，左侧周历列表的滚轮不影响这里的位置。
                   key: const ValueKey('schedule-list'),
                   padding: const EdgeInsets.only(right: 10, bottom: 4),
                   itemCount: timers.length,
@@ -1559,68 +1491,6 @@ class _Panel extends StatelessWidget {
         boxShadow: IrmiaTheme.hairline,
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
-    );
-  }
-}
-
-/// 一张计数卡（设计稿的 `.stat`）：标签 / 大数 / 注脚 + 右上角图标。
-/// ⚠ **高度压到设计稿的约 2/3**（用户 2026-10-12 批注「四张计数卡偏大 ⇒ 缩小，别占掉半屏」）：
-/// 内边距 12→8、大数 23→17、图标 30→22 —— 数值与注脚都留着，只是不再那么占地方。
-class _Stat extends StatelessWidget {
-  const _Stat({required this.label, required this.value, required this.note, required this.icon});
-
-  final String label;
-  final String value;
-  final String note;
-  final IconData icon;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      key: ValueKey('schedule-stat-$label'),
-      padding: const EdgeInsets.fromLTRB(13, 6, 10, 6),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCard),
-        boxShadow: IrmiaTheme.hairline,
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        fontSize: 10.5, fontWeight: FontWeight.w600, color: scheme.onSurfaceVariant)),
-                const SizedBox(height: 1),
-                Text(value,
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.4)),
-                const SizedBox(height: 1),
-                Text(note,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 9.5, color: scheme.onSurfaceVariant)),
-              ],
-            ),
-          ),
-          Container(
-            width: 22,
-            height: 22,
-            decoration: BoxDecoration(
-              color: scheme.primary.withValues(alpha: 0.13),
-              borderRadius: BorderRadius.circular(7),
-            ),
-            child: Icon(icon, size: 13, color: scheme.primary),
-          ),
-        ],
-      ),
     );
   }
 }

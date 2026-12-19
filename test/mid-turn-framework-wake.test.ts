@@ -151,7 +151,7 @@ test('① 轮内到达的整理唤醒：请求体里没有那行 [定时器触�
 
 // ───────────── ② 反向用例：人的插话与她带 note 的 timer 照旧被轮内认领 ─────────────
 
-test('② 反向：人的 wake/channel 照旧被轮内认领（判据没有关过头）', async (t) => {
+test('② 反向：同会话的 wake/channel 不因“看见了”被轮内认领，留给下一拍', async (t) => {
   const handle = await makeTwoStepRig(t, () => handle.rig.append('wake/channel', {
     channel: 'qq-official',
     chatType: 'c2c',
@@ -162,21 +162,27 @@ test('② 反向：人的 wake/channel 照旧被轮内认领（判据没有关�
     msgSeq: 1,
     dedupeKey: 'm-mid-turn-1',
   }));
-  await runOneTurn(handle.rig, handle.seq);
+  handle.rig.append('wake/channel', {
+    channel: 'qq-official', chatType: 'c2c', person: 'owner-openid', chatId: 'owner-openid',
+    text: '帮我看看日志', messageId: 'opener', msgSeq: 0,
+  });
+  await handle.rig.tick();
+  assert.ok(handle.seq() > 0);
   const spokeSeq = handle.seq();
   const events = await handle.rig.events();
 
   const claimed = claimedSeqsOf(events);
-  assert.ok(claimed.includes(spokeSeq),
-    '人说的话必须照旧被轮内认领——否则"她正看着的时候人插话"会被一起吞掉'
+  assert.ok(!claimed.includes(spokeSeq),
+    '轮内到达的同会话消息不销账：它没进本 turn 的请求，必须留在队列里'
     + `（实际认领过：${JSON.stringify(claimed)}）`);
   const texts = allRequestText(handle.rig);
-  assert.ok(texts.some(text => text.includes('在忙吗？我又想到一件事')),
-    `她该在请求体里看见那句话：\n${texts.join('\n---\n')}`);
-  assert.deepEqual(handle.rig.projection.pending, [], '看见并认领了，就不该再留在队列里');
+  assert.ok(!texts.some(text => text.includes('在忙吗？我又想到一件事')),
+    `它不该出现在本 turn 的请求体里：\n${texts.join('\n---\n')}`);
+  assert.deepEqual(handle.rig.projection.pending.map(item => item.wakeSeq), [spokeSeq],
+    '留给下一拍完整处理');
 });
 
-test('②-b 反向：她自己布的 timer（带 note）照旧被轮内认领', async (t) => {
+test('②-b 反向：她自己布的 timer（带 note）不因轮内到达被认领', async (t) => {
   const handle = await makeTwoStepRig(t, () => handle.rig.append('wake/timer', {
     timerId: 't_her_own',
     scheduledAt: '2026-02-14T02:00:00.000Z',
@@ -188,13 +194,13 @@ test('②-b 反向：她自己布的 timer（带 note）照旧被轮内认领', 
   const events = await handle.rig.events();
 
   const claimed = claimedSeqsOf(events);
-  assert.ok(claimed.includes(timerSeq),
-    '她自己的定时器（带 note）不是框架动作，必须照旧被认领'
+  assert.ok(!claimed.includes(timerSeq),
+    '轮内到达的 timer 唤醒不销账；它留在队列里，下一拍按唤醒处理'
     + `（实际认领过：${JSON.stringify(claimed)}）`);
   const texts = allRequestText(handle.rig);
   assert.ok(texts.some(text => text.includes('提醒我：十分钟后问她回话没有')),
-    `那一行 note 该进请求体（这正是 at 型定时器的 payload 存在的意义）：\n${texts.join('\n---\n')}`);
-  assert.deepEqual(handle.rig.projection.pending, []);
+    `那一行 note 仍应让她看见（wake/timer 不是用户输入，不进冻结集合）：\n${texts.join('\n---\n')}`);
+  assert.deepEqual(handle.rig.projection.pending.map(item => item.wakeSeq), [timerSeq]);
 });
 
 // ───────────── ③ turn 结束后，下一拍确实把它整理了 ─────────────

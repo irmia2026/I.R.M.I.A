@@ -304,6 +304,24 @@ test('v34 数字资产：那一行进过请求，重放也重建得回来（逐�
   assert.ok(nowLayer.includes(line), `重建出来的此刻层里必须有那一行（实际：${nowLayer}）`);
 });
 
+test('输入冻结：开轮后批次外的补充不进请求，replay 仍能还原已提交的那一步', async t => {
+  const h = await makeHarness(t);
+  await appendSessionStart(h);
+  const opener = h.append('wake/manual', { note: '第一条' });
+  const supplement = h.append('wake/manual', { note: '尚未取进批次的补充' });
+  const model = fakeModel([{ text: '只回答第一条' }]);
+  const reason = await runTurn(h.depsOf(model.ds), [opener]);
+  assert.deepEqual(reason, { kind: 'completed' });
+  assert.doesNotMatch(JSON.stringify(model.requests[0]!.input), /尚未取进批次的补充/);
+  assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [supplement.seq]);
+  const built = await buildReplayReport(h.dir, 1, 1, {
+    cwd: h.dir, tools: h.registry.listForModel({}), timezone: TIMEZONE,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  assert.deepEqual(built.report.request.input, model.requests[0]!.input, 'step 1');
+});
+
 test('M6-5 单步：replay 重建的请求体与当时真实下发的逐字段一致', async (t) => {
   const h = await makeHarness(t);
   await appendSessionStart(h);

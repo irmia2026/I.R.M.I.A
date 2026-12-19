@@ -85,15 +85,15 @@ test('角色内容：researcher/worker/scribe 的 v2 字段与工具面（coder+
   assert.equal(worker.label, '开发');
   assert.equal(worker.workdir, 'auto', '有 projectRoot 进项目，没有则退回 workspace');
   assert.equal(worker.shell, 'full', 'worker 是重度主力：full pwsh（cwd 默认 workspace、可访问任意路径）');
-  assert.deepEqual(worker.tools, ['read', 'write', 'safe_rollback', 'vision_read', 'vision_query', 'report'],
-    'worker 工具面 = 原 coder ∪ design（没有 MCP）；safe_rollback 显式点名（write capability 不含它）');
+  assert.deepEqual(worker.tools, ['read', 'write', 'safe_rollback', 'vision_read', 'report'],
+    'worker 工具面 = 原 coder ∪ design（没有 MCP）；safe_rollback 显式点名（write capability 不含它）；vision_query 已并入 vision_read');
   assert.deepEqual(worker.skills,
     ['dev-workflow', 'review', 'irmia-framework', 'plugin-dev',
       'design-taste-frontend', 'ui-ux-pro-max', 'impeccable', 'motion-design']);
   assert.deepEqual(worker.mcpServers, [], '合并后 worker 不接 MCP');
   assert.equal(worker.reasoningEffort, 'max');
   assert.notEqual(worker.systemPrompt.trim(), '', 'worker 仍有轻量 systemPrompt');
-  for (const name of ['safe_read', 'safe_write', 'vision_read', 'vision_query', 'report']) {
+  for (const name of ['safe_read', 'safe_write', 'vision_read', 'report']) {
     assert.ok(registry.toolNames(worker).includes(name), `worker 应含 ${name}`);
   }
   for (const reserved of ['code_search', 'code_impact', 'code_pack', 'code']) {

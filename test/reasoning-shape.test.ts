@@ -472,6 +472,39 @@ describe('⑦ 区内/区外：判据是位置（区内缺 ⇒ 抛；区内完整
  * 2982.6 两组各一 call（200）⇒ 这是"判据必须在组这一层"的直接证据。
  */
 describe('⑧ v77 一步多调用：同一组的调用必须连续（组首不限）', () => {
+  for (const interruption of [
+    { type: 'image/attached', data: { callId: 'c1', key: 'attachments/during-batch.png', name: 'during-batch.png', mime: 'image/png' } },
+    { type: 'wake/manual', data: { note: '补充一句，工具完成后一起回应' } },
+    { type: 'wake/timer', data: { timerId: 'due-mid-batch', scheduledAt: NOW, firedAt: NOW, payload: { note: '到点的新输入' } } },
+    { type: 'developer/message', data: { added: ['new_tool'], removed: [] } },
+    { type: 'message/assistant', data: { text: '工具内部已经发送的段落', toolCalls: [] } },
+  ]) {
+    test(`同一批调用之间插入 ${interruption.type}，仍保留同组思维和全部输入`, () => {
+      resetSeq();
+      const events = [
+        evt('wake/manual', { note: '执行两个工具' }),
+        evt('message/assistant', { text: null, toolCalls: [
+          { callId: 'c1', name: 'first', arguments: '{}' },
+          { callId: 'c2', name: 'second', arguments: '{}' },
+        ] }),
+        evt('message/reasoning', { turn: 1, step: 1, text: '同一次输出的原始思维。' }),
+        evt('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'first', arguments: '{}', sideEffect: 'none' }),
+        evt(interruption.type, interruption.data),
+        evt('tool/result', { turn: 1, step: 1, callId: 'c1', status: 'ok', content: 'first result' }),
+        evt('tool/call', { turn: 1, step: 1, callId: 'c2', name: 'second', arguments: '{}', sideEffect: 'none' }),
+        evt('tool/result', { turn: 1, step: 1, callId: 'c2', status: 'ok', content: 'second result' }),
+      ];
+      const original = JSON.stringify(events);
+      const input = inputOf(events);
+      assert.deepEqual(toolShape(input), ['reasoning', 'fc:c1', 'fc:c2', 'out:c1', 'out:c2']);
+      assert.equal(JSON.stringify(events), original, '不修改原始日志对象');
+      if (interruption.type === 'wake/manual') assert.match(JSON.stringify(input), /补充一句/);
+      if (interruption.type === 'image/attached') assert.match(JSON.stringify(input), /during-batch\.png/);
+      if (interruption.type === 'wake/timer') assert.match(JSON.stringify(input), /到点的新输入/);
+      assert.doesNotThrow(() => assertReasoningEchoIntegrity(input));
+    });
+  }
+
   /** 只看会进"助手段"的条目（此刻层/developer 不算），用 call_id 标出顺序 */
   function toolShape(input: readonly InputItem[]): string[] {
     const shape: string[] = [];

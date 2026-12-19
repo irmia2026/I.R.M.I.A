@@ -132,6 +132,10 @@ interface OptionsForTest {
    */
   lastActivityMs?: number;
   onFire?: (firing: HeartbeatFiring) => void;
+  timezone?: string;
+  nightStartHour?: number;
+  nightEndHour?: number;
+  nightMultiplier?: number;
 }
 
 function makeHarness(startMs = T0): Harness {
@@ -157,6 +161,11 @@ function makeHarness(startMs = T0): Harness {
       ...(options.targetMeanMs !== undefined ? { targetMeanMs: options.targetMeanMs } : {}),
       ...(options.shapeAlpha !== undefined ? { shapeAlpha: options.shapeAlpha } : {}),
       ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      // 测试的参考时刻 T0 按 Asia/Shanghai 的 10:00 写；不指定时区时用同一口径，避免跑在 UTC 的机器把白天当凌晨。
+      timezone: options.timezone ?? 'Asia/Shanghai',
+      ...(options.nightStartHour !== undefined ? { nightStartHour: options.nightStartHour } : {}),
+      ...(options.nightEndHour !== undefined ? { nightEndHour: options.nightEndHour } : {}),
+      ...(options.nightMultiplier !== undefined ? { nightMultiplier: options.nightMultiplier } : {}),
       random: options.random ?? seeded(),
       now: clock.now,
       setTimer: clock.setTimer,
@@ -192,7 +201,9 @@ function runUntilFire(beat: Heartbeat, clock: FakeClock, capMs = CEIL + 10 * MIN
 /** 模拟 RUNS 轮"安静 → 触发"：返回每轮的安静时长（毫秒） */
 function simulateRuns(runs: number, seed = SEED, extra: OptionsForTest = {}): number[] {
   const harness = makeHarness();
-  const { beat } = harness.make({}, { random: seeded(seed), ...extra });
+  // 这些模拟测的是基准分布（10~20/目标均值）；时钟会跨过很多天，默认关掉凌晨 ×2，
+  // 凌晨模式另有 ⑨ 的专门用例。显式 extra 可覆盖。
+  const { beat } = harness.make({}, { nightMultiplier: 1, random: seeded(seed), ...extra });
   beat.start();
   const quies = [];
   for (let i = 0; i < runs; i++) {
@@ -783,14 +794,13 @@ test('⑧ 反解是确定的：同输入同输出、无随机、越慢的目标�
   assert.equal(solveHeartbeatAlpha(FLOOR, CEIL, TICK, Number.NaN), HEARTBEAT_SHAPE_ALPHA, '目标非法');
 });
 
-test('⑧ 目标均值 ≤ 下限 / ≥ 上限 ⇒ 配置错，消息里带两个边界的值', async (t) => {
+test('⑧ 目标均值 ≤ 下限 ⇒ 配置错；≥ 上限现在自动扩有效 ceil（取消 59 分钟限制）', async (t) => {
   const cases: { raw: object; label: string; wantCeil: number }[] = [
     { raw: { heartbeatFloorMin: 10, heartbeatCeilMin: 60, heartbeatTargetMeanMin: 10 }, label: '等于下限', wantCeil: 60 },
-    { raw: { heartbeatFloorMin: 5, heartbeatCeilMin: 20, heartbeatTargetMeanMin: 20 }, label: '等于上限', wantCeil: 20 },
     // 只调大下限、没写目标均值 ⇒ 出厂默认值（45）与 floor 冲突，也要当场报错。
     // 这里 floor 必须**大于**出厂默认值才会冲突：默认值一改，写死 40 的旧用例就变成
     // "什么都没测"（而不是失败）——那是最坏的一种测试，所以 floor 跟着默认值走（50 > 45）。
-    { raw: { heartbeatFloorMin: 50, heartbeatCeilMin: 90 }, label: '只调大下限、出厂默认 45 与 floor 冲突', wantCeil: 60 },
+    { raw: { heartbeatFloorMin: 50, heartbeatCeilMin: 90 }, label: '只调大下限、出厂默认 45 与 floor 冲突', wantCeil: 90 },
   ];
   for (const { raw, label, wantCeil } of cases) {
     const dir = await freshConfigDir(t);
@@ -801,8 +811,7 @@ test('⑧ 目标均值 ≤ 下限 / ≥ 上限 ⇒ 配置错，消息里带两�
         assert.ok(err instanceof ConfigError, `${label}：必须是配置错，收到 ${String(err)}`);
         assert.equal(err.where, 'wake.heartbeatTargetMeanMin');
         // 消息里必须给出下限与"真正能填的上界"——拿到报错的人不该还得回去翻配置才知道能填什么。
-        // 上界取的是两条约束的**交**（配置里的 ceil ∩ 本字段自身的 5~60），不是 np 里的 ceil 原值：
-        // 报一个填进去照样报错的数（例如 ceil=90、而字段最多 60）等于指错路。
+        // 取消 59 分钟上限后，报错仍给出当前 floor 与 ceil，但高目标不再被 5~60 截断。
         const floor = (raw as { heartbeatFloorMin: number }).heartbeatFloorMin;
         assert.match(err.message, new RegExp(String(floor)), `${label}：消息要说清下限 ${floor}`);
         assert.match(err.message, new RegExp(String(wantCeil)), `${label}：消息要说清上界 ${wantCeil}`);
@@ -810,6 +819,14 @@ test('⑧ 目标均值 ≤ 下限 / ≥ 上限 ⇒ 配置错，消息里带两�
       },
     );
   }
+  const highDir = await freshConfigDir(t);
+  await writeFile(join(highDir, CONFIG_FILE_NAME), JSON.stringify({
+    wake: { heartbeatFloorMin: 5, heartbeatCeilMin: 20, heartbeatTargetMeanMin: 20 },
+    timezone: 'Asia/Shanghai',
+  }), 'utf8');
+  const high = await loadConfig(highDir);
+  assert.equal(high.config.wake.heartbeatTargetMeanMin, 20, '等于旧上限不再报错');
+  assert.equal(high.config.wake.heartbeatCeilMin, 35, '有效 ceil 自动扩展到 target + (ceil − floor)');
 });
 
 test('⑧ 换了 α，静默边界一个字没变：5 分钟内 0% 触发、60 分钟必触发', () => {
@@ -871,4 +888,38 @@ test('⑧ 审计三字段照旧：probability / roll / quietSeconds，且判据�
   assert.ok(data.roll >= 0 && data.roll < 1, 'roll 是 [0,1) 里的数');
   assert.ok(data.roll < data.probability, `roll ${data.roll} < probability ${data.probability}（这一拍为什么响）`);
   assert.equal(data.quietSeconds, Math.floor(quietMs / 1000), 'quietSeconds 与安静时长一致');
+});
+
+test('⑨ 凌晨 00:00–06:00：floor/ceil/tick 同比例 ×2 ⇒ 第一拍从 6 分钟推到 12 分钟', () => {
+  const dayT0 = Date.parse('2026-02-14T10:00:00.000+08:00');
+  const nightT0 = Date.parse('2026-02-14T02:00:00.000+08:00');
+  const day = makeHarness(dayT0);
+  const night = makeHarness(nightT0);
+  const dayBeat = day.make({}, { random: always(0), targetMeanMs: 45 * MIN, timezone: 'Asia/Shanghai' }).beat;
+  const nightBeat = night.make({}, { random: always(0), targetMeanMs: 45 * MIN, timezone: 'Asia/Shanghai' }).beat;
+  dayBeat.start();
+  nightBeat.start();
+  // 白天：每 2 分钟推进，安静到 6 分钟（floor 5 + tick 1）就触发。
+  for (let elapsed = 2; elapsed <= 6; elapsed += 2) {
+    day.clock.advance(2 * MIN);
+    if (elapsed < 6) assert.equal(dayBeat.beatCount, 0, `白天安静 ${elapsed} 分钟不能触发`);
+  }
+  assert.equal(dayBeat.beatCount, 1, '白天第一拍在 6 分钟');
+  // 凌晨：floor 5→10、tick 1→2、ceil 60→120；安静 10 分钟仍 p=0，12 分钟才触发。
+  for (let elapsed = 2; elapsed <= 10; elapsed += 2) {
+    night.clock.advance(2 * MIN);
+    assert.equal(nightBeat.beatCount, 0, `凌晨安静 ${elapsed} 分钟不能触发（下限已 ×2）`);
+  }
+  night.clock.advance(2 * MIN);
+  assert.equal(nightBeat.beatCount, 1, '凌晨第一拍在 12 分钟（间隔翻倍）');
+  const alpha = solveHeartbeatAlpha(FLOOR, CEIL, TICK, 45 * MIN);
+  assert.equal(nightBeat.lastDraw()?.probability, heartbeatProbability(12 * MIN, 10 * MIN, 120 * MIN, alpha));
+});
+
+test('⑨ 目标均值超过 ceil（取消 59 分钟限制）：有效 ceil 自动扩展，均值仍能到目标', () => {
+  const dist = makeHarness().make({}, { targetMeanMs: 90 * MIN }).beat.distribution;
+  assert.equal(dist.targetMeanMs, 90 * MIN);
+  assert.equal(dist.ceilMs, (90 + (60 - 5)) * MIN, '有效 ceil = target + (原 ceil − floor)');
+  assert.ok(Math.abs(dist.meanMs - 90 * MIN) < MIN, `解析均值 ${dist.meanMs / MIN} 分钟应贴近目标 90（α=${dist.alpha}）`);
+  assert.ok(dist.ceilMs > 0);
 });

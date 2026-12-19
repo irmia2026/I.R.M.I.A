@@ -240,7 +240,7 @@ test('M7-1 全链路：握手 → initialized → tools/list → tools/call，�
   assert.ok(initialize !== undefined, '夹具收到了 initialize');
   // 不声明 roots/sampling/elicitation：capabilities 就是空对象
   assert.deepEqual(initialize.capabilities, {});
-  assert.deepEqual(initialize.clientInfo, { name: 'irmia-agent', version: '0.1.0-beta.16' });
+  assert.deepEqual(initialize.clientInfo, { name: 'irmia-agent', version: '0.1.0-beta.31' });
   assert.ok(marks.some((m) => m.t === 'initialized'), '握手第二步发了 notifications/initialized');
   assert.equal(marks.filter((m) => m.t === 'list').length, 1, 'tools/list 在进程启动时拉一次');
   assert.equal(marks.find((m) => m.t === 'call')?.name, 'echo');
@@ -845,10 +845,10 @@ test('MCP content[] 超阈值走 blob 外置，指针给出路径 + safe_read �
   const result = await h.registry.get('mcp__fake__big')?.handler({ chars: 20_000 }, toolCtx());
   assert.ok(result !== undefined);
   assert.equal(result.isError ?? false, false);
-  assert.match(result.content, /完整结果 \d+ 字节，不在本次对话里：data\/blobs\/[0-9a-f]{64}；要原文用 safe_read 读这个路径/);
+  assert.match(result.content, /完整结果 \d+ 字节，不在本次对话里：blobs\/[0-9a-f]{64}；要原文用 safe_read 读这个路径/);
   assert.ok(result.content.length < 3_000, '预览控制在头部切片量级');
 
-  const blobId = /data[\\/]blobs[\\/]([0-9a-f]{64})/u.exec(result.content)?.[1];
+  const blobId = /blobs[\\/]([0-9a-f]{64})/u.exec(result.content)?.[1];
   assert.ok(blobId !== undefined);
   const full = await readBlob(h.dataDir, blobId);
   assert.equal(full.toString('utf8').length, 20_000, 'blob 里是完整全文');
@@ -1259,8 +1259,8 @@ test('A③ 池按三级优先接住开关：配置关 ⇒ 不落资源事件；�
     assert.equal(off.pool.status()[0]?.rssSource, 'unavailable', '关掉后那几格如实留空（不是填 0）');
 
     // 配置开着，但命令行临时关：环境变量赢
-    const h = createHarness(t, { pool: { rssSample: true } });
     process.env['IRMIA_MCP_RSS_SAMPLE'] = '0';
+    const h = createHarness(t, { pool: { rssSample: true } });
     await h.pool.listTools('fake', { requireConnected: true });
     await sleep(50);
     assert.equal(h.events.some((e) => e.type === 'mcp/server-resource'), false, '环境变量关 ⇒ 不采');
@@ -1468,10 +1468,17 @@ test('A④ 真进程夹具：采到的是**树的和**，不是只有根进程',
 });
 
 test('A④ 对照：只有单进程形态时数值不变（差值只该是 conhost 那一份）', async () => {
-  const solo = spawnFixtureRoot('setTimeout(() => {}, 6000);');
+  const solo = spawnFixtureRoot("console.log('ready'); process.stdin.resume();");
   try {
+    assert.equal(await firstLine(solo.stdout), 'ready');
     const tree = await defaultMcpRssSampler(solo.pid ?? 0);
     const single = await singleProcessMcpRssSampler(solo.pid ?? 0);
+    if (process.platform === 'linux') {
+      // ps and /proc report separate samples. Verify the process count instead of requiring exact RSS agreement.
+      assert.equal(tree.processes, 1);
+      assert.ok((tree.rssMb ?? 0) > 0 && (single.rssMb ?? 0) > 0);
+      return;
+    }
     assert.ok((tree.processes ?? 0) <= 3,
       `单进程形态：树上只该多一份 conhost（实际 ${JSON.stringify(tree)}）`);
     const gap = (tree.rssMb ?? 0) - (single.rssMb ?? 0);

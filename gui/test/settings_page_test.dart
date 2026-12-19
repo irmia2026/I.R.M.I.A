@@ -944,6 +944,19 @@ void main() {
     await drain(tester);
   });
 
+  testWidgets('首次保存模型密钥：服务端要求激活后台时明确提示重启', (tester) async {
+    installReply = <String, dynamic>{'ok': true, 'restartRequired': true};
+    await pumpSettings(tester);
+    await pumpUntil(tester, find.text('主循环（heavy）'));
+    final keyField = find.byWidgetPredicate((widget) => widget is TextField && widget.obscureText).first;
+    await tester.enterText(keyField, 'sk-first-model-key');
+    await tester.pump();
+    await tester.tap(find.text('保存').first);
+    await pumpUntil(tester, find.text('已保存密钥，进程重启后生效'));
+    expect(lastPath, '/api/commands/set-key');
+    await drain(tester);
+  });
+
   testWidgets('清除密钥走统一确认框，取消不发请求、确认才发', (tester) async {
     await pumpSettings(tester);
     await pumpUntil(tester, find.text('清除密钥').first);
@@ -1379,6 +1392,25 @@ void main() {
     await drain(tester);
     expect(copied, ['admin d198b971dd2b7b03'], reason: '真要明文时走剪贴板（它不在屏幕上停留）');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('QQ Bridge 只在选择在线账号并确认后绑定', (tester) async {
+    sideActionReply = {
+      'accounts': [
+        {'nickname': 'Tester', 'uin': '12345', 'dir': '/tmp/provider'}
+      ]
+    };
+    await pumpSettings(tester, size: const Size(1350, 4000));
+    await tester.tap(find.text('查找在线账号'));
+    await drain(tester);
+    expect(sidePath, '/api/protocol-side/accounts');
+    await tester.tap(find.text('Tester · 12345'));
+    await drain(tester);
+    expect(sidePath, '/api/protocol-side/accounts');
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('确认')));
+    await drain(tester);
+    expect(sidePath, '/api/protocol-side/bind');
+    expect(sideBody, {'uin': '12345', 'dir': '/tmp/provider'});
   });
 
   testWidgets('协议端卡片：开关写 channels.onebot.enabled（PUT，不是 commands）', (tester) async {
@@ -2106,7 +2138,7 @@ void main() {
     //（界面 chrome 不做渲染，渲染器只服务正文）。所以这里既钉内容、也钉"没有 **"。
     expect(
       find.text('她平均多久自己醒一次——越大越省 token，越小越常醒。'
-          '两端仍由上下限兜住：不因这个数改变，安静不足下限不会醒、到了上限必然会醒。'),
+          '只要求大于下限；填得比上限大时会自动放宽上限，凌晨 0–6 点整体 ×2。'),
       findsOneWidget,
       reason: '这句说明是这一行的一半价值：没有它，人不知道自己填的数会怎样影响她',
     );
@@ -2130,18 +2162,18 @@ void main() {
     await drain(tester);
   });
 
-  testWidgets('系统卡 · 心跳频率：改值保存走 config-update，fields 就是这一个字段、X-Confirm 不带字段短语', (tester) async {    await pumpSettings(tester, size: const Size(1350, 3400));
+  testWidgets('系统卡 · 心跳频率：120 分钟（取消旧 59 上限）也能保存；fields 只有这一个字段、X-Confirm 不带字段短语', (tester) async {    await pumpSettings(tester, size: const Size(1350, 3400));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
     await tapInCard(tester, sysEdit('wake.heartbeatTargetMeanMin'));
-    await tester.enterText(find.byKey(const ValueKey('sys-field-wake.heartbeatTargetMeanMin')), '45');
+    await tester.enterText(find.byKey(const ValueKey('sys-field-wake.heartbeatTargetMeanMin')), '120');
     await tester.pump();
     await tapInCard(tester, sysSaveBtn('wake.heartbeatTargetMeanMin'));
     await pumpUntil(tester, find.text('已保存，重启后生效'));
 
     // 一条请求、一个字段、值是框里那个数（不是字符串 '45'，也不是别人的字段）
     expect(postCount, 1, reason: '逐行保存就是一条请求');
-    expect(lastPost?['fields'], {'wake.heartbeatTargetMeanMin': 45});
+    expect(lastPost?['fields'], {'wake.heartbeatTargetMeanMin': 120});
     // X-Confirm：命令短语要有；字段短语**一个都不许跟**
     expect(lastConfirm, contains('config-update'), reason: '写配置必须带命令短语');
     expect(lastConfirm, isNot(contains('trust-full-access')),
@@ -2158,7 +2190,7 @@ void main() {
     await pumpSettings(tester, size: const Size(1350, 3400));
     await tapInCard(tester, inSystemCard(find.text('查看全部（12 行）')));
 
-    // 逐条按这一行的边界试（6~59）。文案由 _SysField.problem 生成，与别的数值行同一套口径。
+    // 只保留下限 6（取消 59 上限后不再拦 60/120）。文案由 _SysField.problem 生成。
     Future<void> check(String bad, String message) async {
       await tapInCard(tester, sysEdit('wake.heartbeatTargetMeanMin'));
       await tester.enterText(
@@ -2174,8 +2206,6 @@ void main() {
 
     // 5 = 现存的下限本身：平均值贴着下限不是"平均"，是"每一拍都在最早那一刻"
     await check('5', '心跳间隔 · 平均（分钟）最小是 6，未保存');
-    // 60 = 现存的上限本身：同理（这三个数就是边界，不是随手挑的）
-    await check('60', '心跳间隔 · 平均（分钟）最大是 59，未保存');
     // 非整数照样拦（与其余数值行同一句文案）
     await check('7.5', '心跳间隔 · 平均（分钟）要填整数，未保存');
 
@@ -2201,10 +2231,9 @@ void main() {
     await tapInCard(tester, sysEdit('persona.compactionThresholdTokens'));
     expect(sysText(tester, 'persona.compactionThresholdTokens'), '200000',
         reason: '点开编辑态摆的是同一个值（读数与编辑态不许各写各的）');
-    expect(inSystemCard(find.textContaining('估算器读数，不是供方计数')), findsOneWidget);
-    expect(inSystemCard(find.textContaining('估算比供方偏低约 1.65~1.66 倍')), findsOneWidget,
-        reason: '这一格不能让人误读成"供方 200k"');
-    expect(inSystemCard(find.textContaining('改完立刻生效，不用重启')), findsOneWidget);
+    expect(inSystemCard(find.textContaining('按可见历史估算 token 计')), findsOneWidget);
+    expect(inSystemCard(find.textContaining('输入整数，例如 300000')), findsOneWidget);
+    expect(inSystemCard(find.textContaining('修改立即生效')), findsOneWidget);
     // 文案规则（与心跳那一行同一条，用户 2026-10-05）：说明 = 一行要点，**不带 markdown 记号**
     // （界面 chrome 不做渲染）。旁注只在编辑态出现，所以这条检查必须在这里做——
     // 别的用例点开的是别一行，扫不到这一行的字。

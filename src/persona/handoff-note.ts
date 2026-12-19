@@ -53,7 +53,7 @@ export const HANDOFF_MIN_FOLD_TOKENS = 48;
  * 删掉旧名等于让老日志里的定时器布防突然挤进笔记（重放出来的笔记也就跟着变）。
  * 新名字 `timer` 不能只按名字分类——见 `noteClassOf`。
  */
-export const FLOW_TOOLS: readonly string[] = ['set_timer', 'cancel_timer', 'speak', 'report'];
+export const FLOW_TOOLS: readonly string[] = ['set_timer', 'cancel_timer', 'speak', 'report', 'relationship_edit'];
 
 /**
  * 状态类工具：回执只描述"此刻是什么样"，历史值没有交接价值——按 `tool:<name>:<角色>` 只留最新一次
@@ -303,7 +303,7 @@ const WAKE_TYPES = new Set<string>([
 /** 交接笔记同时读取旧计时器载荷与工具调用，以还原正文和配对。 */
 export const HANDOFF_EVENT_TYPES = [
   ...WAKE_TYPES, 'wake/channel', 'message/user', 'message/assistant',
-  'timer/set', 'timer/cancelled', 'tool/call', 'tool/result',
+  'timer/set', 'timer/cancelled', 'tool/call', 'tool/result', 'input/claimed',
 ] as const;
 
 /**
@@ -332,13 +332,18 @@ export function collectHandoffEntries(
   // callId → 那次调用的名字与入参：工具回执本身两样都不带，得从对应的 tool/call 取
   // （入参也要取：v35 起"收不收"不只取决于名字，见 noteClassOf）
   const callById = new Map<string, { name: string; args: string }>();
+  const blocked = new Set<number>();
   for (const e of events) {
     if (e.type === 'tool/call') callById.set(e.data.callId, { name: e.data.name, args: e.data.arguments });
+    if (e.type === 'input/claimed' && e.data.reason === 'conversation-blocked') {
+      for (const seq of e.data.wakeSeqs) blocked.add(seq);
+    }
   }
 
   const out: HandoffEntry[] = [];
   for (const e of events) {
     if (e.type === 'wake/channel') {
+      if (blocked.has(e.seq)) continue;
       // 谁在哪儿说的：只写会话类型（私聊/群聊），不写 openid——名字在会话清单里，这里要的是"他说了什么"
       const where = e.data.chatType === 'c2c' ? '私聊' : '群聊';
       out.push({
@@ -835,6 +840,7 @@ function historyTextOf(e: AppEvent, payloads: Map<string, unknown>): string {
     case 'developer/message': return `工具清单变更 ${e.data.added.join(',')} ${e.data.removed.join(',')}`;
     case 'policy/denied': return `策略拒绝 ${e.data.tool} ${e.data.reason}`;
     case 'review/resolved': return `人工确认 ${e.data.callId} ${e.data.outcome} ${e.data.note}`;
+    case 'notice/visible': return `[系统通知] ${e.data.text}`;
     case 'human/asked': return `等待人工回答 ${e.data.question} ${e.data.context}`;
     case 'human/answered': return `人工回答 ${e.data.answer}`;
     // 超时事实也占历史（它在上下文里是一段「人可能不在」的注入）：漏掉它会让历史被低估

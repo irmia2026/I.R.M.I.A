@@ -33,6 +33,10 @@ import { emptyProjection, defaultVisibility } from '../src/log/types.ts';
 import type { AppEvent, Projection } from '../src/log/types.js';
 import { applyOne } from '../src/state/fold.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
+import { BrowserExtension } from '../src/browser/extension.ts';
+import { DEFAULT_BROWSER_CONFIG } from '../src/browser/config.ts';
+import { ComputerExtension } from '../src/computer/extension.ts';
+import { DEFAULT_COMPUTER_CONFIG } from '../src/computer/config.ts';
 import { TimerStore } from '../src/wake/timer-store.ts';
 import { startWebServer, SKILL_TRASH_DIR, type WebServer } from '../src/web/server.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
@@ -81,6 +85,8 @@ async function setup(
      * 只有专门钉这一格的用例才传 `{ configReload: true }`。
      */
     configReload?: boolean;
+    browser?: boolean;
+    computer?: boolean;
   } = {},
 ): Promise<Fixture> {
   const dir = tempDirSync('irmia-ext-');
@@ -104,6 +110,10 @@ async function setup(
   const logLines: string[] = [];
 
   const config = defaultConfig(dir);
+  const browserExtension = options.browser ? new BrowserExtension(dataDir, DEFAULT_BROWSER_CONFIG) : undefined;
+  browserExtension?.bind(registry);
+  const computerExtension = options.computer ? new ComputerExtension(dataDir, DEFAULT_COMPUTER_CONFIG) : undefined;
+  computerExtension?.bind(registry);
   const timers = new TimerStore(join(dataDir, 'timers.json'), { now });
   const server = await startWebServer({
     log,
@@ -114,6 +124,8 @@ async function setup(
     timers,
     now,
     registry,
+    ...(browserExtension ? { browserExtension } : {}),
+    ...(computerExtension ? { computerExtension } : {}),
     skillsRoot,
     uiToken: TEST_TOKEN,
     configPath,
@@ -123,6 +135,8 @@ async function setup(
   });
 
   t.after(async () => {
+    await browserExtension?.dispose();
+    await computerExtension?.dispose();
     await server.close();
     log.close();
     try {
@@ -173,7 +187,9 @@ interface Res {
 }
 
 async function call(fx: Fixture, path: string, input: { method?: string; body?: unknown; confirm?: string } = {}): Promise<Res> {
-  const headers: Record<string, string> = { authorization: `Bearer ${TEST_TOKEN}` };
+  // Each fixture owns a short-lived server. Do not reuse pooled sockets after a
+  // prior fixture closes and Windows assigns its port to the next server.
+  const headers: Record<string, string> = { authorization: `Bearer ${TEST_TOKEN}`, connection: 'close' };
   if (input.body !== undefined) headers['content-type'] = 'application/json';
   if (input.confirm !== undefined) headers['x-confirm'] = input.confirm;
   const response = await fetch(`${fx.base}${path}`, {
@@ -227,6 +243,61 @@ function readJson<T>(file: string): T {
 }
 
 // ──────────────────────────────── 技能：忽略落盘 + 新建骨架 ────────────────────────────────
+
+test('computer official extension: live opt-in, persistence, pause and release require no MCP server', async t => {
+  const fx = await setup(t, { computer: true });
+  const config = { ...DEFAULT_COMPUTER_CONFIG, enabled: true };
+  const saved = await command(fx, 'computer-configure', config);
+  assert.equal(saved.status, 200, saved.text);
+  assert.deepEqual((fx.configDoc().tools as any).computer, config);
+  assert.deepEqual(fx.registry.names(), ['computer_read', 'computer_act']);
+  assert.equal((saved.body as any).computer.running, false);
+  assert.equal((await command(fx, 'computer-pause', {})).status, 200);
+  assert.equal((await call(fx, '/api/official-extensions')).body.computer.paused, true);
+  assert.equal((await command(fx, 'computer-resume', {})).status, 200);
+  assert.equal((await call(fx, '/api/official-extensions')).body.computer.paused, false);
+  const unchanged = readFileSync(fx.configPath, 'utf8');
+  for (const invalid of [{ ...config, maxImageSize: 99999 }, { ...config, pythonPath: './missing' }, { ...config, enabled: 'yes' }]) {
+    assert.equal((await command(fx, 'computer-configure', invalid)).status, 400);
+    assert.equal(readFileSync(fx.configPath, 'utf8'), unchanged);
+  }
+  await command(fx, 'tool-toggle', { name: 'computer_act', enabled: false });
+  const disabled = await command(fx, 'computer-configure', { ...config, enabled: false, pythonPath: './unavailable-on-this-device' });
+  assert.equal(disabled.status, 200, 'a stale runtime path cannot prevent disabling the extension');
+  assert.equal(fx.registry.size, 0);
+  await command(fx, 'computer-configure', config);
+  assert.equal(fx.registry.isDisabled('computer_act'), true);
+  assert.equal((await command(fx, 'computer-close', {})).status, 200);
+});
+
+test('browser official extension: authenticated opt-in persists and updates the live registry without launch', async t => {
+  const fx = await setup(t, { browser: true });
+  const before = await call(fx, '/api/official-extensions');
+  assert.equal(before.status, 200);
+  assert.equal((before.body as any).browser.config.enabled, false);
+  const config = { ...DEFAULT_BROWSER_CONFIG, enabled: true, headless: true, idleTimeoutMin: 10 };
+  const saved = await command(fx, 'browser-configure', config);
+  assert.equal(saved.status, 200, saved.text);
+  assert.equal((saved.body as any).restartRequired, false);
+  assert.equal((saved.body as any).browser.running, false);
+  assert.deepEqual((fx.configDoc().tools as any).browser, config);
+  assert.deepEqual(fx.registry.names(), ['browser_open', 'browser_read', 'browser_act']);
+  assert.equal((await command(fx, 'tool-toggle', { name: 'browser_act', enabled: false })).status, 200);
+  assert.equal((await command(fx, 'browser-configure', { ...config, enabled: false })).status, 200);
+  assert.equal(fx.registry.size, 0);
+  assert.equal((await command(fx, 'browser-configure', config)).status, 200);
+  assert.equal(fx.registry.isDisabled('browser_act'), true);
+  assert.equal((await command(fx, 'browser-close', {})).status, 200);
+  const text = readFileSync(fx.configPath, 'utf8');
+  for (const invalid of [{ ...config, idleTimeoutMin: 0 }, { ...config, headless: 'yes' }, { ...config, executablePath: './browser' }, { ...config, unknown: true }]) {
+    assert.equal((await command(fx, 'browser-configure', invalid)).status, 400);
+    assert.equal(readFileSync(fx.configPath, 'utf8'), text);
+  }
+  const anonymous = await fetch(`${fx.base}/api/commands/browser-configure`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(config),
+  });
+  assert.equal(anonymous.status, 401);
+});
 
 test('skill-ignore：忽略落盘到 data/skills-ignored.json，/api/skills 一并回传', async (t) => {
   const fx = await setup(t);

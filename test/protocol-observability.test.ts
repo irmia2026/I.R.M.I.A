@@ -19,7 +19,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -271,6 +271,9 @@ test('⑥ memory-maintain 的两条 light 账都带协议（合并 + 日记；�
   /** 走一次 `maintainMemory`（`force` ⇒ 没有到期 episode 也会真发两次请求：合并 + 日记） */
   const run = async (protocol?: 'responses' | 'chat-completions'): Promise<BudgetConsumed[]> => {
     const { log, projection, dir } = await openLog(t, 'irmia-proto-memory-');
+    const episodes = join(dir, 'data', 'workspace', 'MEMORIES', 'episodes');
+    mkdirSync(episodes, { recursive: true });
+    writeFileSync(join(episodes, '2026-10-21.md'), '当天的一条经历。');
     const ds = {
       modelFor: (): string => 'fake-light',
       // 一份回包同时满足两边：合并读 `operations`/`summary`，日记读 `diary`

@@ -62,6 +62,15 @@ String _sourceOf(AppStrings s, String channel) => switch (channel) {
   _ => channel.isEmpty ? s.chanSourceExternal : channel,
 };
 
+/// 群 sid 的通道前缀 → 本页的渠道 id（`qq:...` 是官 bot、`onebot:...` 是协议端）。
+///
+/// 群成员档案按群 sid 分组（`GET /api/sessions` 的 `groupMembers`），没有 `channel` 字段可查，
+/// 而消息适配器页是**按通道**分屏的——所以从 sid 前缀认通道，口径与「最近活动」一致。
+String _channelOfSid(String sid) {
+  final prefix = sid.split(':').first;
+  return prefix == 'qq' ? _qqChannelId : prefix;
+}
+
 /// 会话类型 → 名字（`c2c` 这些 id 是判据、永不翻译）
 String _chatTypeLabel(AppStrings s, String type) => switch (type) {
   'c2c' => s.chatTypeDirect,
@@ -264,30 +273,25 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 密钥输入框：值只写不读，提交后立刻清空（掩码以服务端为准）
   final Map<String, TextEditingController> _secretCtls = {};
 
-  /// 会话联系人（GET /api/sessions）：她拿到的是一串 openid（QQ 不给昵称），
-  /// 所以得由人在这里告诉系统"那个会话是谁"。
-  List<Map<String, dynamic>> sessions = const [];
-  final Map<String, TextEditingController> _contactCtls = {};
-
   /// 群成员档案（GET /api/sessions 的 `groupMembers`）：键是群 sid，值是那个群里见过的人。
   /// 与联系人表分开：那是"会话"的名字（键是 sid），这是"群里的人"（键是 openid）——
-  /// 群成员没私聊过她，压根没有 sid。
+  /// 群成员没私聊过她，压根没有 sid。会话改名已迁到统一管理页，这里只剩群这一侧。
   Map<String, List<Map<String, dynamic>>> _groupMembers = {};
 
   /// 群成员名字的输入框（键是 openid；同样不重建，免得光标丢）
   final Map<String, TextEditingController> _memberCtls = {};
 
-  /// 哪些群会话是展开的（默认收起：群里人多，全摊开会把卡片撑得很长）
+  /// 哪些群的成员名单是展开的（默认收起：群里人多，全摊开会把卡片撑得很长）
   final Set<String> _expandedGroups = {};
 
   /// 正在改名的那个成员（openid）：只让一行变成输入框，其余保持列表形态（省空间）
   String? _editingMember;
 
-  /// 预警豁免：单聊按会话（sid），群里按人（群 sid → openid 集合）。
-  /// 默认两边都是空的 = **全都预警**（安全的那一侧）；群聊没有"整群豁免"这一档。
+  /// 群里的预警豁免（群 sid → openid 集合）：默认空 = **全都预警**（安全的那一侧）。
+  /// 群聊没有"整群豁免"这一档，只能按人。
+  ///
   /// 群聊场景开关（软提醒 = false / 硬拒绝 = true）。**立刻生效**：动作里同临界区改了内存那份。
   bool _groupSceneHardRefusal = false;
-  final Set<String> _exemptSessions = {};
   final Map<String, Set<String>> _exemptMembers = {};
 
   // ── 就地配置的输入态（控制器与快照都属于本页，不写进全局状态） ──
@@ -351,7 +355,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
       _loadConfig(),
       _loadEvents(),
       _loadKeys(),
-      _loadSessions(),
+      _loadGroupChatState(),
       _loadIngressSources(),
     ]);
     if (mounted)
@@ -361,26 +365,21 @@ class _ChannelsPageState extends State<ChannelsPage> {
       });
   }
 
-  /// 会话联系人（她见过的会话 + 现在给它们起的名字）。
+  /// 群聊相关的附加信息：群成员档案、群成员预警豁免、群聊场景开关。
+  ///
+  /// 数据仍由 `GET /api/sessions` 一并给出（服务端一次折叠日志就有这几个字段），
+  /// 但本页**不再消费其中的会话列表**：会话改名与单聊预警已迁到统一管理页，
+  /// 本页只留这条通道的「群」——成员名字、按人的预警豁免、群聊场景。
   /// 读不到就留空——这块不承担报错职责，主流程照走。
-  Future<void> _loadSessions() async {
+  Future<void> _loadGroupChatState() async {
     try {
       final data = await widget.state.api.get('/api/sessions');
-      final list = data is Map ? data['sessions'] : null;
+      final map = data is Map ? data : const {};
       if (!mounted) return;
-      final next = list is List
-          ? list.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList()
-          : const <Map<String, dynamic>>[];
-      final rawExempt = data is Map ? data['warnExempt'] : null;
-      final exemptSessions = <String>{};
+      final rawExempt = map['warnExempt'];
       final exemptMembers = <String, Set<String>>{};
       if (rawExempt is Map) {
-        final sids = rawExempt['sessions'];
-        if (sids is List) {
-          for (final s in sids) {
-            if (s is String && s.isNotEmpty) exemptSessions.add(s);
-          }
-        }
+        // 单聊那份（`sessions`）不读：这套豁免开关只剩群里按人那一档。
         final memberMap = rawExempt['members'];
         if (memberMap is Map) {
           for (final entry in memberMap.entries) {
@@ -393,8 +392,8 @@ class _ChannelsPageState extends State<ChannelsPage> {
           }
         }
       }
-      final rawMembers = data is Map ? data['groupMembers'] : null;
-      final sceneHard = data is Map && data['groupSceneHardRefusal'] == true;
+      final rawMembers = map['groupMembers'];
+      final sceneHard = map['groupSceneHardRefusal'] == true;
       final members = <String, List<Map<String, dynamic>>>{};
       if (rawMembers is Map) {
         for (final entry in rawMembers.entries) {
@@ -407,27 +406,14 @@ class _ChannelsPageState extends State<ChannelsPage> {
         }
       }
       setState(() {
-        sessions = next;
         _groupMembers = members;
         _groupSceneHardRefusal = sceneHard;
-        _exemptSessions
-          ..clear()
-          ..addAll(exemptSessions);
         _exemptMembers
           ..clear()
           ..addAll(exemptMembers);
-        // 已存在的输入框保留（不重建控制器，光标与未保存的输入不会丢）
-        for (final sess in next) {
-          final sid = '${sess['sid']}';
-          if (!_contactCtls.containsKey(sid)) {
-            _contactCtls[sid] = TextEditingController(
-              text: '${sess['name'] ?? ''}',
-            );
-          }
-        }
       });
     } catch (_) {
-      // 忽略：会话列表是附加信息
+      // 忽略：群聊附加信息，不该把配置卡拖进错误态
     }
   }
 
@@ -437,10 +423,12 @@ class _ChannelsPageState extends State<ChannelsPage> {
     final s = IrmiaStrings.read(context);
     try {
       final data = await widget.state.api.get('/api/config');
+      final saved = await widget.state.api.get('/api/config?source=saved');
       if (!mounted) return;
       final next = data is Map<String, dynamic> ? data : null;
       setState(() {
         cfg = next;
+        _savedGroupConfig = saved is Map<String, dynamic> ? saved : next;
         cfgError = next == null ? s.chanConfigReadFailed : null;
       });
       if (seed && next != null) _seedInputs();
@@ -581,6 +569,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 用生效配置回填输入框与开关快照；丢弃未保存的草稿
   void _seedInputs() {
     final s = IrmiaStrings.read(context);
+    _groupDraft.clear();
     for (final def in _channels(s)) {
       for (final field in def.fields) {
         final text = _text(field.path) ?? '';
@@ -626,6 +615,21 @@ class _ChannelsPageState extends State<ChannelsPage> {
   Map<String, dynamic> _dirtyFields(_ChannelDef def) {
     final out = <String, dynamic>{};
     if (cfg == null) return out;
+    if (def.id == _qqChannelId && _groupDraft.isNotEmpty) {
+      final grants = _groupGrants;
+      for (final entry in _groupDraft.entries) {
+        if (entry.key == _groupEvents) {
+          out[_groupEvents] = entry.value;
+        } else {
+          if (entry.value) {
+            grants.add(entry.key);
+          } else {
+            grants.remove(entry.key);
+          }
+          out[_groupWrites] = grants.toList();
+        }
+      }
+    }
     for (final field in def.fields) {
       final text = _ctl(field.path).text.trim();
       if (text == (_saved[field.path] ?? '')) continue;
@@ -1203,12 +1207,11 @@ class _ChannelsPageState extends State<ChannelsPage> {
         // 配置卡挂 _configKey：行尾齿轮滚到这张卡（状态卡上那枚「编辑配置」已按用户 ③ 去掉）
         KeyedSubtree(key: _configKey, child: _configCard(context, def)),
         const SizedBox(height: 20),
-        // **联系人表**（2026-10-02 用户："我在GUI里没看见联系人表？"）：原来它埋在每条通道的
-        // 详情里、得往下翻才看得见。现在提到配置卡之后这一层——**但只列当前这条通道自己的会话**：
-        // 官 bot 与 OneBot 是两台各自独立的手机，互不往来（用户 2026-10-02 定的），
-        // 一张卡里混着两边就等于把两台手机摆在同一个通讯录里。
+        // **群聊卡**（2026-12-14 从原「会话联系人」卡拆出来）：会话改名与单聊预警已迁到
+        // 统一管理页，留在消息适配器页的是**这条通道自己的群**——群成员名字与她给谁豁免
+        // 框架预警，以及群聊场景开关。只列本通道的群：官 bot 与 OneBot 是两台各自独立的手机。
         if (def.id != _hookChannelId) ...[
-          _contactsCard(context, def),
+          _groupChatCard(context, def),
           const SizedBox(height: 20),
         ],
         // 「她怎么被称呼」：名单是**跨通道**的（谁喊她名字都算），只属于消息通道。
@@ -1261,7 +1264,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
           const SizedBox(height: 12),
           _feed(context, feed),
           const SizedBox(height: 4),
-          // 脚注收进卡里：与「会话联系人」的尾注同一档字号，卡片自带说明，不留孤零零一行在卡外
+          // 脚注收进卡里：与同页卡片里的尾注同一档字号，卡片自带说明，不留孤零零一行在卡外
           Text(
             _footnote(s),
             style: TextStyle(
@@ -1292,7 +1295,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
   /// 为什么要有这一条（用户 2026-10-02）：群里的人常不打 @ 直接喊名字，平台不会把那种句子
   /// 标成"提到了机器人"——名单空着，那些话只会静静躺在信箱里，她永远听不见。
   ///
-  /// 与「会话联系人」同一族（都是"外面的人是谁、在叫她什么"的事实），所以并排放在这里；
+  /// 与「群聊」卡同一族（都是"外面的人是谁、在叫她什么"的事实），所以并排放在这里；
   /// 首次使用还会由 [MentionPromptHost] 主动问一次。
   Widget _mentionCard(BuildContext context) {
     final s = IrmiaStrings.of(context);
@@ -1387,23 +1390,18 @@ class _ChannelsPageState extends State<ChannelsPage> {
     await _loadConfig();
   }
 
-  // ── 会话联系人卡：给人一个"这个 sid 是谁"的地方 ──
+  // ── 群聊卡：群成员名字 / 按人的预警豁免 / 群聊场景 ──
 
-  /// 为什么要它：QQ **不提供**单聊/群聊用户的昵称，也没接口查成员，她拿到的就是一串 openid。
-  /// 手改 config.json 不是人人都愿意干的事，所以把那张表搬到这里来——而且可选目标是
-  /// **她真的见过的会话**（从 wake/channel 事件折叠），不需要手打一串随机字符。
+  /// 会话改名与单聊预警已迁到统一管理页（2026-12-14）；留在消息适配器页的是**这条通道的群**：
+  /// 群成员名字（QQ **不提供**昵称，她拿到的就是一串 openid）、按人的框架预警豁免、
+  /// 群聊场景开关（软提醒 / 硬拒绝）。成员档案来自 `GET /api/sessions` 的 `groupMembers`。
   ///
-  /// 只列**本通道**的会话（用户 ⑤）：原来看的是全量会话，于是在 OneBot 页上也能看到
-  /// 官 Bot 的联系人——而这张卡是"这条通道里的这个 sid 是谁"，跨通道就是答非所问。
-  /// 口径与「最近活动」一致：都按 `def.channel` 过一遍。
-  Widget _contactsCard(BuildContext context, _ChannelDef def) {
+  /// 只列**本通道**的群（用户 2026-10-02：官 bot 与 OneBot 是两台各自独立的手机）：
+  /// 群 sid 的第一段就带着通道名（`qq:` / `onebot:`）。
+  Widget _groupChatCard(BuildContext context, _ChannelDef def) {
     final s = IrmiaStrings.of(context);
     final scheme = Theme.of(context).colorScheme;
-    // **只列本通道的会话**：sid 里就带着通道名（`qq:` 对官 bot、`onebot:` 对协议端），
-    // 所以这张卡天然就是"这条通道里的谁是谁"——两台手机互相独立（用户 2026-10-02）。
-    final mine = sessions
-        .where((sess) => '${sess['channel']}' == def.channel)
-        .toList();
+    final groups = _groupsOf(def);
     return Container(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
       decoration: BoxDecoration(
@@ -1418,7 +1416,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
           Row(
             children: [
               Text(
-                s.chanContactsTitle,
+                s.chanGroupSceneLabel,
                 style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
@@ -1426,15 +1424,9 @@ class _ChannelsPageState extends State<ChannelsPage> {
                 ),
               ),
               const SizedBox(width: 8),
-              // **短标签 + 一行要点，长解释收进「说明」折叠**（用户 2026-10-05 定的文案规则）。
-              //
-              // 原来这里是**一整段散文**（四句、占四五行的口语说明挂在一行标题右边），
-              // 用户点名的反面样本就是它。现在这一行只说"这里能干什么"，
-              // 下面两个『说明』折叠各收一组细节：口径与边界一组、字段各归谁管一组。
-              //
-              // 事实一个字都没丢，只是换了地方——尤其是"其余能不能收到取决于官方 Bot 的
-              // 消息权限"（2026-10-04 改准的那半句）：它仍逐字在，`channels_contact_note_test`
-              // 钉着它（那是"我们侧单方面做不到一句一条不丢"的如实口径，不许再退回去）。
+              // **短标签 + 一行要点，长解释收进「说明」折叠**（用户 2026-10-05 定的文案规则）：
+              // 这一行只说"这里能干什么"，其余能不能收到取决于官方 Bot 的消息权限那半句在折叠里
+              // ——它仍逐字在，`channels_contact_note_test` 钉着它（不许再退回去）。
               Expanded(
                 child: Text(
                   s.chanContactsNote,
@@ -1452,41 +1444,29 @@ class _ChannelsPageState extends State<ChannelsPage> {
           Align(
             alignment: Alignment.centerLeft,
             child: DetailFold(
-              // 定位件：这一页有好几处「说明」折叠（通道配置也有一处），
-              // 用例要的是"会话联系人卡里这一处"——按 key 找，不按文字找。
-              key: const ValueKey('contacts-note'),
+              // 定位件：这一页有好几处「说明」折叠（通道配置也有一处），用例按 key 找。
+              key: const ValueKey('group-chat-note'),
               label: s.chanDetailsLabel,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    s.chanContactsDetail,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      height: 1.6,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
+              child: Text(
+                s.chanContactsDetail,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.6,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
             ),
           ),
           const SizedBox(height: 12),
-          if (mine.isEmpty)
-            HintLine(s.chanContactsEmpty)
-          else
-            for (final sess in mine) _contactRow(context, sess),
+          // **群成员名单**：按群分组，展开某一群才能改名/切预警豁免。
+          // 一个群都还没有时不摆空表——没有群就没有成员可改，群场景开关照旧在下面。
+          for (final group in groups)
+            _groupRow(context, group.key, group.value),
           const SizedBox(height: 10),
           // **群聊场景开关**（用户 2026-10-04 定的两种情景）：默认软提醒——框架把风险讲清楚、
-          // 判断留给她；切到硬拒绝，群聊里的本机类工具在执行期直接拒。这条**立刻生效**
-          //（与上面那张联系人表不同：那个要重启）。
+          // 判断留给她；切到硬拒绝，群聊里的本机类工具在执行期直接拒。这条**立刻生效**。
           Row(
             children: [
-              Text(
-                s.chanGroupSceneLabel,
-                style: TextStyle(fontSize: 12, color: scheme.onSurface),
-              ),
-              const SizedBox(width: 8),
               _warnChip(
                 context,
                 exempt: _groupSceneHardRefusal,
@@ -1497,151 +1477,68 @@ class _ChannelsPageState extends State<ChannelsPage> {
               ),
             ],
           ),
-          const SizedBox(height: 4),
-          Text(
-            s.chanContactsRestartNote,
-            style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
-          ),
         ],
       ),
     );
   }
 
-  Widget _contactRow(BuildContext context, Map<String, dynamic> sess) {
+  /// 本通道的群（sid → 群成员），按 sid 排序保证每次渲染次序一致。
+  List<MapEntry<String, List<Map<String, dynamic>>>> _groupsOf(
+    _ChannelDef def,
+  ) {
+    final out = <MapEntry<String, List<Map<String, dynamic>>>>[];
+    for (final entry in _groupMembers.entries) {
+      // 空名单的群不摆一行空壳：没有成员就没有可改名的人（`groupMembers` 只收见过的群）
+      if (entry.key.isEmpty ||
+          entry.value.isEmpty ||
+          _channelOfSid(entry.key) != def.channel) {
+        continue;
+      }
+      out.add(MapEntry(entry.key, entry.value));
+    }
+    out.sort((a, b) => a.key.compareTo(b.key));
+    return out;
+  }
+
+  /// 一个群：一行 sid（群名归统一管理页改名）+ 展开/收起成员，展开后是 [_memberBlock]。
+  Widget _groupRow(
+    BuildContext context,
+    String sid,
+    List<Map<String, dynamic>> members,
+  ) {
     final s = IrmiaStrings.of(context);
-    final scheme = Theme.of(context).colorScheme;
-    final sid = '${sess['sid']}';
-    final members = _groupMembers[sid] ?? const <Map<String, dynamic>>[];
-    final chat = sess['chatType'] == 'c2c' ? s.chatTypeDirect : s.chatTypeGroup;
-    final when = '${sess['lastSeenAt']}'
-        .replaceFirst('T', ' ')
-        .split('.')
-        .first;
-    // 备注（她写在别名名字后面括号里的那段口径）：**只读**，与名字分两处。
-    // 为什么不让它进那个可编辑的格子：那一格保存时写回 `config.persona.contacts`（人声明的名字），
-    // 备注长在她自己的 `MEMORIES/aliases.md` 里——把它塞进输入框，改一次名字就等于替她把口径
-    // 抄进人的表里，还会把原话挤得只剩尾巴（用户看到的就是这个形状）。
-    final note = '${sess['note'] ?? ''}'.trim();
-    final ctl = _contactCtls.putIfAbsent(
-      sid,
-      () => TextEditingController(text: '${sess['name'] ?? ''}'),
-    );
-    // 展开时成员挂在**这一行下面**（用户 2026-10-04 的口径：注册的人要挂在对应群下面）。
+    final expanded = _expandedGroups.contains(sid);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.only(bottom: 4),
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(
-                // 身份文字 + **紧挨着它右边**的预警标签；这一行用 center 交叉轴对齐，
-                // 于是标签相对那两行文字**上下居中**（用户 2026-10-04 的口径：上下居中、跟在身份右边）。
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            s.chanContactLine(chat, when),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                          Text(
-                            sid,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 10.5,
-                            ),
-                          ),
-                          // **她的备注另起一行，比 sid 还低一档**（用户 2026-10-04 报的 bug：
-                          // 备注原来混在名字里，长长的口径把那一格挤得只剩尾巴）。为什么不做成
-                          // 纯 hover 提示：这句是"她在群里怎么说话"的口径，看的人要能一眼扫到，
-                          // 而不是先猜到那儿有东西；所以常态可见，整行单行 + 省略号（行高不变），
-                          // 悬浮再给完整原话——那句话往往比一行宽。
-                          if (note.isNotEmpty)
-                            Tooltip(
-                              message: note,
-                              child: Text(
-                                s.chanContactNote(note),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  color: scheme.onSurfaceVariant.withValues(
-                                    alpha: 0.85,
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    if (chat == s.chatTypeDirect) ...[
-                      const SizedBox(width: 10),
-                      _warnChip(
-                        context,
-                        exempt: _exemptSessions.contains(sid),
-                        onTap: () => unawaited(_toggleExemptSession(sid)),
-                      ),
-                    ],
-                  ],
+                child: Text(
+                  sid,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
                 ),
               ),
-              const SizedBox(width: 12),
-              const SizedBox(width: 12),
-              SizedBox(
-                width: 200,
-                child: TextField(
-                  controller: ctl,
-                  decoration: InputDecoration(
-                    hintText: s.chanContactHint,
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                  style: const TextStyle(fontSize: 12.5),
-                ),
-              ),
-              const SizedBox(width: 6),
               _iconAction(
                 context,
-                icon: Icons.check_rounded,
-                tooltip: s.chanContactSaveTooltip,
-                onPressed: () => unawaited(_saveContact(sid)),
-              ),
-              // **展开按钮占一个恒定槽位（28）**：没有成员的会话也留着它。
-              // 用户 2026-10-04 指出的对齐问题：群聊多这一个图标，它的名字输入框就比单聊的
-              // 往左挪了一格——槽位固定之后，所有会话的输入框左边缘就都在同一条线上。
-              SizedBox(
-                width: 28,
-                child: members.isEmpty
-                    ? null
-                    : _iconAction(
-                        context,
-                        icon: _expandedGroups.contains(sid)
-                            ? Icons.expand_less_rounded
-                            : Icons.expand_more_rounded,
-                        tooltip: _expandedGroups.contains(sid)
-                            ? s.chanMembersCollapse
-                            : s.chanMembersExpand(members.length),
-                        onPressed: () => setState(() {
-                          if (!_expandedGroups.remove(sid))
-                            _expandedGroups.add(sid);
-                        }),
-                      ),
+                icon: expanded
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+                tooltip: expanded
+                    ? s.chanMembersCollapse
+                    : s.chanMembersExpand(members.length),
+                onPressed: () => setState(() {
+                  if (!_expandedGroups.remove(sid)) _expandedGroups.add(sid);
+                }),
               ),
             ],
           ),
         ),
-        if (_expandedGroups.contains(sid)) _memberBlock(context, sid, members),
+        if (expanded) _memberBlock(context, sid, members),
       ],
     );
   }
@@ -1650,7 +1547,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
   ///
   /// 一行为一条：名字在左、openid 尾巴在右，点铅笔就地变成输入框（回车即存）。
   /// 名字写进群成员档案（数据文件，不在 config 里），改完**下一轮就生效**，不用重启。
-  /// 框架预警的小标签：亮 = 已豁免（这个人/这个会话不过判定），暗 = 预警开着。
+  /// 框架预警的小标签：亮 = 已豁免（这个人不过判定），暗 = 预警开着。
   /// 做成文字标签而不是图标：状态是"开还是关"，文字比铃铛更一眼看得懂（用户嫌图标丑）。
   Widget _warnChip(
     BuildContext context, {
@@ -1800,33 +1697,6 @@ class _ChannelsPageState extends State<ChannelsPage> {
     );
   }
 
-  /// 单聊豁免开关（立刻生效：下一轮那条会话的消息就不过判定了）
-  Future<void> _toggleExemptSession(String sid) async {
-    final s = IrmiaStrings.read(context);
-    final on = !_exemptSessions.contains(sid);
-    try {
-      await widget.state.api.post('/api/commands/set-warn-exempt', {
-        'kind': 'session',
-        'sid': sid,
-        'on': on,
-      }, confirm: 'set-warn-exempt');
-      if (!mounted) return;
-      IrmiaToast.show(
-        context,
-        on ? s.chanExemptSessionOn : s.chanExemptSessionOff,
-        kind: ToastKind.success,
-      );
-      await load();
-    } catch (err) {
-      if (mounted)
-        IrmiaToast.show(
-          context,
-          s.settingsSaveFailed('$err'),
-          kind: ToastKind.error,
-        );
-    }
-  }
-
   /// 群成员豁免开关（群里只能按人豁免，没有整群那一档）
   Future<void> _toggleExemptMember(String groupSid, String openid) async {
     final s = IrmiaStrings.read(context);
@@ -1901,31 +1771,6 @@ class _ChannelsPageState extends State<ChannelsPage> {
         kind: ToastKind.success,
       );
       _editingMember = null;
-      await load();
-    } catch (err) {
-      if (mounted)
-        IrmiaToast.show(
-          context,
-          s.settingsSaveFailed('$err'),
-          kind: ToastKind.error,
-        );
-    }
-  }
-
-  Future<void> _saveContact(String sid) async {
-    final s = IrmiaStrings.read(context);
-    final name = _contactCtls[sid]?.text.trim() ?? '';
-    try {
-      await widget.state.api.post('/api/commands/set-contact', {
-        'sid': sid,
-        'name': name,
-      }, confirm: 'set-contact');
-      if (!mounted) return;
-      IrmiaToast.show(
-        context,
-        name.isEmpty ? s.chanContactCleared : s.chanContactSaved(name),
-        kind: ToastKind.success,
-      );
       await load();
     } catch (err) {
       if (mounted)
@@ -2185,6 +2030,53 @@ class _ChannelsPageState extends State<ChannelsPage> {
     );
   }
 
+  bool _groupExpanded = false;
+  static const _groupEvents = 'channels.qqOfficial.groupMemberEvents';
+  static const _groupWrites = 'channels.qqOfficial.commandWrites';
+  Map<String, dynamic>? _savedGroupConfig;
+  final _groupDraft = <String, bool>{};
+
+  Set<String> get _groupGrants {
+    final raw = _at(_savedGroupConfig, _groupWrites);
+    return raw is List ? raw.whereType<String>().toSet() : <String>{};
+  }
+
+  Widget _groupControls(AppStrings s) {
+    final grants = _groupGrants;
+    Widget option(String key, String label) {
+      final initial = key == _groupEvents
+          ? _at(_savedGroupConfig, key) == true
+          : grants.contains(key);
+      return CheckboxListTile(
+        key: ValueKey('qq-grant-$key'),
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        title: Text(label),
+        value: _groupDraft[key] ?? initial,
+        onChanged: saving ? null : (value) => setState(() {
+          if (value == initial || value == null) {
+            _groupDraft.remove(key);
+          } else {
+            _groupDraft[key] = value;
+          }
+        }),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        option(_groupEvents, s.chanGroupEvents),
+        Text(s.chanGroupHint, style: Theme.of(context).textTheme.bodySmall),
+        option('group.mute', s.chanGroupMute),
+        option('message.recall', s.chanGroupRecall),
+        option('group.review', s.chanGroupReview),
+        option('group.kick', s.chanGroupKick),
+        option('group.blacklistset', s.chanGroupBlock),
+      ],
+    );
+  }
+
   Widget _configCard(BuildContext context, _ChannelDef def) {
     final s = IrmiaStrings.of(context);
     final scheme = Theme.of(context).colorScheme;
@@ -2213,6 +2105,18 @@ class _ChannelsPageState extends State<ChannelsPage> {
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
                 ),
               ),
+              if (def.id == _qqChannelId)
+                TextButton.icon(
+                  key: const ValueKey('qq-group-controls'),
+                  style: TextButton.styleFrom(
+                    minimumSize: Size.zero,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => setState(() => _groupExpanded = !_groupExpanded),
+                  icon: Icon(_groupExpanded ? Icons.expand_less : Icons.expand_more, size: 18),
+                  label: Text(s.chanGroup),
+                ),
               _badge(s.chanNeedsRestart, IrmiaTheme.warn),
             ],
           ),
@@ -2246,6 +2150,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
             _switchRow(context, def),
           ],
           for (final secret in def.secrets) _secretRow(context, secret),
+          if (def.id == _qqChannelId && _groupExpanded) _groupControls(s),
           for (final field in def.fields) _fieldRow(context, field),
           const SizedBox(height: 14),
           Row(

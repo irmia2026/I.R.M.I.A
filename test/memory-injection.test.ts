@@ -222,7 +222,7 @@ describe('B2 注入账：索引的指纹与条数落事件，全文不落事件'
       '日期与文件名对不上 ⇒ 不算条目（那是"漂了"，要如实报错而不是给错内容）');
   });
 
-  test('episodes：**archive 不进** · 非日期名不进 · 空 episode 不进（与 facts 归档区同判据）', (t) => {
+  test('episodes：archive 与空日期 episode 不进，自定义草稿可检索', (t) => {
     const dir = tempDirSync('irmia-b2-ep2-');
     ensureMemorySeeds(dir);
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -238,8 +238,8 @@ describe('B2 注入账：索引的指纹与条数落事件，全文不落事件'
 
     const full = buildMemoryIndex(dir, { full: true }).entries;
     const ep = full.filter((e) => e.path.includes('/episodes/'));
-    assert.deepEqual(ep.map((e) => e.path), ['MEMORIES/episodes/2026-10-14.md'],
-      `只该有那一份：archive / draft.md / 空的都不进 ⇒ ${JSON.stringify(ep.map((e) => e.path))}`);
+    assert.deepEqual(ep.map((e) => e.path), ['MEMORIES/episodes/draft.md', 'MEMORIES/episodes/2026-10-14.md'],
+      `草稿和有效 episode 可检索，archive / 空日期 episode 不进 ⇒ ${JSON.stringify(ep.map((e) => e.path))}`);
   });
 
   test('episodes：**必留专档**——预算丢的是白名单尾部，episodes 一条都不许被丢', (t) => {

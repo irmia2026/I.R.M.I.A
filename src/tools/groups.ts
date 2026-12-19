@@ -11,6 +11,8 @@
  */
 
 import { MCP_NAME_PREFIX } from '../mcp/client.ts';
+import { BROWSER_GROUP_ID, BROWSER_TOOL_NAMES } from '../browser/config.ts';
+import { COMPUTER_GROUP_ID, COMPUTER_TOOL_NAMES } from '../computer/config.ts';
 
 export interface ToolGroup {
   id: string;
@@ -49,6 +51,8 @@ export function mcpGroup(server: string): ToolGroup {
 
 /** 工具名 → 分组 id（内置工具恒为 BUILTIN_GROUP_ID） */
 export function groupIdOfTool(name: string): string {
+  if ((BROWSER_TOOL_NAMES as readonly string[]).includes(name)) return BROWSER_GROUP_ID;
+  if ((COMPUTER_TOOL_NAMES as readonly string[]).includes(name)) return COMPUTER_GROUP_ID;
   const server = mcpServerOfTool(name);
   return server === null ? BUILTIN_GROUP_ID : mcpGroupId(server);
 }
@@ -61,7 +65,11 @@ export function groupsForTools(names: readonly string[]): ToolGroup[] {
   const servers: string[] = [];
   const seen = new Set<string>();
   let hasBuiltin = false;
+  let hasBrowser = false;
+  let hasComputer = false;
   for (const name of names) {
+    if ((BROWSER_TOOL_NAMES as readonly string[]).includes(name)) { hasBrowser = true; continue; }
+    if ((COMPUTER_TOOL_NAMES as readonly string[]).includes(name)) { hasComputer = true; continue; }
     const server = mcpServerOfTool(name);
     if (server === null) {
       hasBuiltin = true;
@@ -71,5 +79,8 @@ export function groupsForTools(names: readonly string[]): ToolGroup[] {
     seen.add(server);
     servers.push(server);
   }
-  return [...(hasBuiltin ? [BUILTIN_GROUP] : []), ...servers.map(mcpGroup)];
+  return [...(hasBuiltin ? [BUILTIN_GROUP] : []),
+    ...(hasBrowser ? [{ id: BROWSER_GROUP_ID, label: '浏览器操控', note: '官方拓展，按需启动独立浏览器。' }] : []),
+    ...(hasComputer ? [{ id: COMPUTER_GROUP_ID, label: '计算机操作', note: '官方拓展，按需启动本地桌面引擎。' }] : []),
+    ...servers.map(mcpGroup)];
 }

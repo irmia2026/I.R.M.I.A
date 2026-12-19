@@ -30,6 +30,8 @@ import {
   sliceChars,
   type NetDeps,
 } from '../src/tools/net.ts';
+import { BrowserSession } from '../src/browser/session.ts';
+import { createBrowserTools } from '../src/browser/tools.ts';
 import { htmlToMarkdown } from '../src/tools/html-to-md.ts';
 import {
   DEFAULT_MAX_IMAGE_BYTES,
@@ -453,7 +455,7 @@ test('抽取器抽空时回落到 htmlToText（那条 20 行老路径还在，�
   }
 });
 
-test('诊断 ①：正文为空但页面是 SPA 壳 ⇒ 说清"要 JS"并点名 obscura.browser_markdown / playwright.browser_snapshot', async () => {
+test('诊断 ①：正文为空但页面是 SPA 壳 ⇒ 说清"要 JS"并点名官方 browser_open / browser_read', async () => {
   const server = await startServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end('<html><head><title>单页应用</title></head><body><div id="root"></div>'
@@ -465,8 +467,8 @@ test('诊断 ①：正文为空但页面是 SPA 壳 ⇒ 说清"要 JS"并点名 
     const result = await get.handler({ url: server.origin }, makeCtx(await makeTempDir()));
     assert.match(result.content, /\[诊断\]/u);
     assert.match(result.content, /JavaScript/u);
-    assert.match(result.content, /`obscura` 的 `browser_markdown`/u, '下一步必须点名到真实注册名');
-    assert.match(result.content, /`playwright` 的 `browser_snapshot`/u);
+    assert.match(result.content, /`browser_open`/u, '下一步必须点名到真实注册名');
+    assert.match(result.content, /`browser_read`/u);
     assert.doesNotMatch(result.content, /浏览器工具/u, '不许再写"浏览器工具"这种模糊说法（等于把选哪件丢回给她）');
     assert.doesNotMatch(result.content, /（正文为空）/u, '不许再只回「（正文为空）」');
   } finally {
@@ -484,10 +486,10 @@ test('诊断 ②：空正文（不是 SPA）⇒ 一句人话 + 下一步，仍�
     const get = toolOf(tools, 'http_get');
     const result = await get.handler({ url: server.origin }, makeCtx(await makeTempDir()));
     assert.match(result.content, /\[诊断\] 抽取后正文为空/u);
-    assert.match(result.content, /`obscura` 的 `browser_markdown`/u);
-    assert.match(result.content, /`playwright` 的 `browser_snapshot`/u);
+    assert.match(result.content, /`browser_open`/u);
+    assert.match(result.content, /`browser_read`/u);
     assert.doesNotMatch(result.content, /浏览器工具/u);
-    assert.match(result.content, /http_download/u, '先核对原始字节这一条也要给她');
+    assert.match(result.content, /format=html/u, '先核对原始响应这一条也要给她');
     assert.doesNotMatch(result.content, /（正文为空）/u);
   } finally {
     await server.close();
@@ -506,8 +508,8 @@ test('诊断 ③：403 ⇒ 说清是站点拒绝、给出 referer/cookie 与两�
     assert.equal(result.error?.code, 'HTTP_403');
     assert.match(result.content, /\[诊断\] 站点回了 403/u);
     assert.match(result.content, /headers/u, '先给"用 headers 带 referer/cookie 再试一次"这条路');
-    assert.match(result.content, /`obscura` 的 `browser_markdown`/u);
-    assert.match(result.content, /`playwright` 的 `browser_snapshot`/u);
+    assert.match(result.content, /`browser_open`/u);
+    assert.match(result.content, /`browser_read`/u);
     assert.doesNotMatch(result.content, /浏览器工具/u);
   } finally {
     await server.close();
@@ -631,44 +633,9 @@ test('JSON / 纯文本原样返回，不做 Markdown 改写（也不压空白：
 
 // ──────────────────────────── 诊断里的工具名：必须真实存在（防名字漂） ────────────────────────────
 
-/**
- * 这一条守的是"**回执点名的工具真的存在**"。
- *
- * 为什么需要它（2026-10-23 用户核出来的）：三段 `[诊断]` 里原先写「`playwright` 的浏览器工具」——
- * 而 `playwright` 的 25 件里**没有**名叫"浏览器工具"的那一件，宿主真正该调的是 `browser_snapshot`
- * （`obscura` 那侧则是 `browser_markdown`）。文案里指一件**不存在**的工具，比不指更糟：
- * 她会照着名字去找、找不到，然后回到重试的老路——那正是这三句要治的病。
- *
- * 判据**不抄名字**（抄一份就又多一个会漂的地方）：直接读 `data/mcp-cache/<server>.json` 的
- * `tools[].name` 作为权威名字集合，然后把回执里 `[诊断]` 那一行的两件事都核一遍：
- *   ① 每个「\`<server>\` 的 \`<tool>\`」配对 ⇒ `<tool>` 必须在该 server 的名字集合里；
- *   ② 任何 `` `browser_*` `` 反引号 token ⇒ 必须在**全体**名字集合里。
- * 名字改了、或谁记错了 ⇒ 当场红。⚠ 这条用例读的是本机缓存（`data/` 不入库）：缓存缺失时
- * **红**是**前提不成立**的信号（读不到名字集合就无法核对），不是文案坏了。
- */
-test('三段诊断点名的 MCP 工具必须真实存在（拿 data/mcp-cache 的名字集合核，防名字漂）', async () => {
-  const cacheDir = join('data', 'mcp-cache');
-  const files = (await readdir(cacheDir).catch(() => [] as string[])).filter((name) => name.endsWith('.json'));
-  assert.ok(
-    files.length > 0,
-    `读不到 ${cacheDir}/*.json —— 这条用例的前提是"MCP 缓存里有真实工具名"。`
-    + '先让至少一个 MCP server 起过一次（缓存由宿主写），再跑这条；不要改成"读不到就跳过"。',
-  );
-  const namesOf = new Map<string, Set<string>>();
-  const allNames = new Set<string>();
-  for (const file of files) {
-    const doc = JSON.parse(await readFile(join(cacheDir, file), 'utf8')) as {
-      server?: string;
-      tools?: { name?: unknown }[];
-    };
-    const server = (doc.server ?? file.replace(/\.json$/u, '')).toLowerCase();
-    const names = new Set(
-      (doc.tools ?? []).map((tool) => tool.name).filter((name): name is string => typeof name === 'string'),
-    );
-    namesOf.set(server, names);
-    for (const name of names) allNames.add(name);
-  }
-
+test('三段诊断点名的官方工具必须真实存在', async () => {
+  const session = new BrowserSession(await makeTempDir());
+  const allNames = new Set(createBrowserTools(session).map(tool => tool.name));
   // 三段诊断的真身：照 ①②③ 的夹具各取一份回执，再从回执里切出 `[诊断]` 那一行
   const cases: { key: string; make: (get: ToolDefinition) => Promise<string> }[] = [
     {
@@ -721,24 +688,11 @@ test('三段诊断点名的 MCP 工具必须真实存在（拿 data/mcp-cache �
     const diagnosis = receipt.split('\n').find((line) => line.startsWith('[诊断]'));
     assert.ok(diagnosis !== undefined, `${item.key} 的回执里没有 [诊断] 那一行：${receipt}`);
 
-    // ① 「`server` 的 `tool`」配对：tool 必须在该 server 的名字集合里
-    const pairs = [...diagnosis.matchAll(/`([a-z0-9._-]+)` 的 `([a-z0-9_]+)`/gu)];
-    assert.ok(pairs.length >= 2, `${item.key} 的诊断要点名两件真实工具（obscura / playwright 各一件）：${diagnosis}`);
-    for (const [, server = '', tool = ''] of pairs) {
-      const names = namesOf.get(server.toLowerCase());
-      assert.ok(names !== undefined, `${item.key} 的诊断点名了 server "${server}"，但 data/mcp-cache 里没有它的缓存`);
-      assert.ok(
-        names.has(tool),
-        `${item.key} 的诊断点名 \`${server}\` 的 \`${tool}\`，但该 server 的 ${names.size} 件里没有这个名字`
-        + `（真名见 data/mcp-cache/${server}.json 的 tools[].name）`,
-      );
-    }
-
-    // ② 任何 `browser_*` 反引号 token 都必须是真实的 MCP 工具名
+    // Verify guidance against the real tool factory, without depending on local MCP installations.
     for (const [, token = ''] of diagnosis.matchAll(/`(browser_[a-z0-9_]+)`/gu)) {
       assert.ok(
         allNames.has(token),
-        `${item.key} 的诊断写了 \`${token}\`，但 data/mcp-cache 的全部 ${allNames.size} 个工具名里没有它`,
+        `${item.key} 的诊断写了 \`${token}\`，但已注册的全部 ${allNames.size} 个工具名里没有它`,
       );
     }
     assert.doesNotMatch(diagnosis, /浏览器工具/u, `${item.key} 的诊断不许写"浏览器工具"（模糊说法等于没指名）`);
@@ -892,6 +846,38 @@ test('vision_read 缓存命中后不再调用模型（同图同问题）', async
   assert.equal(mock.calls.length, 2, '换问题 = 换缓存键，需重新调用');
 });
 
+test('vision_read shares concurrent identical work and retains different questions for the same image', async () => {
+  const workspace = await makeTempDir();
+  const dataDir = await makeTempDir();
+  await writeFile(join(workspace, 'a.png'), Buffer.from('same-image'));
+  let generated = 0;
+  let active = 0;
+  let maxActive = 0;
+  const client: VisionModelClient = {
+    async generate() {
+      generated++;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      active--;
+      return dsText('{"peek":"p","text":"t","tags":[]}');
+    },
+  };
+  const readA = toolOf(createVisionTools({ dsClient: client, dataDir }), 'vision_read');
+  const readB = toolOf(createVisionTools({ dsClient: client, dataDir }), 'vision_read');
+  const ask = async (read: ToolDefinition, question: string) => parseJson(
+    await read.handler({ paths: ['a.png'], question }, makeCtx(workspace)),
+  );
+
+  const replies = await Promise.all([ask(readA, 'first'), ask(readB, 'first'), ask(readA, 'second')]);
+  assert.equal(generated, 2);
+  assert.equal(maxActive, 2, 'Independent questions must still run in parallel');
+  assert.equal(replies.reduce((sum, reply) => sum + Number(reply.cached), 0), 1);
+  assert.equal((await ask(readA, 'second')).cached, 1);
+  assert.equal((await ask(readB, 'first')).cached, 1);
+  assert.equal(generated, 2);
+});
+
 test('vision_read 请求形状：light 模型 + input_image + json_schema', async () => {
   const workspace = await makeTempDir();
   await writeFile(join(workspace, 'a.png'), Buffer.from('aaa'));
@@ -947,9 +933,8 @@ test('vision_read 结构化结果容错：围栏 JSON、夹杂解释、纯文本
   assert.match(String(plainItem?.['peek']), /纯文本描述/);
 
   // 回退结果也要能从缓存里取回全文
-  const query = toolOf(createVisionTools({ dsClient: mock.client, dataDir }), 'vision_query');
   const full = parseJson(
-    await query.handler({ result_id: String(plainItem?.['result_id']) }, ctx),
+    await read.handler({ action: 'query', result_id: String(plainItem?.['result_id']) }, ctx),
   );
   assert.match(String(full['text']), /没有 JSON/);
 });
@@ -1093,9 +1078,9 @@ test('vision_read 的 inline：没开图片直通时如实报不可用，不写�
   assert.equal(emitted.length, 0, '写了也不会被渲染层注入——那种"假成功"会让她以为她看过了');
 });
 
-// ──────────────────────────── vision_query ────────────────────────────
+// ──────────────────────── vision_read(action:query) ────────────────────────
 
-test('vision_query 支持关键词 AND、文件名、recent、分页与全文取回', async () => {
+test('vision_read(action:query) 支持关键词 AND、文件名、recent、分页与全文取回', async () => {
   const workspace = await makeTempDir();
   const dataDir = await makeTempDir();
   await writeFile(join(workspace, 'cat.png'), Buffer.from('cat-bytes'));
@@ -1121,50 +1106,50 @@ test('vision_query 支持关键词 AND、文件名、recent、分页与全文取
     clock: () => new Date(clockTimes[Math.min(tick++, clockTimes.length - 1)] ?? '2026-09-30T12:00:00.000Z'),
   });
   const read = toolOf(tools, 'vision_read');
-  const query = toolOf(tools, 'vision_query');
+  const query = toolOf(tools, 'vision_read');
   const ctx = makeCtx(workspace);
 
   await read.handler({ paths: ['cat.png', 'invoice.jpg', 'dog.png'] }, ctx);
   assert.equal(mock.calls.length, 3);
 
-  const both = parseJson(await query.handler({ query: '猫 室内' }, ctx));
+  const both = parseJson(await query.handler({ action: 'query', query: '猫 室内' }, ctx));
   assert.equal(both['total'], 1);
   assert.deepEqual((both['items'] as Record<string, unknown>[])[0]?.['tags'], ['猫', '室内']);
 
-  const excluded = parseJson(await query.handler({ query: '猫 户外' }, ctx));
+  const excluded = parseJson(await query.handler({ action: 'query', query: '猫 户外' }, ctx));
   assert.equal(excluded['total'], 0, '空格式匹配：并非全部关键词命中就应排除');
 
-  const byName = parseJson(await query.handler({ filename: 'invoice' }, ctx));
+  const byName = parseJson(await query.handler({ action: 'query', filename: 'invoice' }, ctx));
   assert.equal(byName['total'], 1);
   assert.match(String((byName['items'] as Record<string, unknown>[])[0]?.['filename']), /invoice\.jpg/);
 
-  const recent = parseJson(await query.handler({ recent: 2 }, ctx));
+  const recent = parseJson(await query.handler({ action: 'query', recent: 2 }, ctx));
   assert.equal(recent['total'], 2);
   // 读入顺序按文件名升序（cat 10:00 → dog 11:00 → invoice 12:00），最近的是 invoice
   assert.equal((recent['items'] as Record<string, unknown>[])[0]?.['peek'], '一张发票照片', 'recent 按读入时间倒序');
 
-  const page1 = parseJson(await query.handler({ limit: 2, offset: 0 }, ctx));
-  const page2 = parseJson(await query.handler({ limit: 2, offset: 2 }, ctx));
+  const page1 = parseJson(await query.handler({ action: 'query', limit: 2, offset: 0 }, ctx));
+  const page2 = parseJson(await query.handler({ action: 'query', limit: 2, offset: 2 }, ctx));
   assert.equal((page1['items'] as unknown[]).length, 2);
   assert.equal((page2['items'] as unknown[]).length, 1);
   assert.equal(page2['total'], 3);
 
   const firstId = String((page1['items'] as Record<string, unknown>[])[0]?.['result_id']);
-  const full = parseJson(await query.handler({ result_id: firstId }, ctx));
+  const full = parseJson(await query.handler({ action: 'query', result_id: firstId }, ctx));
   assert.equal(full['result_id'], firstId);
   assert.match(String(full['text']), /发票/);
   assert.equal(full['question'] !== undefined, true);
 
-  const missingId = await query.handler({ result_id: 'deadbeef-cafe' }, ctx);
+  const missingId = await query.handler({ action: 'query', result_id: 'deadbeef-cafe' }, ctx);
   assert.equal(missingId.error?.code, 'E_NOT_FOUND');
 });
 
-test('vision_query 在缓存目录缺失时返回空列表而不是报错', async () => {
+test('vision_read(action:query) 在缓存目录缺失时返回空列表而不是报错', async () => {
   const dataDir = await makeTempDir();
   const workspace = await makeTempDir();
   const mock = makeMockModel(() => dsText('{}'));
-  const query = toolOf(createVisionTools({ dsClient: mock.client, dataDir }), 'vision_query');
-  const result = await query.handler({}, makeCtx(workspace));
+  const query = toolOf(createVisionTools({ dsClient: mock.client, dataDir }), 'vision_read');
+  const result = await query.handler({ action: 'query' }, makeCtx(workspace));
   assert.equal(result.isError, undefined);
   const parsed = parseJson(result);
   assert.equal(parsed['total'], 0);

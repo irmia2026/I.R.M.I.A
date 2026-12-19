@@ -712,7 +712,7 @@ function composeHint(hits: readonly BudgetLayerStatus[]): string {
   const head = hits[0];
   if (head === undefined) return '';
   const detail = hits.map((st) => `${LAYER_LABEL[st.layer]} ${st.used}/${st.limit}`).join('、');
-  return `${HINT_TEXT[head.layer]}。（预算：${detail}）`;
+  return `[预算提示] ${HINT_TEXT[head.layer]}。（预算：${detail}）`;
 }
 
 function pickLimit(raw: unknown, fallback: number): number {

@@ -48,6 +48,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import '../desktop_paths.dart';
 
 import 'package:flutter/foundation.dart';
 
@@ -67,10 +68,10 @@ String? stringsOverrideFileOverride;
 /// 覆盖文件所在目录：`%APPDATA%\Irmia`（读不到 `%APPDATA%` 时落到系统临时目录）。
 String stringsOverrideDir() {
   final override = stringsOverrideFileOverride;
-  if (override != null && override.isNotEmpty)
+  if (override != null && override.isNotEmpty) {
     return File(override).parent.path;
-  final appData = Platform.environment['APPDATA'] ?? Directory.systemTemp.path;
-  return '$appData${Platform.pathSeparator}Irmia';
+  }
+  return guiConfigDirectory(Platform.environment);
 }
 
 /// 覆盖文件的完整路径（设置页显示的那一行就是它）
@@ -378,6 +379,7 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'navPersona': s.navPersona,
   'navSchedule': s.navSchedule,
   'navMemory': s.navMemory,
+  'memorySubtitle': s.memorySubtitle,
   'navLogs': s.navLogs,
   'navMore': s.navMore,
   'overviewConfigGuide': s.overviewConfigGuide,
@@ -389,6 +391,7 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'trayShow': s.trayShow,
   'trayHide': s.trayHide,
   'trayRestart': s.trayRestart,
+  'restartBackend': s.restartBackend,
   'trayQuitUi': s.trayQuitUi,
   'trayQuitAll': s.trayQuitAll,
   'quitAllConfirmTitle': s.quitAllConfirmTitle,
@@ -473,6 +476,7 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'onboardingProbeNoModels': s.onboardingProbeNoModels,
   'onboardingProbeNoKey': s.onboardingProbeNoKey,
   'chatTitle': s.chatTitle,
+  'chatTabLocal': s.chatTabLocal,
   'chatSubtitle': s.chatSubtitle,
   'composerHint': s.composerHint,
   'jumpToLatest': s.jumpToLatest,
@@ -727,6 +731,19 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'settingsUnknown': s.settingsUnknown,
   'settingsRestartRequired': s.settingsRestartRequired,
   'settingsProtocolTitle': s.settingsProtocolTitle,
+  'manageBindBook': s.manageBindBook,
+  'manageBindBookHint': s.manageBindBookHint,
+  'manageBindBookPick': s.manageBindBookPick,
+  'manageBindBookNone': s.manageBindBookNone,
+  'bridgeNote': s.bridgeNote,
+  'bridgeDir': s.bridgeDir,
+  'bridgeScan': s.bridgeScan,
+  'bridgeEmpty': s.bridgeEmpty,
+  'bridgeBind': s.bridgeBind,
+  'bridgeRemove': s.bridgeRemove,
+  'bridgeUnbind': s.bridgeUnbind,
+  'bridgeOnline': s.bridgeOnline,
+  'bridgeOffline': s.bridgeOffline,
   'settingsProtocolNote': s.settingsProtocolNote,
   'settingsProtocolErrorHint': s.settingsProtocolErrorHint,
   'settingsProtocolLoading': s.settingsProtocolLoading,
@@ -739,6 +756,7 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'settingsSaveDir': s.settingsSaveDir,
   'settingsInstallDirNote': s.settingsInstallDirNote,
   'settingsOneClickInstall': s.settingsOneClickInstall,
+  'settingsManualProtocolInstall': s.settingsManualProtocolInstall,
   'settingsOneClickInstallNote': s.settingsOneClickInstallNote,
   'settingsOneClickPrerequisite': s.settingsOneClickPrerequisite,
   'settingsInstallRunningNote': s.settingsInstallRunningNote,
@@ -1030,6 +1048,14 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'chanContactCleared': s.chanContactCleared,
   'chanConfigTitle': s.chanConfigTitle,
   'chanNeedsRestart': s.chanNeedsRestart,
+  'chanGroup': s.chanGroup,
+  'chanGroupHint': s.chanGroupHint,
+  'chanGroupEvents': s.chanGroupEvents,
+  'chanGroupMute': s.chanGroupMute,
+  'chanGroupKick': s.chanGroupKick,
+  'chanGroupRecall': s.chanGroupRecall,
+  'chanGroupReview': s.chanGroupReview,
+  'chanGroupBlock': s.chanGroupBlock,
   'chanConfigNote': s.chanConfigNote,
   'chanConfigDetail': s.chanConfigDetail,
   'chanTestAlert': s.chanTestAlert,
@@ -1153,6 +1179,53 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'extSectionSkills': s.extSectionSkills,
   'extSectionSkillsBlurb': s.extSectionSkillsBlurb,
   'extSectionMcpBlurb': s.extSectionMcpBlurb,
+  'extOfficialTitle': s.extOfficialTitle,
+  'memoryHistory': s.memoryHistory,
+  'memoryHistoryEmpty': s.memoryHistoryEmpty,
+  'memoryHistoryReadOnly': s.memoryHistoryReadOnly,
+  'memoryListIncomplete': s.memoryListIncomplete,
+  'memoryNotesBlurb': s.memoryNotesBlurb,
+  'memorySearchHint': s.memorySearchHint,
+  'memorySearchArchive': s.memorySearchArchive,
+  'memorySearchEmpty': s.memorySearchEmpty,
+  'memoryFacts': s.memoryFacts,
+  'memoryNotes': s.memoryNotes,
+  'memoryDiary': s.memoryDiary,
+  'memoryEpisodes': s.memoryEpisodes,
+  'memoryArchive': s.memoryArchive,
+  'memorySelectFile': s.memorySelectFile,
+  'memoryOpenFile': s.memoryOpenFile,
+  'memoryBack': s.memoryBack,
+  'extOfficialBlurb': s.extOfficialBlurb,
+  'extBrowserTitle': s.extBrowserTitle,
+  'extBrowserBlurb': s.extBrowserBlurb,
+  'extBrowserIsolation': s.extBrowserIsolation,
+  'extBrowserOff': s.extBrowserOff,
+  'extBrowserReady': s.extBrowserReady,
+  'extBrowserRunning': s.extBrowserRunning,
+  'extBrowserMissing': s.extBrowserMissing,
+  'extBrowserPath': s.extBrowserPath,
+  'extBrowserPathHint': s.extBrowserPathHint,
+  'extBrowserHeadless': s.extBrowserHeadless,
+  'extBrowserHeadlessHint': s.extBrowserHeadlessHint,
+  'extBrowserIdle': s.extBrowserIdle,
+  'extComputerTitle': s.extComputerTitle,
+  'extComputerBlurb': s.extComputerBlurb,
+  'extComputerLifecycle': s.extComputerLifecycle,
+  'extComputerUnsupported': s.extComputerUnsupported,
+  'extComputerExperimental': s.extComputerExperimental,
+  'extComputerPaused': s.extComputerPaused,
+  'extComputerPause': s.extComputerPause,
+  'extComputerResume': s.extComputerResume,
+  'extComputerClose': s.extComputerClose,
+  'extComputerAdvanced': s.extComputerAdvanced,
+  'extComputerPythonPath': s.extComputerPythonPath,
+  'extComputerPythonHint': s.extComputerPythonHint,
+  'extComputerImageSize': s.extComputerImageSize,
+  'extComputerSettle': s.extComputerSettle,
+  'extBrowserClose': s.extBrowserClose,
+  'extBrowserAdvanced': s.extBrowserAdvanced,
+  'extBrowserSave': s.extBrowserSave,
   'extSectionTools': s.extSectionTools,
   'extSectionToolsBlurb': s.extSectionToolsBlurb,
   'extSectionHooksBlurb': s.extSectionHooksBlurb,
@@ -1519,6 +1592,7 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'intimacyFooterSync': s.intimacyFooterSync,
   // 日志页：事件类型标签（无参、可覆盖）
   'logsTypeAffectAppraised': s.logsTypeAffectAppraised,
+  'logsTurnDeferred': s.logsTurnDeferred,
   'logsTypeStickerSent': s.logsTypeStickerSent,
   'logsTypeStickerSkipped': s.logsTypeStickerSkipped,
   'logsTypeStickerHarvested': s.logsTypeStickerHarvested,
@@ -1572,6 +1646,69 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'stickerConfidence': s.stickerConfidence,
   // 子代理（P3.3）：静态标签可改；带参句子在 OverriddenStrings 里原样委托。
   'navSubagents': s.navSubagents,
+  'externalSaved': s.externalSaved,
+  'externalBlockThisConversation': s.externalBlockThisConversation,
+  'externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained': s.externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained,
+  'externalBlock': s.externalBlock,
+  'navExternalConversations': s.navExternalConversations,
+  'externalBrowseAndManageConversationsFromConnectedAdapters': s.externalBrowseAndManageConversationsFromConnectedAdapters,
+  'externalSearchConversations': s.externalSearchConversations,
+  'externalBlocked': s.externalBlocked,
+  'externalSelectAConversationToViewItsHistory': s.externalSelectAConversationToViewItsHistory,
+  'externalNoConversations': s.externalNoConversations,
+  'externalAccount': s.externalAccount,
+  'externalPeerId': s.externalPeerId,
+  'externalBotId': s.externalBotId,
+  'externalIdUnknown': s.externalIdUnknown,
+  'externalBack': s.externalBack,
+  'externalConversationSettings': s.externalConversationSettings,
+  'externalBlockConversation': s.externalBlockConversation,
+  'externalUnblock': s.externalUnblock,
+  'externalNoMessagesRecorded': s.externalNoMessagesRecorded,
+  'externalEarlierMessages': s.externalEarlierMessages,
+  'externalOnlyMessagesReceivedByThisBotAreShown': s.externalOnlyMessagesReceivedByThisBotAreShown,
+  'externalAttachment': s.externalAttachment,
+  'externalImageUnavailable': s.externalImageUnavailable,
+  'externalDeliveryFailed': s.externalDeliveryFailed,
+  'externalRepliesAndContact': s.externalRepliesAndContact,
+  'externalReplyMode': s.externalReplyMode,
+  'externalNormalReplies': s.externalNormalReplies,
+  'externalMentionsOnly': s.externalMentionsOnly,
+  'externalRecordOnly': s.externalRecordOnly,
+  'externalProactiveContact': s.externalProactiveContact,
+  'externalAllow': s.externalAllow,
+  'externalDisallow': s.externalDisallow,
+  'externalRelationshipContext': s.externalRelationshipContext,
+  'externalOff': s.externalOff,
+  'externalSaveConversationSettings': s.externalSaveConversationSettings,
+  'externalRelationshipNotes': s.externalRelationshipNotes,
+  'externalRelationshipSources': s.externalRelationshipSources,
+  'externalAgreements': s.externalAgreements,
+  'externalGroupAgreements': s.externalGroupAgreements,
+  'externalLongTermObservations': s.externalLongTermObservations,
+  'externalSaveRelationshipNotes': s.externalSaveRelationshipNotes,
+  'externalIdentity': s.externalIdentity,
+  'externalLinkPerson': s.externalLinkPerson,
+  'externalNewPerson': s.externalNewPerson,
+  'externalPersonName': s.externalPersonName,
+  'externalPermissionsForThisAccount': s.externalPermissionsForThisAccount,
+  'externalContact': s.externalContact,
+  'externalTrustedContact': s.externalTrustedContact,
+  'externalOwnerAccess': s.externalOwnerAccess,
+  'externalConfirmLink': s.externalConfirmLink,
+  'externalUnlink': s.externalUnlink,
+  'externalChangeHistory': s.externalChangeHistory,
+  'externalInherit': s.externalInherit,
+  'externalGrantOwnerAccess': s.externalGrantOwnerAccess,
+  'externalThisAccountCanActAsTheOwnerInThisPrivateConversation': s.externalThisAccountCanActAsTheOwnerInThisPrivateConversation,
+  'externalGrantAccess': s.externalGrantAccess,
+  'externalRelationshipContextIncluded': s.externalRelationshipContextIncluded,
+  'externalIdentityUnlinked': s.externalIdentityUnlinked,
+  'externalIdentityAndPermissionsConfirmed': s.externalIdentityAndPermissionsConfirmed,
+  'externalConversationSettingsUpdated': s.externalConversationSettingsUpdated,
+  'externalRelationshipNotesReviewed': s.externalRelationshipNotesReviewed,
+  'externalRelationshipNotesUpdated': s.externalRelationshipNotesUpdated,
+  'externalQqOfficialBot': s.externalQqOfficialBot,
   'subagentsEyebrow': s.subagentsEyebrow,
   'subagentsHeading': s.subagentsHeading,
   'subagentsTagline': s.subagentsTagline,
@@ -1613,6 +1750,45 @@ Map<String, String> stringsAsMap(AppStrings s) => <String, String>{
   'subagentsProfileMissing': s.subagentsProfileMissing,
   'subagentsProfileCollapse': s.subagentsProfileCollapse,
   'subagentsProfileVerify': s.subagentsProfileVerify,
+  // 外部会话统一管理页（2026-12-14）：只有无参 getter 进这张表；
+  // 带读数/原因的 manageSelected / manageBatchDone / manageRelAgreements 等是方法，
+  // 语序由实现决定，原样委托给 base（见 OverriddenStrings 文件尾）。
+  'navExternalManage': s.navExternalManage,
+  'manageSubtitle': s.manageSubtitle,
+  'manageEntryHint': s.manageEntryHint,
+  'manageRelationshipEntryHint': s.manageRelationshipEntryHint,
+  'manageTabSessions': s.manageTabSessions,
+  'manageTabRelationships': s.manageTabRelationships,
+  'manageSearchSessions': s.manageSearchSessions,
+  'manageSearchRelationships': s.manageSearchRelationships,
+  'manageWarnOn': s.manageWarnOn,
+  'manageWarnOff': s.manageWarnOff,
+  'manageBlock': s.manageBlock,
+  'manageDelete': s.manageDelete,
+  'manageSetIdentity': s.manageSetIdentity,
+  'manageWarnExempt': s.manageWarnExempt,
+  'manageWarnStateOn': s.manageWarnStateOn,
+  'manageWarnStateOff': s.manageWarnStateOff,
+  'manageSessionColumn': s.manageSessionColumn,
+  'manageNotebookColumn': s.manageNotebookColumn,
+  'manageWarnSessionOnly': s.manageWarnSessionOnly,
+  'manageRename': s.manageRename,
+  'manageRowMenu': s.manageRowMenu,
+  'manageUnread': s.manageUnread,
+  'manageUnnamed': s.manageUnnamed,
+  'manageRoleOwner': s.manageRoleOwner,
+  'manageRoleTrusted': s.manageRoleTrusted,
+  'manageRoleContact': s.manageRoleContact,
+  'manageNoMatch': s.manageNoMatch,
+  'manageNameLabel': s.manageNameLabel,
+  'manageDeleteTitle': s.manageDeleteTitle,
+  'manageDeleteBody': s.manageDeleteBody,
+  'manageIdentityRole': s.manageIdentityRole,
+  'manageRelEmpty': s.manageRelEmpty,
+  'manageRelKindPerson': s.manageRelKindPerson,
+  'manageRelKindConversation': s.manageRelKindConversation,
+  'manageRelEditTitle': s.manageRelEditTitle,
+  'manageRelUnbound': s.manageRelUnbound,
 };
 
 /// 可覆盖的键（懒加载一次：= [AppStrings] 的全部无参 getter）
@@ -1836,6 +2012,8 @@ class OverriddenStrings extends AppStrings {
   @override
   String get navMemory => overrides['navMemory'] ?? base.navMemory;
   @override
+  String get memorySubtitle => overrides['memorySubtitle'] ?? base.memorySubtitle;
+  @override
   String get navLogs => overrides['navLogs'] ?? base.navLogs;
   @override
   String get navMore => overrides['navMore'] ?? base.navMore;
@@ -1863,6 +2041,8 @@ class OverriddenStrings extends AppStrings {
   String get trayHide => overrides['trayHide'] ?? base.trayHide;
   @override
   String get trayRestart => overrides['trayRestart'] ?? base.trayRestart;
+  @override
+  String get restartBackend => overrides['restartBackend'] ?? base.restartBackend;
   @override
   String get trayQuitUi => overrides['trayQuitUi'] ?? base.trayQuitUi;
   @override
@@ -2074,6 +2254,8 @@ class OverriddenStrings extends AppStrings {
       overrides['onboardingRestartLater'] ?? base.onboardingRestartLater;
   @override
   String get chatTitle => overrides['chatTitle'] ?? base.chatTitle;
+  @override
+  String get chatTabLocal => overrides['chatTabLocal'] ?? base.chatTabLocal;
   @override
   String get chatSubtitle => overrides['chatSubtitle'] ?? base.chatSubtitle;
   @override
@@ -2847,6 +3029,24 @@ class OverriddenStrings extends AppStrings {
   String get settingsProtocolTitle =>
       overrides['settingsProtocolTitle'] ?? base.settingsProtocolTitle;
   @override
+  String get bridgeNote => overrides['bridgeNote'] ?? base.bridgeNote;
+  @override
+  String get bridgeDir => overrides['bridgeDir'] ?? base.bridgeDir;
+  @override
+  String get bridgeScan => overrides['bridgeScan'] ?? base.bridgeScan;
+  @override
+  String get bridgeEmpty => overrides['bridgeEmpty'] ?? base.bridgeEmpty;
+  @override
+  String get bridgeBind => overrides['bridgeBind'] ?? base.bridgeBind;
+  @override
+  String get bridgeRemove => overrides['bridgeRemove'] ?? base.bridgeRemove;
+  @override
+  String get bridgeUnbind => overrides['bridgeUnbind'] ?? base.bridgeUnbind;
+  @override
+  String get bridgeOnline => overrides['bridgeOnline'] ?? base.bridgeOnline;
+  @override
+  String get bridgeOffline => overrides['bridgeOffline'] ?? base.bridgeOffline;
+  @override
   String get settingsProtocolNote =>
       overrides['settingsProtocolNote'] ?? base.settingsProtocolNote;
   @override
@@ -2883,6 +3083,9 @@ class OverriddenStrings extends AppStrings {
   @override
   String get settingsOneClickInstall =>
       overrides['settingsOneClickInstall'] ?? base.settingsOneClickInstall;
+  @override
+  String get settingsManualProtocolInstall =>
+      overrides['settingsManualProtocolInstall'] ?? base.settingsManualProtocolInstall;
   @override
   String get settingsOneClickInstallNote =>
       overrides['settingsOneClickInstallNote'] ??
@@ -4303,6 +4506,22 @@ class OverriddenStrings extends AppStrings {
   String get chanNeedsRestart =>
       overrides['chanNeedsRestart'] ?? base.chanNeedsRestart;
   @override
+  String get chanGroup => overrides['chanGroup'] ?? base.chanGroup;
+  @override
+  String get chanGroupHint => overrides['chanGroupHint'] ?? base.chanGroupHint;
+  @override
+  String get chanGroupEvents => overrides['chanGroupEvents'] ?? base.chanGroupEvents;
+  @override
+  String get chanGroupMute => overrides['chanGroupMute'] ?? base.chanGroupMute;
+  @override
+  String get chanGroupKick => overrides['chanGroupKick'] ?? base.chanGroupKick;
+  @override
+  String get chanGroupRecall => overrides['chanGroupRecall'] ?? base.chanGroupRecall;
+  @override
+  String get chanGroupReview => overrides['chanGroupReview'] ?? base.chanGroupReview;
+  @override
+  String get chanGroupBlock => overrides['chanGroupBlock'] ?? base.chanGroupBlock;
+  @override
   String get chanConfigNote =>
       overrides['chanConfigNote'] ?? base.chanConfigNote;
   @override
@@ -4724,6 +4943,114 @@ class OverriddenStrings extends AppStrings {
   @override
   String get extSectionMcpBlurb =>
       overrides['extSectionMcpBlurb'] ?? base.extSectionMcpBlurb;
+  @override
+  String get extOfficialTitle => overrides['extOfficialTitle'] ?? base.extOfficialTitle;
+  @override
+  String get memoryHistory => overrides['memoryHistory'] ?? base.memoryHistory;
+  @override
+  String get memoryHistoryEmpty => overrides['memoryHistoryEmpty'] ?? base.memoryHistoryEmpty;
+  @override
+  String get memoryHistoryReadOnly => overrides['memoryHistoryReadOnly'] ?? base.memoryHistoryReadOnly;
+  @override
+  String get memoryListIncomplete => overrides['memoryListIncomplete'] ?? base.memoryListIncomplete;
+  @override
+  String get memoryNotesBlurb => overrides['memoryNotesBlurb'] ?? base.memoryNotesBlurb;
+
+  @override
+  String get memorySearchHint => overrides['memorySearchHint'] ?? base.memorySearchHint;
+
+  @override
+  String get memorySearchArchive => overrides['memorySearchArchive'] ?? base.memorySearchArchive;
+
+  @override
+  String get memorySearchEmpty => overrides['memorySearchEmpty'] ?? base.memorySearchEmpty;
+
+  @override
+  String get memoryFacts => overrides['memoryFacts'] ?? base.memoryFacts;
+
+  @override
+  String get memoryNotes => overrides['memoryNotes'] ?? base.memoryNotes;
+
+  @override
+  String get memoryDiary => overrides['memoryDiary'] ?? base.memoryDiary;
+
+  @override
+  String get memoryEpisodes => overrides['memoryEpisodes'] ?? base.memoryEpisodes;
+
+  @override
+  String get memoryArchive => overrides['memoryArchive'] ?? base.memoryArchive;
+
+  @override
+  String get memorySelectFile => overrides['memorySelectFile'] ?? base.memorySelectFile;
+
+  @override
+  String get memoryOpenFile => overrides['memoryOpenFile'] ?? base.memoryOpenFile;
+
+  @override
+  String get memoryBack => overrides['memoryBack'] ?? base.memoryBack;
+  @override
+  String get extOfficialBlurb => overrides['extOfficialBlurb'] ?? base.extOfficialBlurb;
+  @override
+  String get extBrowserTitle => overrides['extBrowserTitle'] ?? base.extBrowserTitle;
+  @override
+  String get extBrowserBlurb => overrides['extBrowserBlurb'] ?? base.extBrowserBlurb;
+  @override
+  String get extBrowserIsolation => overrides['extBrowserIsolation'] ?? base.extBrowserIsolation;
+  @override
+  String get extBrowserOff => overrides['extBrowserOff'] ?? base.extBrowserOff;
+  @override
+  String get extBrowserReady => overrides['extBrowserReady'] ?? base.extBrowserReady;
+  @override
+  String get extBrowserRunning => overrides['extBrowserRunning'] ?? base.extBrowserRunning;
+  @override
+  String get extBrowserMissing => overrides['extBrowserMissing'] ?? base.extBrowserMissing;
+  @override
+  String get extBrowserPath => overrides['extBrowserPath'] ?? base.extBrowserPath;
+  @override
+  String get extBrowserPathHint => overrides['extBrowserPathHint'] ?? base.extBrowserPathHint;
+  @override
+  String get extBrowserHeadless => overrides['extBrowserHeadless'] ?? base.extBrowserHeadless;
+  @override
+  String get extBrowserHeadlessHint => overrides['extBrowserHeadlessHint'] ?? base.extBrowserHeadlessHint;
+  @override
+  String get extBrowserIdle => overrides['extBrowserIdle'] ?? base.extBrowserIdle;
+  @override
+  String get extComputerTitle => overrides['extComputerTitle'] ?? base.extComputerTitle;
+  @override
+  String get extComputerBlurb => overrides['extComputerBlurb'] ?? base.extComputerBlurb;
+  @override
+  String get extComputerLifecycle => overrides['extComputerLifecycle'] ?? base.extComputerLifecycle;
+  @override
+  String get extComputerUnsupported => overrides['extComputerUnsupported'] ?? base.extComputerUnsupported;
+  @override
+  String get extComputerExperimental => overrides['extComputerExperimental'] ?? base.extComputerExperimental;
+  @override
+  String get extComputerPaused => overrides['extComputerPaused'] ?? base.extComputerPaused;
+  @override
+  String get extComputerPause => overrides['extComputerPause'] ?? base.extComputerPause;
+  @override
+  String get extComputerResume => overrides['extComputerResume'] ?? base.extComputerResume;
+  @override
+  String get extComputerClose => overrides['extComputerClose'] ?? base.extComputerClose;
+  @override
+  String get extComputerAdvanced => overrides['extComputerAdvanced'] ?? base.extComputerAdvanced;
+  @override
+  String extOfficialToolPurpose(String name) => base.extOfficialToolPurpose(name);
+  @override
+  String get extComputerPythonPath => overrides['extComputerPythonPath'] ?? base.extComputerPythonPath;
+  @override
+  String get extComputerPythonHint => overrides['extComputerPythonHint'] ?? base.extComputerPythonHint;
+  @override
+  String get extComputerImageSize => overrides['extComputerImageSize'] ?? base.extComputerImageSize;
+  @override
+  String get extComputerSettle => overrides['extComputerSettle'] ?? base.extComputerSettle;
+  @override
+  String get extBrowserClose => overrides['extBrowserClose'] ?? base.extBrowserClose;
+  @override
+  String get extBrowserAdvanced => overrides['extBrowserAdvanced'] ?? base.extBrowserAdvanced;
+  @override
+  String get extBrowserSave => overrides['extBrowserSave'] ?? base.extBrowserSave;
+
   @override
   String get extSectionTools =>
       overrides['extSectionTools'] ?? base.extSectionTools;
@@ -5332,6 +5659,8 @@ class OverriddenStrings extends AppStrings {
       base.extStatMcp(servers, running);
   @override
   String extStatTools(int on, int total) => base.extStatTools(on, total);
+  @override
+  String extStatOfficial(int on, int total) => base.extStatOfficial(on, total);
   @override
   String extStatHooks(int total, String suffix) =>
       base.extStatHooks(total, suffix);
@@ -5996,6 +6325,8 @@ class OverriddenStrings extends AppStrings {
   String get logsTypeAffectAppraised =>
       overrides['logsTypeAffectAppraised'] ?? base.logsTypeAffectAppraised;
   @override
+  String get logsTurnDeferred => overrides['logsTurnDeferred'] ?? base.logsTurnDeferred;
+  @override
   String get logsTypeStickerSent =>
       overrides['logsTypeStickerSent'] ?? base.logsTypeStickerSent;
   @override
@@ -6198,6 +6529,133 @@ class OverriddenStrings extends AppStrings {
   @override
   String get navSubagents => overrides['navSubagents'] ?? base.navSubagents;
   @override
+  String get externalSaved => overrides['externalSaved'] ?? base.externalSaved;
+  @override
+  String get externalBlockThisConversation => overrides['externalBlockThisConversation'] ?? base.externalBlockThisConversation;
+  @override
+  String get externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained => overrides['externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained'] ?? base.externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained;
+  @override
+  String get externalBlock => overrides['externalBlock'] ?? base.externalBlock;
+  @override
+  String get navExternalConversations => overrides['navExternalConversations'] ?? base.navExternalConversations;
+  @override
+  String get externalBrowseAndManageConversationsFromConnectedAdapters => overrides['externalBrowseAndManageConversationsFromConnectedAdapters'] ?? base.externalBrowseAndManageConversationsFromConnectedAdapters;
+  @override
+  String get externalSearchConversations => overrides['externalSearchConversations'] ?? base.externalSearchConversations;
+  @override
+  String get externalBlocked => overrides['externalBlocked'] ?? base.externalBlocked;
+  @override
+  String get externalSelectAConversationToViewItsHistory => overrides['externalSelectAConversationToViewItsHistory'] ?? base.externalSelectAConversationToViewItsHistory;
+  @override
+  String get externalNoConversations => overrides['externalNoConversations'] ?? base.externalNoConversations;
+  @override
+  String get externalAccount => overrides['externalAccount'] ?? base.externalAccount;
+  @override
+  String get externalPeerId => overrides['externalPeerId'] ?? base.externalPeerId;
+  @override
+  String get externalBotId => overrides['externalBotId'] ?? base.externalBotId;
+  @override
+  String get externalIdUnknown => overrides['externalIdUnknown'] ?? base.externalIdUnknown;
+  @override
+  String get externalBack => overrides['externalBack'] ?? base.externalBack;
+  @override
+  String get externalConversationSettings => overrides['externalConversationSettings'] ?? base.externalConversationSettings;
+  @override
+  String get externalBlockConversation => overrides['externalBlockConversation'] ?? base.externalBlockConversation;
+  @override
+  String get externalUnblock => overrides['externalUnblock'] ?? base.externalUnblock;
+  @override
+  String get externalNoMessagesRecorded => overrides['externalNoMessagesRecorded'] ?? base.externalNoMessagesRecorded;
+  @override
+  String get externalEarlierMessages => overrides['externalEarlierMessages'] ?? base.externalEarlierMessages;
+  @override
+  String get externalOnlyMessagesReceivedByThisBotAreShown => overrides['externalOnlyMessagesReceivedByThisBotAreShown'] ?? base.externalOnlyMessagesReceivedByThisBotAreShown;
+  @override
+  String get externalAttachment => overrides['externalAttachment'] ?? base.externalAttachment;
+
+  @override
+  String get externalImageUnavailable => overrides['externalImageUnavailable'] ?? base.externalImageUnavailable;
+  @override
+  String get externalDeliveryFailed => overrides['externalDeliveryFailed'] ?? base.externalDeliveryFailed;
+  @override
+  String get externalRepliesAndContact => overrides['externalRepliesAndContact'] ?? base.externalRepliesAndContact;
+  @override
+  String get externalReplyMode => overrides['externalReplyMode'] ?? base.externalReplyMode;
+  @override
+  String get externalNormalReplies => overrides['externalNormalReplies'] ?? base.externalNormalReplies;
+  @override
+  String get externalMentionsOnly => overrides['externalMentionsOnly'] ?? base.externalMentionsOnly;
+  @override
+  String get externalRecordOnly => overrides['externalRecordOnly'] ?? base.externalRecordOnly;
+  @override
+  String get externalProactiveContact => overrides['externalProactiveContact'] ?? base.externalProactiveContact;
+  @override
+  String get externalAllow => overrides['externalAllow'] ?? base.externalAllow;
+  @override
+  String get externalDisallow => overrides['externalDisallow'] ?? base.externalDisallow;
+  @override
+  String get externalRelationshipContext => overrides['externalRelationshipContext'] ?? base.externalRelationshipContext;
+  @override
+  String get externalOff => overrides['externalOff'] ?? base.externalOff;
+  @override
+  String get externalSaveConversationSettings => overrides['externalSaveConversationSettings'] ?? base.externalSaveConversationSettings;
+  @override
+  String get externalRelationshipNotes => overrides['externalRelationshipNotes'] ?? base.externalRelationshipNotes;
+  @override
+  String get externalRelationshipSources => overrides['externalRelationshipSources'] ?? base.externalRelationshipSources;
+  @override
+  String get externalAgreements => overrides['externalAgreements'] ?? base.externalAgreements;
+  @override
+  String get externalGroupAgreements => overrides['externalGroupAgreements'] ?? base.externalGroupAgreements;
+  @override
+  String get externalLongTermObservations => overrides['externalLongTermObservations'] ?? base.externalLongTermObservations;
+  @override
+  String get externalSaveRelationshipNotes => overrides['externalSaveRelationshipNotes'] ?? base.externalSaveRelationshipNotes;
+  @override
+  String get externalIdentity => overrides['externalIdentity'] ?? base.externalIdentity;
+  @override
+  String get externalLinkPerson => overrides['externalLinkPerson'] ?? base.externalLinkPerson;
+  @override
+  String get externalNewPerson => overrides['externalNewPerson'] ?? base.externalNewPerson;
+  @override
+  String get externalPersonName => overrides['externalPersonName'] ?? base.externalPersonName;
+  @override
+  String get externalPermissionsForThisAccount => overrides['externalPermissionsForThisAccount'] ?? base.externalPermissionsForThisAccount;
+  @override
+  String get externalContact => overrides['externalContact'] ?? base.externalContact;
+  @override
+  String get externalTrustedContact => overrides['externalTrustedContact'] ?? base.externalTrustedContact;
+  @override
+  String get externalOwnerAccess => overrides['externalOwnerAccess'] ?? base.externalOwnerAccess;
+  @override
+  String get externalConfirmLink => overrides['externalConfirmLink'] ?? base.externalConfirmLink;
+  @override
+  String get externalUnlink => overrides['externalUnlink'] ?? base.externalUnlink;
+  @override
+  String get externalChangeHistory => overrides['externalChangeHistory'] ?? base.externalChangeHistory;
+  @override
+  String get externalInherit => overrides['externalInherit'] ?? base.externalInherit;
+  @override
+  String get externalGrantOwnerAccess => overrides['externalGrantOwnerAccess'] ?? base.externalGrantOwnerAccess;
+  @override
+  String get externalThisAccountCanActAsTheOwnerInThisPrivateConversation => overrides['externalThisAccountCanActAsTheOwnerInThisPrivateConversation'] ?? base.externalThisAccountCanActAsTheOwnerInThisPrivateConversation;
+  @override
+  String get externalGrantAccess => overrides['externalGrantAccess'] ?? base.externalGrantAccess;
+  @override
+  String get externalRelationshipContextIncluded => overrides['externalRelationshipContextIncluded'] ?? base.externalRelationshipContextIncluded;
+  @override
+  String get externalIdentityUnlinked => overrides['externalIdentityUnlinked'] ?? base.externalIdentityUnlinked;
+  @override
+  String get externalIdentityAndPermissionsConfirmed => overrides['externalIdentityAndPermissionsConfirmed'] ?? base.externalIdentityAndPermissionsConfirmed;
+  @override
+  String get externalConversationSettingsUpdated => overrides['externalConversationSettingsUpdated'] ?? base.externalConversationSettingsUpdated;
+  @override
+  String get externalRelationshipNotesReviewed => overrides['externalRelationshipNotesReviewed'] ?? base.externalRelationshipNotesReviewed;
+  @override
+  String get externalRelationshipNotesUpdated => overrides['externalRelationshipNotesUpdated'] ?? base.externalRelationshipNotesUpdated;
+  @override
+  String get externalQqOfficialBot => overrides['externalQqOfficialBot'] ?? base.externalQqOfficialBot;
+  @override
   String get subagentsEyebrow =>
       overrides['subagentsEyebrow'] ?? base.subagentsEyebrow;
   @override
@@ -6376,4 +6834,139 @@ class OverriddenStrings extends AppStrings {
   @override
   String subagentsToggleFailed(String reason) =>
       base.subagentsToggleFailed(reason);
+
+  // ── 外部会话统一管理页（2026-12-14）────────────────────────────────
+  // 无参 getter 先看覆盖值、再回 base；带参句子（读数/原因/状态）原样委托 base。
+  @override
+  String get navExternalManage =>
+      overrides['navExternalManage'] ?? base.navExternalManage;
+  @override
+  String get manageSubtitle =>
+      overrides['manageSubtitle'] ?? base.manageSubtitle;
+  @override
+  String get manageEntryHint =>
+      overrides['manageEntryHint'] ?? base.manageEntryHint;
+  @override
+  String get manageRelationshipEntryHint =>
+      overrides['manageRelationshipEntryHint'] ??
+      base.manageRelationshipEntryHint;
+  @override
+  String get manageTabSessions =>
+      overrides['manageTabSessions'] ?? base.manageTabSessions;
+  @override
+  String get manageTabRelationships =>
+      overrides['manageTabRelationships'] ?? base.manageTabRelationships;
+  @override
+  String get manageSearchSessions =>
+      overrides['manageSearchSessions'] ?? base.manageSearchSessions;
+  @override
+  String get manageSearchRelationships =>
+      overrides['manageSearchRelationships'] ?? base.manageSearchRelationships;
+  @override
+  String get manageWarnOn =>
+      overrides['manageWarnOn'] ?? base.manageWarnOn;
+  @override
+  String get manageWarnOff =>
+      overrides['manageWarnOff'] ?? base.manageWarnOff;
+  @override
+  String get manageBlock => overrides['manageBlock'] ?? base.manageBlock;
+  @override
+  String get manageDelete => overrides['manageDelete'] ?? base.manageDelete;
+  @override
+  String get manageSetIdentity =>
+      overrides['manageSetIdentity'] ?? base.manageSetIdentity;
+  @override
+  String get manageWarnExempt =>
+      overrides['manageWarnExempt'] ?? base.manageWarnExempt;
+  @override
+  String get manageWarnStateOn =>
+      overrides['manageWarnStateOn'] ?? base.manageWarnStateOn;
+  @override
+  String get manageWarnStateOff =>
+      overrides['manageWarnStateOff'] ?? base.manageWarnStateOff;
+  @override
+  String get manageSessionColumn =>
+      overrides['manageSessionColumn'] ?? base.manageSessionColumn;
+  @override
+  String get manageNotebookColumn =>
+      overrides['manageNotebookColumn'] ?? base.manageNotebookColumn;
+  @override
+  String get manageWarnSessionOnly =>
+      overrides['manageWarnSessionOnly'] ?? base.manageWarnSessionOnly;
+  @override
+  String get manageRename => overrides['manageRename'] ?? base.manageRename;
+  @override
+  String get manageRowMenu => overrides['manageRowMenu'] ?? base.manageRowMenu;
+  @override
+  String get manageUnread => overrides['manageUnread'] ?? base.manageUnread;
+  @override
+  String get manageUnnamed => overrides['manageUnnamed'] ?? base.manageUnnamed;
+  @override
+  String get manageRoleOwner =>
+      overrides['manageRoleOwner'] ?? base.manageRoleOwner;
+  @override
+  String get manageRoleTrusted =>
+      overrides['manageRoleTrusted'] ?? base.manageRoleTrusted;
+  @override
+  String get manageRoleContact =>
+      overrides['manageRoleContact'] ?? base.manageRoleContact;
+  @override
+  String get manageNoMatch => overrides['manageNoMatch'] ?? base.manageNoMatch;
+  @override
+  String get manageNameLabel =>
+      overrides['manageNameLabel'] ?? base.manageNameLabel;
+  @override
+  String get manageDeleteTitle =>
+      overrides['manageDeleteTitle'] ?? base.manageDeleteTitle;
+  @override
+  String get manageDeleteBody =>
+      overrides['manageDeleteBody'] ?? base.manageDeleteBody;
+  @override
+  String get manageIdentityRole =>
+      overrides['manageIdentityRole'] ?? base.manageIdentityRole;
+  @override
+  String get manageRelEmpty =>
+      overrides['manageRelEmpty'] ?? base.manageRelEmpty;
+  @override
+  String get manageRelKindPerson =>
+      overrides['manageRelKindPerson'] ?? base.manageRelKindPerson;
+  @override
+  String get manageRelKindConversation =>
+      overrides['manageRelKindConversation'] ?? base.manageRelKindConversation;
+  @override
+  String get manageRelEditTitle =>
+      overrides['manageRelEditTitle'] ?? base.manageRelEditTitle;
+  @override
+  String get manageRelUnbound =>
+      overrides['manageRelUnbound'] ?? base.manageRelUnbound;
+  @override
+  String manageSelected(int count) => base.manageSelected(count);
+  @override
+  String manageBatchDone(int ok, int failed) => base.manageBatchDone(ok, failed);
+  @override
+  String manageLoadFailed(String reason) => base.manageLoadFailed(reason);
+  @override
+  String manageActionFailed(String reason) => base.manageActionFailed(reason);
+  @override
+  String manageNotebook(bool has) => base.manageNotebook(has);
+  @override
+  String manageKind(bool group) => base.manageKind(group);
+  @override
+  String manageRelAgreements(int count) => base.manageRelAgreements(count);
+  @override
+  String manageRelObservations(int chars) => base.manageRelObservations(chars);
+  @override
+  String manageRelVersion(int seq) => base.manageRelVersion(seq);
+  @override
+  String manageRelUpdatedAt(String at) => base.manageRelUpdatedAt(at);
+  @override
+  String manageRelChars(int chars, int limit) => base.manageRelChars(chars, limit);
+  @override
+  String get manageBindBook => overrides['manageBindBook'] ?? base.manageBindBook;
+  @override
+  String get manageBindBookHint => overrides['manageBindBookHint'] ?? base.manageBindBookHint;
+  @override
+  String get manageBindBookPick => overrides['manageBindBookPick'] ?? base.manageBindBookPick;
+  @override
+  String get manageBindBookNone => overrides['manageBindBookNone'] ?? base.manageBindBookNone;
 }

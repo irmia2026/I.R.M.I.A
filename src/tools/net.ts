@@ -29,12 +29,14 @@
  */
 
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { createHash } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { PATH_HINT } from './boundary.ts';
 import { decodeText } from '../util/bytes-text.ts';
-import { htmlTitle, htmlToMarkdown, looksLikeSpaShell } from './html-to-md.ts';
+import { htmlTitle, htmlToMarkdown, looksLikeSpaShell, htmlImageCandidates } from './html-to-md.ts';
+import { pinnedHttpFetch, withNetworkSignal } from './http-transport.ts';
 import { expandAliases, resolveInsideRoot } from './fs/path-guard.ts';
 import { pathAliasesFor } from './fs/env.ts';
 import {
@@ -43,6 +45,7 @@ import {
   errorResult,
   errorResultFromThrown,
   okResult,
+  optionalBoolean,
   optionalInteger,
   optionalString,
   requiredString,
@@ -109,7 +112,15 @@ const DEFAULT_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9,en;q=0.8';
 
 /** 默认请求头（`headers` 参数可以逐项覆盖） */
 function defaultHeaders(userAgent: string): Record<string, string> {
-  return { 'user-agent': userAgent, 'accept-language': DEFAULT_ACCEPT_LANGUAGE };
+  return { 'user-agent': userAgent, 'accept-language': DEFAULT_ACCEPT_LANGUAGE,
+    accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8',
+    'accept-encoding': 'gzip, br, deflate' };
+}
+
+function mergeHeaders(base: Record<string, string>, extra: Record<string, string>): Record<string, string> {
+  const headers = new Headers(base);
+  for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+  return Object.fromEntries(headers.entries());
 }
 
 function messageOf(err: unknown): string {
@@ -272,6 +283,8 @@ export const defaultNetDeps: NetDeps = {
 };
 
 export interface NetToolsOptions {
+  /** 生效数据目录；缺省保留独立工具工厂的历史推导规则。 */
+  dataDir?: string;
   /** 显式放行的主机名（大小写不敏感，不含端口）。默认空 = 全私网拦死 */
   allowedHosts?: string[];
   /** http_post 是否注册（§4.10：destructive 默认关） */
@@ -314,6 +327,7 @@ export async function checkUrlAllowed(
       code: NET_ERROR_CODES.BAD_PROTOCOL,
     };
   }
+  if (url.username || url.password) return { ok: false, code: NET_ERROR_CODES.BAD_URL, message: 'URL 不应包含账号和密码，请通过 headers 提供认证。' };
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (policy.allowedHosts.has(host)) return { ok: true };
 
@@ -376,6 +390,7 @@ function classifyFetchError(err: unknown, ctx: ToolContext, timeout: AbortSignal
     return { ok: false, message: `请求超时：${messageOf(err)}`, code: NET_ERROR_CODES.TIMEOUT };
   }
   const chain = errorCodeChain(err);
+  if (chain.includes('SSRF_BLOCKED')) return { ok: false, message: messageOf(err), code: NET_ERROR_CODES.SSRF_BLOCKED };
   if (chain.includes('ENOTFOUND') || chain.includes('EAI_AGAIN')) {
     return { ok: false, message: `DNS 解析失败：${messageOf(err)}（${chain}）`, code: NET_ERROR_CODES.DNS_FAILED };
   }
@@ -401,7 +416,9 @@ export async function fetchFollowingRedirects(
   let body = req.body;
 
   for (let hop = 0; hop <= policy.maxRedirects; hop += 1) {
-    const allowed = await checkUrlAllowed(url, policy, deps);
+    let allowed: Awaited<ReturnType<typeof checkUrlAllowed>>;
+    try { allowed = await withNetworkSignal(checkUrlAllowed(url, policy, deps), signal); }
+    catch (error) { return classifyFetchError(error, ctx, timeout); }
     if (!allowed.ok) {
       if (hop === 0) return allowed;
       return {
@@ -421,16 +438,18 @@ export async function fetchFollowingRedirects(
         signal,
         ...(method === 'POST' && body !== undefined ? { body } : {}),
       };
-      response = await deps.fetch(url, requestInit);
+      response = deps.fetch === defaultNetDeps.fetch
+        ? await pinnedHttpFetch(url, requestInit, policy.allowedHosts, isBlockedAddress)
+        : await deps.fetch(url, requestInit);
     } catch (err) {
       const failure = classifyFetchError(err, ctx, timeout);
       return hop === 0 ? failure : { ...failure, message: `重定向到 ${url} 后请求失败：${failure.message}` };
     }
 
-    if (response.status >= 300 && response.status < 400) {
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get('location');
-      await response.body?.cancel().catch(() => undefined);
       if (location === null || location === '') return { ok: true, response, url };
+      await response.body?.cancel().catch(() => undefined);
       if (hop === policy.maxRedirects) {
         return {
           ok: false,
@@ -447,6 +466,12 @@ export async function fetchFollowingRedirects(
       if (method === 'POST' && (response.status === 301 || response.status === 302 || response.status === 303)) {
         method = 'GET';
         body = undefined;
+        req = { ...req, headers: Object.fromEntries(Object.entries(req.headers)
+          .filter(([name]) => !['content-length', 'content-type', 'transfer-encoding'].includes(name.toLowerCase()))) };
+      }
+      if (new URL(url).origin !== next.origin) {
+        req = { ...req, headers: Object.fromEntries(Object.entries(req.headers)
+          .filter(([name]) => !['authorization', 'cookie', 'proxy-authorization', 'host'].includes(name.toLowerCase()))) };
       }
       url = next.toString();
       continue;
@@ -639,42 +664,26 @@ interface RenderParams {
   /** HTML 里只有前端挂载点、正文要 JS（见 `html-to-md.ts` 的 `looksLikeSpaShell`） */
   spaShell: boolean;
   /** 正文是按什么解的（可选：二进制/空响应没有这一格） */
-  decoding?: BodyDecoding;
+  decoding?: Omit<BodyDecoding, 'text'>;
 }
 
-/**
- * **空正文/SPA 壳/403 的三句人话**（S2）。
- *
- * 为什么非要这三句：旧回执在抽不到正文时只印一行 `（正文为空）`——那四个字对她是**无信息**的，
- * 她既不知道是"站点没内容"还是"工具坏了"，也不知道下一步该换哪件工具。实测里她对着
- * 这种回执反复重试同一个地址，而正确的下一步是**换渲染方式**。
- *
- * 三条都写清「是什么 + 为什么 + 下一步用哪件工具」，且**点名到真实注册名**——
- * 能力不许藏起来，也**不许指到一件不存在的工具上**：
- *   · `obscura` 有 **`browser_markdown`**（37 件里有）；
- *   · `playwright` **没有** `browser_markdown`，它的对应件是 **`browser_snapshot`**
- *     （25 件：`browser_navigate` / `browser_snapshot` / `browser_evaluate` / …）。
- * 名字的权威处是 `data/mcp-cache/<server>.json` 的 `tools[].name`；写"浏览器工具"这种
- * 模糊说法等于把"选哪一件"重新丢回给她，而 `test/net-vision.test.ts` 里有一条用例
- * **直接拿缓存里的名字集合核这三段文案**（名字漂了、或谁记错了，当场红）。
- */
+/** Static fetch diagnostics point to the optional, locally registered official tools. */
 const DIAG_403 =
   '[诊断] 站点回了 403：它主动拒绝了这次请求（不是网络故障，也不是抽取失败）。'
   + '下一步：先用 headers 带上 referer / cookie 再试一次（不少站要这两者之一）；仍然 403 就改用 '
-  + '`obscura` 的 `browser_markdown`，或 `playwright` 的 `browser_snapshot` 带完整浏览器环境打开它。';
+  + '「扩展 → 官方拓展 → 浏览器操控」中的 `browser_open` 打开地址，再用 `browser_read` 读取。';
 
 const DIAG_SPA =
   '[诊断] 正文为空，但页面里只有前端挂载点（`<div id="root"></div>` 之类）：'
   + '这一页的正文由 JavaScript 渲染，任何"抓 HTML 再解析"的工具（包括本工具）都读不到它。'
-  + '下一步：改用 `obscura` 的 `browser_markdown`，或 `playwright` 的 `browser_snapshot` 把这个地址渲染后再取。';
+  + '下一步：开启「扩展 → 官方拓展 → 浏览器操控」，用 `browser_open` 渲染这个地址，再用 `browser_read` 读取。';
 
 const DIAG_EMPTY =
   '[诊断] 抽取后正文为空：可能站点本就没有正文、正文整块在 iframe 里，或服务端只回了模板/错误页。'
-  + '下一步：先用 http_download 把原始响应落盘、确认字节里到底有没有内容；'
-  + '确认有内容就改用 `obscura` 的 `browser_markdown`，或 `playwright` 的 `browser_snapshot` 渲染后再取。';
+  + '下一步：用 format=html 查看原始响应；如需渲染，可开启「官方拓展 → 浏览器操控」，用 `browser_open` 打开，再用 `browser_read` 读取。';
 
 /** 编码那一句实话：**有损就承认**（不许只写"按 gb18030 解码"替它背书） */
-function encodingLine(decoding: BodyDecoding): string | null {
+function encodingLine(decoding: Omit<BodyDecoding, 'text'>): string | null {
   if (decoding.encoding === 'utf8') return null;
   const how =
     decoding.source === 'header'
@@ -785,6 +794,11 @@ async function guarded(
 // ──────────────────────────────── 工具实现 ────────────────────────────────
 
 export function createNetTools(options: NetToolsOptions = {}, depsOverride: Partial<NetDeps> = {}): ToolDefinition[] {
+  const pages = new Map<string, { page: RenderParams; at: number; bytes: number }>();
+  let cachedBytes = 0;
+  const renderPage = (page: RenderParams): ToolHandlerResult => page.status >= 400
+    ? errorResult(renderHttpResult(page), `HTTP_${page.status}`, [EXTERNAL_CONTENT_NOTE])
+    : okResult(renderHttpResult(page), [EXTERNAL_CONTENT_NOTE]);
   const deps: NetDeps = { ...defaultNetDeps, ...depsOverride };
   const policy: SsrfPolicy = {
     allowedHosts: new Set(
@@ -807,10 +821,18 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
     const url = requiredString(args, 'url', { maxLength: 8_192 });
     const maxChars = optionalInteger(args, 'max_chars', defaultMaxChars, { min: 1, max: MAX_CHARS_LIMIT });
     const offset = optionalInteger(args, 'offset', 0, { min: 0 });
-    const headers: Record<string, string> = {
-      ...defaultHeaders(userAgent),
-      ...readHeaders(args, 'headers'),
-    };
+    const headers = mergeHeaders(defaultHeaders(userAgent), readHeaders(args, 'headers'));
+    const format = method === 'GET' ? optionalString(args, 'format') ?? 'markdown' : 'markdown';
+    if (!['markdown', 'text', 'html'].includes(format)) return errorResult('format 必须是 markdown、text 或 html。', TOOL_ERROR_CODES.invalidArgs);
+    const imageHints = method === 'GET' && optionalBoolean(args, 'images', true);
+    const refresh = method === 'GET' && optionalBoolean(args, 'refresh', false);
+    const key = createHash('sha256').update(JSON.stringify([url, headers, format, imageHints])).digest('hex');
+    const cached = method === 'GET' && offset > 0 && !refresh ? pages.get(key) : undefined;
+    if (cached && Date.now() - cached.at < 120_000) return renderPage({ ...cached.page, offset, maxChars });
+    if (method === 'GET') {
+      const previous = pages.get(key);
+      if (previous) { pages.delete(key); cachedBytes -= previous.bytes; }
+    }
 
     let body: string | undefined;
     if (method === 'POST') {
@@ -851,11 +873,17 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
     // 那时把老路径的"至少给点东西"接上，那条 20 行的实现与它的用例因此原样保留。
     let extracted: { title: string; text: string };
     let markdown = '';
+    let imageText = '';
     if (html) {
-      markdown = htmlToMarkdown(decoded, finalUrl);
+      markdown = format === 'markdown' ? htmlToMarkdown(decoded, finalUrl) : '';
       extracted = markdown === ''
         ? htmlToText(decoded)
         : { title: htmlTitle(decoded), text: markdown };
+      if (format === 'html') extracted = { title: htmlTitle(decoded), text: decoded };
+      if (imageHints && format !== 'html') {
+        const images = htmlImageCandidates(decoded, finalUrl);
+        if (images.length) imageText = '\n\n[图片候选 · 未下载]\n' + JSON.stringify(images);
+      }
     } else {
       // 非 HTML（JSON / 纯文本 / 脚本源码）：**原样**给她。只统一行尾（`\r\n` → `\n`），
       // 不压空白——`normalizeWhitespace` 会把字符串值里的连续空格也折成一个，
@@ -864,9 +892,11 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
     }
     const title = markdown !== '' && redundantTitle(markdown, extracted.title) ? '' : extracted.title;
     // SPA 壳只对"抽出来几乎没字"的 HTML 判：正常页面的 `<div id="app">` 里是有内容的
-    const spaShell = html && extracted.text.trim().length < 200 && looksLikeSpaShell(decoded);
+    const spaShell = html && format !== 'html' && extracted.text.trim().length < 200 && looksLikeSpaShell(decoded);
+    extracted.text += imageText;
+    const { text: _source, ...decodingInfo } = decoding ?? {};
 
-    const content = renderHttpResult({
+    const page: RenderParams = {
       url: finalUrl,
       status: response.status,
       statusText: response.statusText ?? '',
@@ -880,12 +910,19 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
       binary,
       fromHtml: html,
       spaShell,
-      ...(decoding === null ? {} : { decoding }),
-    });
-    if (response.status >= 400) {
-      return errorResult(content, `HTTP_${response.status}`, [EXTERNAL_CONTENT_NOTE]);
+      ...(decoding === null ? {} : { decoding: decodingInfo as Omit<BodyDecoding, 'text'> }),
+    };
+    if (method === 'GET' && response.status < 400 && !/\bno-store\b/iu.test(response.headers.get('cache-control') ?? '')) {
+      const old = pages.get(key);
+      if (old) { pages.delete(key); cachedBytes -= old.bytes; }
+      const bytes = (page.text.length + page.url.length + page.title.length) * 2 + 512;
+      if (bytes <= 2 * 1024 * 1024) { pages.set(key, { page, at: Date.now(), bytes }); cachedBytes += bytes; }
+      for (const [id, item] of pages) {
+        if (pages.size <= 4 && cachedBytes <= 2 * 1024 * 1024 && Date.now() - item.at < 120_000) break;
+        pages.delete(id); cachedBytes -= item.bytes;
+      }
     }
-    return okResult(content, [EXTERNAL_CONTENT_NOTE]);
+    return renderPage(page);
   }
 
   const tools: ToolDefinition[] = [];
@@ -897,10 +934,9 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
     // 抓不到会说明原因并点名下一步用哪件工具 / 要 Referer·Cookie 用 headers。
     // ⚠ 这段字节进 `tools` 段 ⇒ 改它必须同批递增 `RENDER_VERSION`（v78 → 79）。
     description:
-      '出网只读抓取：返回可读正文（已去导航广告，留标题/列表/表格/代码块/链接）。'
-      + '默认一次给全，超 max_chars 时报「共 N 字节 / 已给 M / 还有 K」，可 offset 续读。'
-      + 'JSON/纯文本/二进制原样给。'
-      + '抓不到会说原因与下一步（如「要 JS，改用 obscura 的 browser_markdown」）。'
+      '读取网页正文，保留标题、表格、代码和链接，附图片候选。'
+      + 'JSON/纯文本原样返回，二进制仅元信息。'
+      + '超长正文用 offset 续读（两分钟快照）；refresh 重新抓取。动态页面可开启官方浏览器操控。'
       + 'Referer/Cookie 用 headers。',
     parameters: {
       type: 'object',
@@ -909,6 +945,9 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
         max_chars: { type: 'integer', description: `本次返回正文的最大字符数，默认 ${DEFAULT_MAX_CHARS}，上限 ${MAX_CHARS_LIMIT}` },
         offset: { type: 'integer', description: '正文起始字符偏移，用于分页续读，默认 0' },
         headers: { type: 'object', description: '附加请求头（键值字符串）' },
+        format: { type: 'string', enum: ['markdown', 'text', 'html'], description: 'HTML 输出格式，默认 markdown' },
+        images: { type: 'boolean', description: '是否附带图片候选，默认 true' },
+        refresh: { type: 'boolean', description: '续读时重新抓取页面，默认 false' },
       },
       required: ['url'],
       additionalProperties: false,
@@ -981,7 +1020,7 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
           // `trust.mode = 'workspace'` 时落盘目标也只在 trust.workspaceRoot 内——少了这一条，
           // 这个工具就成了那条边界上唯一一个"没人读它"的入口。
           // v64：先过**与 fs 族同一张别名表**（MEMORIES/、diary/ 落记忆目录）——具名根在所有工具里一致。
-          const aliasedDest = expandAliases(destInput, pathAliasesFor(ctx), ctx.workspaceRoot);
+          const aliasedDest = expandAliases(destInput, pathAliasesFor(ctx, options.dataDir), ctx.workspaceRoot);
           const guard = await resolveInsideRoot(ctx.workspaceRoot, aliasedDest, {
             allowMissing: true,
             purpose: 'http_download',
@@ -990,7 +1029,7 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
           });
           if (!guard.ok) return errorResult(`拒绝写入：${guard.reason}`, guard.code);
 
-          const headers: Record<string, string> = { 'user-agent': userAgent, ...readHeaders(a, 'headers') };
+          const headers = mergeHeaders({ 'user-agent': userAgent }, readHeaders(a, 'headers'));
           const timeout = timeoutSignal(ctx, HTTP_DOWNLOAD_TIMEOUT_MS);
           const result = await fetchFollowingRedirects(
             url,

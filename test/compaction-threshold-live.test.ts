@@ -1,14 +1,14 @@
 /**
  * 压缩线（`persona.compactionThresholdTokens`）：**出厂默认 / 同源 / 不进请求字节** —— 2026-10-12
  *
- * 用户原话（这一版全部判据）：
+ * 最初的设置需求（2026-10-12）：
  *   > 「与之配合的，框架也得有 **compact 80% 预警**。然后**预算 compact 线（history 大小），
  *   >  默认从 100k 提升到 200k**，然后**暴露在 GUI**。」
  *
  * 这一份钉三件事（GUI 那一侧在 `gui/test/settings_page_test.dart`，端点在
  * `test/web-server.test.ts` 的 `set-compaction-threshold` 那一案）：
  *
- *   ① **出厂默认 = 200000**：空目录（连 config.json 都没有）与"老配置缺这一格"都吃新默认；
+ *   ① **出厂默认 = 300000**：空目录（连 config.json 都没有）与"老配置缺这一格"都吃新默认；
  *      现场那份显式写了这一格的老配置照它跑（**运行期值由用户自己在界面上改**，出厂默认不动它）。
  *
  *   ② **同源**：80% 预警与压缩触发读的是**同一个键**——压缩判定把"当时生效的那个数"写进
@@ -19,7 +19,7 @@
  *      并且落在 [80%, 100%) 带内时"预警成立而压缩不发生"——这两句话只有在**同一个分母**下才同时为真。
  *
  *   ③ **不进请求字节**：这一格不是 `instructions` / `tools` 的一部分。同一个进程里把它从
- *      10000 改成 200000，下一拍的 `instructions` 与 `tools` **逐字节相同**，
+ *      10000 改成 300000，下一拍的 `instructions` 与 `tools` **逐字节相同**，
  *      `step/start` 记的 `renderVersion` 也不变 ⇒ 这一项**不需要**递增 `RENDER_VERSION`。
  *
  * 走真链路：真 EventLog + 真 fold + 真 RealLoop + 真 runTurn，替身只有模型通道。
@@ -257,9 +257,9 @@ const decisions = (events: AppEvent[]): Array<AppEvent & { type: 'compaction/dec
   events.filter((event): event is AppEvent & { type: 'compaction/decision' } =>
     event.type === 'compaction/decision');
 
-// ──────────────────────────── ① 出厂默认 = 200000 ────────────────────────────
+// ──────────────────────────── ① 出厂默认 = 300000 ────────────────────────────
 
-test('出厂默认 = 200000：空目录与"老配置缺这一格"都吃新默认，显式写了就按它', async (t) => {
+test('出厂默认 = 300000：空目录与"老配置缺这一格"都吃新默认，显式写了就按它', async (t) => {
   const dirEmpty = tempDirSync('irmia-thr-empty-');
   const dirOld = tempDirSync('irmia-thr-old-');
   const dirPinned = tempDirSync('irmia-thr-pinned-');
@@ -267,30 +267,30 @@ test('出厂默认 = 200000：空目录与"老配置缺这一格"都吃新默认
     for (const dir of [dirEmpty, dirOld, dirPinned]) rmSync(dir, { recursive: true, force: true });
   });
 
-  assert.equal(defaultConfig(dirEmpty).persona.compactionThresholdTokens, 200_000, 'buildDefaults 那一格');
+  assert.equal(defaultConfig(dirEmpty).persona.compactionThresholdTokens, 300_000, 'buildDefaults 那一格');
 
   // ① 空目录：连 config.json 都没有（首次启动会按默认重建）
   const empty = await loadConfig(dirEmpty);
-  assert.equal(empty.config.persona.compactionThresholdTokens, 200_000, '空目录吃新默认');
+  assert.equal(empty.config.persona.compactionThresholdTokens, 300_000, '空目录吃新默认');
 
-  // ② 老配置：有 persona 这一节、但**没有这一格** ⇒ 吃新默认（不是 0、也不是旧的 100000）
+  // ② 老配置：有 persona 这一节、但**没有这一格** ⇒ 吃新默认
   writeFileSync(join(dirOld, 'config.json'), `${JSON.stringify({
     schemaVersion: 1,
     persona: { owner: '阿岚' },
     budget: { softRatio: 0.8 },
   }, null, 2)}\n`, 'utf8');
   const old = await loadConfig(dirOld);
-  assert.equal(old.config.persona.compactionThresholdTokens, 200_000, '缺这一格 ⇒ 新默认');
+  assert.equal(old.config.persona.compactionThresholdTokens, 300_000, '缺这一格 ⇒ 新默认');
   assert.equal(old.config.persona.owner, '阿岚', '同一节里别的格照旧');
   assert.equal(old.config.budget.softRatio, 0.8, '别的节也没被牵连');
 
   // ③ 现场那份显式写了这一格 ⇒ 按它（出厂默认**不动运行期值**）
   writeFileSync(join(dirPinned, 'config.json'), `${JSON.stringify({
     schemaVersion: 1,
-    persona: { compactionThresholdTokens: 100_000 },
+    persona: { compactionThresholdTokens: 200_000 },
   }, null, 2)}\n`, 'utf8');
   const pinned = await loadConfig(dirPinned);
-  assert.equal(pinned.config.persona.compactionThresholdTokens, 100_000, '显式覆盖优先于出厂默认');
+  assert.equal(pinned.config.persona.compactionThresholdTokens, 200_000, '显式覆盖优先于出厂默认');
 });
 
 // ─────────────── ② 同源 + ③ 不进请求字节（真链路：真 RealLoop） ───────────────
@@ -307,16 +307,16 @@ test('改内存那一格 ⇒ 下一拍当场换数（立刻生效），且冻结
   assert.equal(first[0]!.data.thresholdTokens, 10_000, '压缩判定读的是配置那一格');
 
   // ↓↓↓ GUI 端点（`set-compaction-threshold`）在 `configFileLock` 的同一个临界区里做的就是这一行
-  rig.setThreshold(200_000);
+  rig.setThreshold(300_000);
   await rig.appendWake('第二拍：聊两句');
   await rig.tick();
 
   const rows = decisions(await rig.events());
   assert.equal(rows.length, 2, '两拍两行');
-  assert.equal(rows[1]!.data.thresholdTokens, 200_000,
+  assert.equal(rows[1]!.data.thresholdTokens, 300_000,
     '下一拍就按新线算（内存那份被改了 ⇒ 立刻生效，不用重启）');
 
-  // ③ 冻结前缀逐字节相同：同一个进程里这一格从 10000 改成 200000，`instructions` 与 `tools` 一个字都没变
+  // ③ 冻结前缀逐字节相同：同一个进程里这一格从 10000 改成 300000，`instructions` 与 `tools` 一个字都没变
   const [reqA, reqB] = rig.requests();
   assert.ok(reqA !== undefined && reqB !== undefined && reqA !== reqB, '两拍各发过一次请求');
   const instructionsA = JSON.stringify((reqA as { instructions?: unknown }).instructions) ?? '';
@@ -326,7 +326,7 @@ test('改内存那一格 ⇒ 下一拍当场换数（立刻生效），且冻结
   // 读数（成功时也打出来）：这就是报告里那句"请求字节不变"的原始数字
   t.diagnostic('请求字节读数：'
     + `instructions ${Buffer.byteLength(instructionsA, 'utf8')} 字节（阈值 10000）`
-    + ` vs ${Buffer.byteLength(instructionsB, 'utf8')} 字节（阈值 200000）；`
+    + ` vs ${Buffer.byteLength(instructionsB, 'utf8')} 字节（阈值 300000）；`
     + `tools ${Buffer.byteLength(toolsA, 'utf8')} 字节 vs ${Buffer.byteLength(toolsB, 'utf8')} 字节；`
     + `RENDER_VERSION = ${RENDER_VERSION}`);
   assert.equal(instructionsB, instructionsA,
@@ -335,7 +335,7 @@ test('改内存那一格 ⇒ 下一拍当场换数（立刻生效），且冻结
     'tools（工具清单，冻结前缀的另一半）逐字节相同');
   // 而且那一格的名字与含义**根本没出现在前缀里**（不是"值恰好没变"，是"它压根不进前缀"）
   const prefixText = `${instructionsA}${toolsA}`;
-  for (const needle of ['compactionThresholdTokens', '压缩线', '200000', '10000']) {
+  for (const needle of ['compactionThresholdTokens', '压缩线', '300000', '10000']) {
     assert.ok(!prefixText.includes(needle), `冻结前缀里不该出现 ${needle}`);
   }
 
@@ -382,17 +382,11 @@ test('80% 预警的分母就是压缩用的那个数：落在 [80%,100%) 时预�
     lastWindowAtMs: null,   // 从没给过 ⇒ 那道 6 小时的闸不拦
   }, T0.getTime());
   assert.equal(note?.reason, 'compaction-soon', '同一条账 ⇒ 到 80% 就该给窗口');
-  assert.match(note!.text, /压缩临近/u);
-
-  // 端到端：**下一拍的请求里真的出现那一行**（信号行的写法是「维护窗口：」，常驻规则那半用的是
-  // 「维护窗口（…）」——两种写法不同，所以这一条匹配到的只可能是信号行）。
-  //
-  // 为什么要走 7 小时：那道闸是"距上次窗口满 6 小时"（三个窗口共用），而上面第一拍越线时
-  // 已经给过一次窗口（在同一个 `T0` 上）——同一刻再问，闸必然拦下。时间真的走过去了，
-  // 下一拍的判据才落在"这一行该不该给"上，而不是落在闸上。
+  // 跨过 6 小时的窗口间隔，验证判定仍留痕，且请求中省略此刻层的提示。
   rig.advance(7 * 60 * 60 * 1000);
   await rig.appendWake('再聊一句');
   await rig.tick();
-  assert.match(textOfRequest(rig.lastRequest()), /维护窗口：压缩临近/u,
-    '压缩临近那一行真的进了下一拍的请求（此刻层）');
+  const completed = decisions(await rig.events()).at(-1)!;
+  assert.equal(completed.data.maintenanceWindow?.reason, 'compaction-soon');
+  assert.doesNotMatch(textOfRequest(rig.lastRequest()), /维护窗口：|\[自主时段\]/u);
 });

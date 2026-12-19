@@ -225,6 +225,13 @@ describe('M8-4 todo 注入', () => {
 
     // ⑤ 账照样落（读旧日志的人只有这条线索）
     assert.equal(h.refold().todoList.length, 3, 'todo/updated 仍然记着"最近写的是哪一份"');
+    const versionCount = h.events().filter(event => event.type === 'persona/updated').length;
+    const listed = await kit.byName('todo').handler({}, toolCtx(h));
+    assert.equal(listed.isError, undefined, listed.content);
+    assert.match(listed.content, /读 K8s 审计日志/u);
+    assert.match(listed.content, /写复盘/u);
+    assert.equal(readFileSync(join(h.dataDir, 'persona', 'STATE.md'), 'utf8'), onDisk);
+    assert.equal(h.events().filter(event => event.type === 'persona/updated').length, versionCount);
   });
 
   test('空数组是全量替换语义：清空后未完成段落随之消失（两节还在，只是空了）', async (t) => {

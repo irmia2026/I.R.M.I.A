@@ -65,7 +65,6 @@ async function make(t: TestContext, runTurnFn: (deps: AgentLoopDeps, wake: reado
   registry.register(tool('safe_read'));
   registry.register(tool('report'));
   registry.register(tool('safe_write'));
-  registry.register(tool('delegate'));
   registry.register(tool('subagent'));
   registry.register(tool('task'));
   const projection = emptyProjection();
@@ -307,7 +306,7 @@ test('P4.5 cancel 后立刻 resume：旧 worker 不许把它覆盖回 cancelled�
   assert.equal(fx.manager.status(handle.agentId)?.lastReport, 'recovered-2');
 });
 
-test('递归 guard：子代理 schema 保留 delegate/subagent，但 handler 拒绝', async (t) => {
+test('递归 guard：子代理 schema 保留 subagent，但 handler 拒绝', async (t) => {
   let childRegistry: ToolRegistry | null = null;
   const fx = await make(t, async (deps) => {
     childRegistry = deps.registry;
@@ -316,13 +315,13 @@ test('递归 guard：子代理 schema 保留 delegate/subagent，但 handler 拒
   const handle = await fx.manager.delegate({task: 'check'}, {callId: 'guard', turn: 1});
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(fx.manager.status(handle.agentId)?.status, 'completed');
-  for (const name of ['delegate', 'subagent']) {
-    const def: ToolDefinition = childRegistry!.get(name)!;
-    assert.notEqual(def, null, `${name} schema 必须保留`);
-    const result: Awaited<ReturnType<ToolDefinition['handler']>> = await def.handler({}, {
+  const def: ToolDefinition = childRegistry!.get('subagent')!;
+  assert.notEqual(def, null, 'subagent schema 必须保留');
+  for (const args of [{action: 'status'}, {action: 'create', task: '不许递归'}]) {
+    const result: Awaited<ReturnType<ToolDefinition['handler']>> = await def.handler(args, {
       callId: 'child', turn: 1, step: 1, signal: new AbortController().signal, workspaceRoot: fx.dir,
     } as never);
-    assert.equal(result.isError, true, `${name} 必须执行期拒绝`);
+    assert.equal(result.isError, true, 'subagent 必须执行期拒绝');
     assert.equal(result.error?.code, 'depth-exceeded');
   }
 });
@@ -426,7 +425,7 @@ test('P2 fork：无已完成 turn 退化为 general，不写 fork 字段', async
   assert.equal(session['prefixHash'], undefined);
 });
 
-test('P2 fork：schema 与父同集，report 路由父、delegate/subagent guard depth-exceeded', async (t) => {
+test('P2 fork：schema 与父同集，report 路由父、subagent guard depth-exceeded', async (t) => {
   let childDeps: AgentLoopDeps | null = null;
   const fx = await make(t, async (deps) => {
     childDeps = deps;
@@ -435,11 +434,11 @@ test('P2 fork：schema 与父同集，report 路由父、delegate/subagent guard
       callId: 'child', turn: 1, step: 1, signal: new AbortController().signal, workspaceRoot: fx.dir,
     } as never);
     assert.equal(reported.isError, undefined);
-    for (const name of ['delegate', 'subagent']) {
-      const guarded = await deps.registry.get(name)!.handler({}, {
+    for (const args of [{action: 'status'}, {action: 'create', task: '不许递归'}]) {
+      const guarded = await deps.registry.get('subagent')!.handler(args, {
         callId: 'child', turn: 1, step: 1, signal: new AbortController().signal, workspaceRoot: fx.dir,
       } as never);
-      assert.equal(guarded.error?.code, 'depth-exceeded', `${name} 必须执行期拒绝`);
+      assert.equal(guarded.error?.code, 'depth-exceeded', 'subagent 必须执行期拒绝');
     }
     const write = await deps.registry.get('safe_write')!.handler({}, {
       callId: 'child', turn: 1, step: 1, signal: new AbortController().signal, workspaceRoot: fx.dir,
@@ -453,7 +452,7 @@ test('P2 fork：schema 与父同集，report 路由父、delegate/subagent guard
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(fx.manager.status(handle.agentId)?.status, 'completed');
   assert.deepEqual(childDeps!.registry.names().sort(),
-    ['delegate', 'report', 'safe_read', 'safe_write', 'subagent', 'task'], '父可见 schema 同集');
+    ['report', 'safe_read', 'safe_write', 'subagent', 'task'], '父可见 schema 同集');
   const events = await readAll(fx);
   assert.ok(events.some((event) => event.type === 'subagent/report'
     && (event.data as {kind: string}).kind === 'progress'));

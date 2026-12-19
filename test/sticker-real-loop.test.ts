@@ -64,9 +64,57 @@ test('RealLoop：真实 turn 收尾按当前情绪补一张贴纸并落 sent 事
   const events = await rig.events();
   const sent = events.find((event) => event.type === 'sticker/sent');
   assert.deepEqual(sent?.data, {
-    source: 'passive', tag: '开心', stickerId: imported.entry.id, position: 'after',
+    source: 'passive', tag: '开心', stickerId: imported.entry.id, sid: 'onebot:c2c:owner', messageId: 'sticker-real-loop',
+    position: 'after',
     dice: 0, affect: { dominant: 'joy', value: 1 }, candidates: [imported.entry.id],
   });
   assert.equal(sent?.visibility, 'internal');
   assert.ok(events.findIndex((event) => event.type === 'sticker/sent') > events.findIndex((event) => event.type === 'turn/end'));
+});
+
+test('RealLoop：本轮已为新消息让位时跳过轮末表情', async (t) => {
+  let attempts = 0;
+  const stickerRuntime = { passive: async () => { attempts += 1; return true; } } as unknown as StickerRuntime;
+  const rig = await makeRealWakeRig({
+    stream: [{ toolCalls: [{ callId: 'say', name: 'speak', arguments: '{}' }] }],
+    registerTools: [{ name: 'speak', handler: async (_args, ctx) => {
+      ctx.deferTurn?.();
+      return { content: '发言被打断' };
+    } }],
+    stickerRuntime,
+  });
+  t.after(() => rig.dispose());
+  rig.append('wake/channel', {
+    channel: 'onebot', chatType: 'c2c', person: 'owner', chatId: 'owner',
+    text: '中途还有补充', messageId: 'm1', msgSeq: 1,
+  });
+  await rig.tick();
+  const done = (await rig.events()).find(event => event.type === 'turn/end');
+  assert.deepEqual(done?.data.reason, { kind: 'deferred' });
+  assert.equal(attempts, 0);
+});
+
+test('RealLoop：轮末表情准备发送时收到同会话消息，撤销发送资格', async (t) => {
+  let rig!: RealWakeRig;
+  let allowedBefore: boolean | undefined;
+  let allowedAfter: boolean | undefined;
+  const stickerRuntime = { passive: async (_input: unknown, canSend?: () => boolean) => {
+    allowedBefore = canSend?.();
+    rig.append('wake/channel', {
+      channel: 'onebot', chatType: 'c2c', person: 'owner', chatId: 'owner',
+      text: '刚才还有一句', messageId: 'm2', msgSeq: 2,
+    });
+    allowedAfter = canSend?.();
+    return false;
+  } } as unknown as StickerRuntime;
+  rig = await makeRealWakeRig({ stream: [{ text: '已经回复' }], stickerRuntime });
+  t.after(() => rig.dispose());
+  rig.append('wake/channel', {
+    channel: 'onebot', chatType: 'c2c', person: 'owner', chatId: 'owner',
+    text: '第一句', messageId: 'm1', msgSeq: 1,
+  });
+  await rig.tick();
+  assert.equal(allowedBefore, true);
+  assert.equal(allowedAfter, false);
+  assert.equal(rig.projection.pending.length, 1);
 });

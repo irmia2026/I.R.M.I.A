@@ -336,6 +336,8 @@ function openSocket(url: UpgradeTarget, options: WsConnectOptions): Promise<Hand
     const succeed = (rest: Buffer): void => {
       if (settled) return;
       settled = true;
+      // 握手监听器撤下到上层接好消息回调之间，后续字节先留在 socket 中。
+      socket.pause();
       cleanup();
       resolve({ socket, rest });
     };
@@ -446,11 +448,13 @@ class WsClientImpl implements WsClient {
     socket.on('data', (chunk: Buffer) => { this.feed(chunk); });
     socket.on('error', (err: Error) => { this.noteError(err); });
     socket.on('close', () => { this.settleClose(false); });
-    socket.resume();
-
-    this.armReadTimer();
-    // 握手响应与第一帧同包时，rest 里已经有数据：直接解，不等下一次 data 事件
-    if (this.buffer.length > 0) this.drain();
+    // connect() 返回后调用方才能注册回调。先按序交付握手同包帧，再恢复读流。
+    setImmediate(() => {
+      if (this.closedNotified) return;
+      this.armReadTimer();
+      if (this.buffer.length > 0) this.drain();
+      socket.resume();
+    });
   }
 
   get isOpen(): boolean {

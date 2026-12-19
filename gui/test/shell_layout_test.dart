@@ -61,7 +61,7 @@ void main() {
     }
   }
 
-  testWidgets('侧边栏渲染品牌区、一级七项与「更多」', (tester) async {
+  testWidgets('侧边栏渲染品牌区、一级导航与「更多」', (tester) async {
     final state = makeState();
     await pumpShell(tester, state);
 
@@ -71,15 +71,17 @@ void main() {
     expect(find.text('伊尔弥亚'), findsNothing, reason: '谁都不该再写死这个名字');
     // 一级不是固定条数：2026-10 加「日程」，2026-11 情绪上移、人格/扩展/消息适配器回到一级。
     // 判据是"一级只放高频功能"（见 app.dart 里 navPages 上方的注释）。
-    expect(navPages.length, 7, reason: '一级入口应为七项');
+    // 2026-12-14：外部会话并入聊天页的分段视图，一级保持七项。
+    expect(navPages.length, 7, reason: '外部会话并入聊天页后一级七项');
     expect(navPages.first.id, 'overview', reason: '首位应是运行情况');
-    expect(navPages[2].id, 'schedule', reason: '「日程」应排在聊天与情绪之间');
-    expect(navPages[3].id, 'mood', reason: '「情绪」应排在日程与人格之间');
+    expect(navPages[1].id, 'chat', reason: '聊天紧跟运行情况');
+    expect(navPages[2].id, 'schedule', reason: '日程紧跟聊天');
+    expect(navPages[3].id, 'mood', reason: '情绪紧跟日程');
     expect(navPages.last.id, 'channels', reason: '「消息适配器」应在一级末位');
 
     // 导航项：文案可能同时出现在页面标题里（如"运行情况"），至少一个在侧边栏
     for (final page in navPages) {
-      expect(find.text(page.label), findsWidgets, reason: '缺少一级入口：${page.label}');
+      expect(find.byKey(ValueKey('nav-${page.id}')), findsOneWidget, reason: '缺少一级入口：${page.label}');
     }
 
     // 人格 / 扩展 / 消息适配器 已回到一级：定位件应在侧栏里
@@ -128,7 +130,11 @@ void main() {
     await pumpShell(tester, state);
 
     expect(state.pageId, 'overview');
-    expect(find.byType(OverviewPage), findsOneWidget, reason: '默认页应是运行情况');
+    expect(
+      find.byType(OverviewPage),
+      findsOneWidget,
+      reason: '默认页是运行情况；外部会话管理在聊天页的外部会话视图里',
+    );
   });
 
   testWidgets('「更多」展开后二级可达，选中态同步', (tester) async {

@@ -9,13 +9,23 @@
  *     > test/fixtures/render-baseline-pre-affect.json
  *
  * ⚠ 正常情况下 fixture 只许由旧树生成；v88 因为 SELF_BRIEF 是用户明确要求的模板换代，
- * 按当前关闭态请求重新锚定了一次（不是用它掩盖非预期字节变化）。
+ * 按当前关闭态请求重新锚定了一次。v104（2026-12-15 工具缩编）SELF_BRIEF 把 delegate 改成
+ * subagent({action:'create'})——只动 instructions，input/tools/model 逐字相同；按当前关闭态
+ * 重新锚定 fixture（不是用它掩盖非预期字节变化）。
+ * v108/v109（2026-12-16 桌面主稿两次置换 SELF_BRIEF + WORK_STANDARD）：同样按当前关闭态请求
+ * 重新锚定 fixture；这是知情的模板换代，不是 Affect 回潮。
+ * v110：图片一次一清只改渲染期挑选、不改这份无图 fixture 的字节。
+ * v111：此刻层会话清单加"最近 24 小时"只影响带 contact/sessions 的请求；这份无会话 fixture 不变。
+ * v112：会话清单改私聊 3 / 群聊 3 限额；这份无会话 fixture 同样不变。
+ * v113：文件化关系本卡改为窗口内冻结累积；这份无关系本卡的 fixture 不变。
+ * v114：桌面 SELF_BRIEF §7 改为维护节奏/对象新口径（facts 自动、episodes 追加、STATE 凭印象改）；
+ *   这份关闭态 fixture 的 instructions 按当前主稿重新锚定，input/tools 不变。
  *
  * ## 为什么不是逐字节全等
  *
- * 当前 HEAD 的 `RENDER_VERSION` 是 88。v88 因三件发言工具显式 to 与 speak 新回执修改了
- * `SELF_BRIEF`，所以按当前关闭态请求重新锚定 fixture；这是知情的模板换代，
- * 不是 Affect 回潮。
+ * v88 因三件发言工具显式 to 与 speak 新回执修改了 `SELF_BRIEF`；v104 因工具缩编改了
+ * `SELF_BRIEF` 的两处 delegate 指引；两次都按当前关闭态请求重新锚定 fixture；
+ * 这是知情的模板换代，不是 Affect 回潮。
  *
  * 如果将来 `RENDER_VERSION` 又变、`SELF_BRIEF` 再改，`V82_STICKER_RULES` 会失配而红——
  * 这是有意的：那时要重新审视基线，而不是让这条用例悄悄失效。
@@ -36,7 +46,8 @@ import { deriveRequest } from '../src/runtime/agent-loop.ts';
 import type { AppEvent } from '../src/log/types.js';
 
 const FIXTURE_URL = new URL('./fixtures/render-baseline-pre-affect.json', import.meta.url);
-const FIXTURE_TEXT = readFileSync(FIXTURE_URL, 'utf8').trimEnd();
+// Compare JSON bytes after normalizing Git's platform-dependent checkout line endings.
+const FIXTURE_TEXT = readFileSync(FIXTURE_URL, 'utf8').replace(/\r\n/gu, '\n').trimEnd();
 const FIXTURE = JSON.parse(FIXTURE_TEXT) as {
   model: string;
   instructions: string;
@@ -110,13 +121,13 @@ function canonical(req: ReturnType<typeof request>): {
   };
 }
 
-/** 关闭态断言：整份关闭态请求与 v88 重新锚定的 fixture 逐字节相等。 */
+/** 关闭态断言：整份关闭态请求与 v104 重新锚定的 fixture 逐字节相等。 */
 function assertDisabledMatchesPreAffect(events: readonly AppEvent[] = EVENTS): void {
   const actual = canonical(request(events, null));
-  assert.equal(JSON.stringify(actual, null, 2), FIXTURE_TEXT, '关闭态请求必须与 v88 fixture 逐字节相等');
+  assert.equal(JSON.stringify(actual, null, 2), FIXTURE_TEXT, '关闭态请求必须与 v104 fixture 逐字节相等');
 }
 
-test('关闭态：整份请求与 v88 重新锚定的 fixture 逐字节相等', () => {
+test('关闭态：整份请求与 v104 重新锚定的 fixture 逐字节相等', () => {
   assertDisabledMatchesPreAffect();
 });
 

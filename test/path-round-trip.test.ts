@@ -4,11 +4,10 @@
  * 判据（用户拍板的那一条，逐字意译）：
  *   **回执里印出来的任何一串路径，原样喂回任何接受路径的工具，都必须指向同一个文件。**
  *   配套三件：
- *     ① **基准 = 仓库根**（单一基准；实测 87.2% 的历史调用按它解析，`data\workspace` 只有 7.3%）；
+ *     ① **基准 = 本机信息中的工作根**（生产为 <生效数据目录>/workspace，与启动目录无关）；
  *     ② **具名根**：`MEMORIES/…`、`diary/…` 落记忆目录 —— **在所有工具里语义一致（含 `send_media`）**；
  *     ③ **绝对路径仍接受**，但**回执统一印相对形态**。
- *   外加一条**反面锁**：任何提示文案里**不许出现**「工作根 / 工作区」这类要她猜的词
- *   （用户原话「注意不要导致 agent 困惑」）——这条是断言，防以后又飘。
+ *   工具提示不得把安装/源码目录误称为相对路径基准。
  *
  * 为什么要有这一份：路径是这一批（v64）动得最多的一处（基准、别名、边界只挡写），而"她能看懂"
  * 的判据只能落在**回环**上——印出来的东西喂回去还能用，才叫没让她困惑。
@@ -206,7 +205,7 @@ test('出站类按"写"处理（v64）：send_media 在 full 档能发工作区�
   assert.equal(sent.length, 2);
 });
 
-test('不困惑（反面锁）：工具描述与参数说明里**不许出现**「工作根 / 工作区」', async () => {
+test('工具描述与参数说明不再把安装/源码目录当作相对路径基准', async () => {
   const timers = new TimerStore({ dir: 'data', fire: () => {} });
   const { registry } = await buildCatalogRegistry({
     dataDir: 'data',
@@ -214,7 +213,7 @@ test('不困惑（反面锁）：工具描述与参数说明里**不许出现**�
     emit: () => {},
     destructiveEnabled: true,
   });
-  const banned = ['工作根', '工作区'];
+  const banned = ['仓库根'];
   const offenders: string[] = [];
   for (const tool of registry.listForModel({ includeDestructive: true })) {
     const texts: Array<[string, string]> = [['description', tool.description]];
@@ -229,5 +228,5 @@ test('不困惑（反面锁）：工具描述与参数说明里**不许出现**�
       }
     }
   }
-  assert.deepEqual(offenders, [], `${offenders.join('\n')}\n改成「仓库根」——她不认识"工作根/工作区"这两个词`);
+  assert.deepEqual(offenders, [], `${offenders.join('\n')}\n相对路径应指向本机信息中明确列出的工作根`);
 });

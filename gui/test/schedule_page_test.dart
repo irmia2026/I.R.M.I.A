@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:irmia_gui/api.dart';
@@ -13,9 +14,9 @@ import 'package:irmia_gui/ui_kit.dart';
 /// 「日程」页（一级第三项）——设计稿 `Agent 近期安排 · 周历与清单.html`。
 ///
 /// 这一组锁八件事，每件都分**正反两面**：
-///   ① **整页不滚、只有清单滚**（用户 2026-10-12 的硬要求）：页面子树里只许有一个 `Scrollable`
+///   ① **整页不滚、周历列表与清单各自滚动**（用户 2026-10-12 的硬要求）：周模式下页面子树只有清单的 `Scrollable`
 ///      （清单那个），条目多时它真的能滚；窗口矮时压的是**周历行高**；
-///   ② 四张计数卡都是**真数**（待分享想法没有落盘 ⇒ 00 + 那句注脚，不编）且**压到约 2/3 高**；
+///   ② 不再显示四张统计卡片，周历与清单直接承接标题；
 ///   ③ **这一页是给人看的**（用户 2026-10-12 的批注）：**周历只画用户向的条目**——她自己的内务
 ///      （`scope:'self'` / 框架内务 kind）不占时间轴，但仍留在清单里、**降级在后 + 灰角标**；
 ///      缺省（没写 `scope`）按用户向处理；
@@ -129,15 +130,6 @@ DateTime _dayAt(DateTime base, int offset, int hour, int minute) {
 
 /// 把"今天"钉死（[tearDown] 里统一还原成真实时钟）
 void _fixToday(DateTime today) => scheduleNow = () => today;
-
-/// 四张计数卡的**大数**（[value] 那一格）：`_Stat` 里依次是 标签 / 大数 / 注脚
-String _statValue(WidgetTester tester, String label) {
-  final texts = tester
-      .widgetList<Text>(find.descendant(
-          of: find.byKey(ValueKey('schedule-stat-$label')), matching: find.byType(Text)))
-      .toList();
-  return texts[1].data ?? '';
-}
 
 /// **现场那条现存 cron 的原样**（用户点名的验收样例）
 Map<String, dynamic> liveCronTimer() => {
@@ -368,59 +360,16 @@ void main() {
     await _drain(tester);
   });
 
-  testWidgets('② 计数卡压到约 2/3 高：数值与注脚都在，块本身矮下来（用户批注"别占掉半屏"）', (tester) async {
+  testWidgets('日程直接显示周历与清单，移除四张统计卡片', (tester) async {
     final api = _FakeApi(_routes());
     await _pump(tester, api);
-
     for (final label in ['本周安排', '等待触发', 'Agent 自主工作', '待分享想法']) {
-      final card = find.byKey(ValueKey('schedule-stat-$label'));
-      expect(card, findsOneWidget, reason: '缺一张卡：$label');
-      // 压小之后每张卡都在 74 逻辑像素以内（上一版 ~93：内边距 12 + 23 号数字）。
-      // 74 而不是原来的 72：2026-10-17 把「说明」那一档的行高从 M3 的 16 提到 design_tokens
-      // 的 12/18（Type.caption），那张卡的注脚因此高了 1 像素。这条断言的意图是"约 2/3 高、
-      // 别占掉半屏"，不是钉死某个像素——所以放 2 像素的余量。
-      expect(tester.getSize(card).height, lessThan(74), reason: '$label 那张卡还是太大');
-      expect(tester.getSize(card).height, greaterThan(45), reason: '$label 被压得看不见了');
+      expect(find.byKey(ValueKey('schedule-stat-$label')), findsNothing);
     }
-    expect(find.text('她的草稿还没有落盘'), findsOneWidget, reason: '注脚要留着');
-
-    await _drain(tester);
-  });
-
-  // ── ② 四张计数卡：都是真数 ──
-
-  testWidgets('计数卡：四张都是真数（待分享想法没有落盘 ⇒ 00 + 那句注脚）', (tester) async {
-    final api = _FakeApi(_routes());
-    await _pump(tester, api);
-
-    expect(find.text('等待触发'), findsOneWidget);
-    expect(find.text('05'), findsWidgets, reason: '等待触发 = 投影条数（五条）');
-    expect(find.text('一次性与周期任务'), findsOneWidget);
-    expect(find.text('到点后会重新判断'), findsOneWidget);
-    expect(find.text('Agent 自主工作'), findsOneWidget);
-    expect(find.text('不一定需要联系你'), findsOneWidget);
-    expect(find.text('待分享想法'), findsOneWidget);
-    expect(find.text('她的草稿还没有落盘'), findsOneWidget, reason: '读不到草稿落盘 ⇒ 如实说，不编');
-    // 这一版不再有"暂未接入"（用户要真数）
-    expect(find.text('暂未接入'), findsNothing);
-
-    await _drain(tester);
-  });
-
-  testWidgets('计数卡：Agent 自主工作只数 action=self 的（正反两面）', (tester) async {
-    final api = _FakeApi(_routes());
-    await _pump(tester, api);
-    // 只有 t-cron-at 是 self
-    expect(find.text('01'), findsOneWidget, reason: 'self 的只有一条');
-
-    // 反过来：把那条的 action 换掉 ⇒ 回到 00
-    final timers = (api.routes['/api/projection'] as Map)['timers'] as List;
-    ((timers.firstWhere((t) => (t as Map)['timerId'] == 't-cron-at') as Map)['payload']
-        as Map)['action'] = 'notify';
-    // 重开一页（这一版没有下拉刷新：整页不滚，没地方挂 RefreshIndicator）
-    await tester.pumpWidget(const SizedBox());
-    await _pump(tester, api);
-    expect(find.text('00'), findsWidgets, reason: '没有 self 之后那张卡回到 00');
+    expect(find.text('她的草稿还没有落盘'), findsNothing);
+    expect(find.text('周历'), findsOneWidget);
+    expect(find.text('安排清单'), findsOneWidget);
+    expect(_item('t-full'), findsOneWidget);
     await _drain(tester);
   });
 
@@ -689,14 +638,15 @@ void main() {
     ]));
     await _pump(tester, api);
 
-    // 归一化之前：中文写法数不到 ⇒ 这张卡恒为 00（线上就是那样）
-    expect(find.text('02'), findsOneWidget, reason: '两条 self（一条中文一条英文键）都算进"自主工作"');
     expect(find.descendant(of: _item('t-cn-draft'), matching: find.text('待分享草稿')), findsOneWidget,
         reason: '中文「存草稿」也要认出待分享草稿');
     await tester.tap(_open('t-cn-self'));
     await tester.pump();
     expect(find.descendant(of: _detailRow('到点后'), matching: find.text('自主工作')), findsOneWidget,
         reason: '详情里照她那一侧的词显示');
+    await tester.tap(_open('t-en-self'));
+    await tester.pump();
+    expect(find.descendant(of: _detailRow('到点后'), matching: find.text('自主工作')), findsOneWidget);
 
     await _drain(tester);
   });
@@ -797,14 +747,13 @@ void main() {
     await _drain(tester);
   });
 
-  testWidgets('退化 · 无 action ⇒ 详情写「未写」，且不计进「Agent 自主工作」', (tester) async {
+  testWidgets('退化 · 无 action ⇒ 详情写「未写」', (tester) async {
     final api = _FakeApi(_routes());
     await _pump(tester, api);
 
     await tester.tap(_open('t-bare'));
     await tester.pump();
     expect(find.descendant(of: _detailRow('到点后'), matching: find.text('未写')), findsOneWidget);
-    expect(find.text('01'), findsOneWidget, reason: '自主工作只数 self 那条');
 
     await _drain(tester);
   });
@@ -1031,33 +980,46 @@ void main() {
     await _drain(tester);
   });
 
-  testWidgets('⑧ 列表形态不压到图例上：最后一行在图例上方（截图三那个重叠）', (tester) async {
-    final now = scheduleNow();
-    final many = <dynamic>[
-      for (var i = 0; i < 8; i += 1)
-        {
-          'timerId': 't-list-$i',
-          'at': _iso(_dayAt(now, i % 5, 9 + i % 8, 0)),
-          'payload': {'title': '列表第 $i 条', 'why': '为了让列表撑满', 'dur': 30},
-        },
-    ];
-    final api = _FakeApi(_routes(timers: many));
+  testWidgets('周历列表支持鼠标滚轮并能查看周末，图例固定且右侧清单独立', (tester) async {
+    final api = _FakeApi(_routes(timers: [
+      {'timerId': 'daily', 'cron': '0 9 * * *', 'payload': {'title': '每天的安排'}},
+      {'timerId': 'late', 'cron': '15 22 * * *', 'payload': {'title': '晚上对账'}},
+      for (final hour in [12, 14, 16, 18])
+        {'timerId': 'daily-$hour', 'cron': '0 $hour * * *', 'payload': {'title': '每天 $hour 点的安排', 'why': '用于验证一周所有条目都能滚动到'}},
+    ]));
     await _pump(tester, api);
     await tester.tap(find.byKey(const ValueKey('schedule-view-list')));
-    await tester.pump();
-
+    await tester.pumpAndSettle();
+    final calendar = find.byKey(const ValueKey('schedule-calendar-list'));
+    final scrollable = find.descendant(of: calendar, matching: find.byType(Scrollable));
+    expect(_pageScrollables(), findsNWidgets(2));
     final legend = tester.getRect(find.byKey(const ValueKey('schedule-legend')));
-    // 列表形态里所有可见的那几行都必须在图例**上方**（重叠就是那一次的 bug）
-    final rows = find.textContaining('列表第');
-    expect(rows, findsWidgets, reason: '列表形态要真的摆出几行');
-    for (var i = 0; i < rows.evaluate().length; i += 1) {
-      final rect = tester.getRect(rows.at(i));
-      expect(rect.bottom, lessThanOrEqualTo(legend.top + 0.5),
-          reason: '第 $i 行压到了图例上（rect.bottom=${rect.bottom} > legend.top=${legend.top}）');
-    }
-    // 而且仍然只有一个可滚块（列表形态没有偷偷加第二条滚动条）
-    expect(_pageScrollables(), findsOneWidget);
+    expect(tester.getRect(calendar).bottom, lessThanOrEqualTo(legend.top));
+    final position = tester.state<ScrollableState>(scrollable).position;
+    expect(position.maxScrollExtent, greaterThan(0));
+    await tester.sendEventToBinding(PointerScrollEvent(position: tester.getCenter(calendar), scrollDelta: const Offset(0, 500)));
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(0), reason: '鼠标滚轮必须能滚动左侧列表');
+    expect(tester.state<ScrollableState>(_listScrollable()).position.pixels, 0);
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: calendar, matching: find.text('周日')), findsOneWidget, reason: '一周末尾的内容也可到达');
+    expect(tester.getRect(find.byKey(const ValueKey('schedule-legend'))), legend);
+    await _drain(tester);
+  });
 
+  testWidgets('周历列表同一天按钟点排序，早课在晚间对账之前', (tester) async {
+    final api = _FakeApi(_routes(timers: [
+      {'timerId': 'night-first', 'cron': '15 22 * * 1', 'payload': {'title': '晚间对账'}},
+      {'timerId': 'morning-second', 'cron': '0 8 * * 1', 'payload': {'title': '早课'}},
+    ]));
+    await _pump(tester, api);
+    await tester.tap(find.byKey(const ValueKey('schedule-view-list')));
+    await tester.pumpAndSettle();
+    final calendar = find.byKey(const ValueKey('schedule-calendar-list'));
+    final morning = find.descendant(of: calendar, matching: find.text('08:00'));
+    final night = find.descendant(of: calendar, matching: find.text('22:15'));
+    expect(tester.getTopLeft(morning).dy, lessThan(tester.getTopLeft(night).dy));
     await _drain(tester);
   });
 
@@ -1191,7 +1153,7 @@ void main() {
     expect(api.posts.single.body['note'], '请帮我排一条安排：下周一早上九点提醒我看周计划');
     expect(find.textContaining('已经跟她说了一句'), findsOneWidget);
     expect(find.textContaining('已经排上了'), findsNothing, reason: '她还没排，界面不许替她说排好了');
-    expect(find.text('05'), findsWidgets, reason: '清单没多也没少');
+    expect(find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key as ValueKey<String>).value.startsWith('schedule-item-')), findsNWidgets(5), reason: '清单没多也没少');
 
     await _drain(tester);
   });
@@ -1288,7 +1250,6 @@ void main() {
 
     expect(find.byKey(const ValueKey('schedule-built-receipt')), findsOneWidget);
     expect(find.textContaining('这条是你直接排的'), findsOneWidget);
-    expect(find.text('06'), findsWidgets, reason: '重读投影之后计数卡跟着走（不是本地画的）');
     expect(_item('t-human'), findsOneWidget);
 
     await _drain(tester);
@@ -1402,19 +1363,18 @@ void main() {
     expect(find.textContaining('这条安排没能排上'), findsOneWidget);
     expect(find.textContaining('带时区'), findsOneWidget, reason: '服务端的原因原样给人看');
     expect(find.byKey(const ValueKey('schedule-built-receipt')), findsNothing);
-    expect(find.text('05'), findsWidgets, reason: '清单没多也没少');
+    expect(find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key as ValueKey<String>).value.startsWith('schedule-item-')), findsNWidgets(5), reason: '清单没多也没少');
     await _drain(tester);
   });
 
   // ── ⑫ 空态 / 读失败 ──
 
-  testWidgets('空态：没有安排 ⇒ 引导条给路，计数卡是 00，且不摆空表', (tester) async {
+  testWidgets('空态：没有安排 ⇒ 引导条给路，且不摆空表', (tester) async {
     final api = _FakeApi(_routes(timers: <dynamic>[]));
     await _pump(tester, api);
 
     expect(find.textContaining('还没有排着的事。'), findsOneWidget);
     expect(find.text('安排只是一次机会——到点她会先确认还值不值得做，不值得就跳过。'), findsOneWidget);
-    expect(find.text('00'), findsNWidgets(4), reason: '四张卡都是 0（待分享那张也如实是 00）');
     expect(find.byKey(const ValueKey('schedule-list')), findsNothing, reason: '空态不摆空表');
     expect(find.textContaining('周期条目没有具体时刻'), findsNothing);
     expect(_pageScrollables(), findsNothing, reason: '清单没挂 ⇒ 整页一个可滚块都没有');
@@ -1452,7 +1412,6 @@ void main() {
     ]));
     await _pump(tester, api);
 
-    expect(_statValue(tester, '本周安排'), '01', reason: '本周（10-12~10-18）只有周日那一条');
     expect(_block('t-sunday'), findsOneWidget, reason: '周日那条照旧画在周历上');
     expect(_block('t-next-monday'), findsNothing, reason: '下周一不在这一周 ⇒ 一个块都不画（宁可少画）');
     expect(_item('t-next-monday'), findsOneWidget,
@@ -1463,16 +1422,12 @@ void main() {
     await _drain(tester);
   });
 
-  testWidgets('周日 / 周一双跑：同一份夹具、两种"今天" ⇒ 四张计数卡与画法逐项相同', (tester) async {
+  testWidgets('周日 / 周一双跑：同一份夹具、两种"今天" ⇒ 周历画法相同', (tester) async {
     Future<Map<String, String>> run(DateTime today) async {
       _fixToday(today);
       final api = _FakeApi(_routes());
       await _pump(tester, api);
       final out = <String, String>{
-        '本周安排': _statValue(tester, '本周安排'),
-        '等待触发': _statValue(tester, '等待触发'),
-        'Agent 自主工作': _statValue(tester, 'Agent 自主工作'),
-        '待分享想法': _statValue(tester, '待分享想法'),
         '画出来的块': [
           for (final id in ['t-full', 't-bare', 't-cron-at', 't-old'])
             _block(id).evaluate().length,
@@ -1486,9 +1441,7 @@ void main() {
     final sunday = await run(DateTime(2026, 10, 18, 10, 0));
     final monday = await run(DateTime(2026, 10, 19, 10, 0));
 
-    expect(sunday, monday, reason: '读数与"今天是周几"无关——这一条就是 2026-10-18 那次红的根因');
-    expect(sunday['本周安排'], '04', reason: '夹具按周锚定 ⇒ 四条都落在本周');
-    expect(sunday['Agent 自主工作'], '01', reason: '只有 t-cron-at 是 self');
+    expect(sunday, monday, reason: '画法与"今天是周几"无关——这一条就是 2026-10-18 那次红的根因');
     expect(sunday['画出来的块'], '1,1,1,1', reason: '四条各一块（periodic 那条也只算它该出现的那天）');
 
     await _drain(tester);

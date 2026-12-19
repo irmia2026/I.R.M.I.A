@@ -519,11 +519,13 @@ test('④ 模型级刹车到不了：第 1 步成功把 failStreak 归零，22 �
    * 同一条输入反复重投来造——改成**三条各自新鲜的输入**，每条都炸一次：这仍然正是现场的
    * 形状（每一轮都是一条新消息 + 第 2 步 400），只是不再要求框架把同一条投 3 次。
    */
-  const wakes = ['看图 1', '看图 2', '看图 3'].map(note => harness.append('wake/manual', { note }));
+  // 每轮才收到新输入；若提前把三条都入队，防抖会正确地在第一轮一起处理。
+  const wakes: AppEvent[] = [];
   const model = fakeModel([...stepThenThrowTwice(echo400()), ...stepThenThrowTwice(echo400()), ...stepThenThrowTwice(echo400())]);
 
   const streakAfter: number[] = [];
   for (let round = 0; round < 3; round += 1) {
+    wakes.push(harness.append('wake/manual', { note: `看图 ${round + 1}` }));
     await runTurn(harness.depsOf(model.ds), [wakes[round]!]);
     streakAfter.push(harness.projection.failStreak);
   }
@@ -666,7 +668,7 @@ test('③ 告警：同 category 连发 3 次 ⇒ 只落 1 条 alarm/sent（靠 n
   // 指纹必须是"稳定 params"算出来的那一个——放 turn / 次数进来就等于绕开限流
   assert.equal(alarm.data.fingerprint, fingerprintOf('reasoning-echo', { code: 'http_400' }));
   assert.equal(alarm.data.level, 'warn', '循环没坏（没有暂停），不是 critical');
-  assert.match(alarm.data.title, /思维链没有回传/u);
+  assert.match(alarm.data.title, /思维链回传校验失败/u);
   assert.equal(alarm.data.key, 'category:reasoning-echo');
 
   // v74-A：每条 400 的输入各自进死信（`server-rejected`），不再靠"认领三次"兜底
@@ -682,7 +684,7 @@ test('③ 告警：同 category 连发 3 次 ⇒ 只落 1 条 alarm/sent（靠 n
     1,
     '告警文件也只有一条',
   );
-  assert.match(alarmLines.join('\n'), /思维链没有回传/u);
+  assert.match(alarmLines.join('\n'), /思维链回传校验失败/u);
 });
 
 test('③ 告警反例：图片 400 跑了三轮 ⇒ 一条 reasoning-echo 告警都不发', async (t) => {

@@ -1,5 +1,11 @@
 /**
- * Irmia Agent — `memory_read`：**记忆工具**（按编号取 / 按自然语言查 / 按指针取）
+ * Irmia Agent — `memory_read`：记忆查询、按需读取和原生版本历史。
+ *
+ * 2026-11-19：下方旧设计说明中的编号和覆盖范围已升级：history/revision > id >
+ * index > query > path+line。查询覆盖 MEMORIES/ 和 diary/ 的 Markdown 正文；
+ * 编号固定在本轮，跨轮使用内容 ID；已展示的旧指针读取前核对文件指纹。
+ * 正文只在有容量上限的源缓存中保留，版本沿用 .versions/workspace/。
+ * 当前契约见 docs/memory-system-upgrade.md；下方 dated 说明保留原始设计缘由。
  *
  * 形状与理由见 `src/persona/memory-access.ts` 的文件头（用户的原话、实测依据、
  * 三条职责边界都在那里）。这一层只做四件事：
@@ -42,8 +48,12 @@ import {
   MEMORY_READ_DEFAULT_LINES,
   MEMORY_READ_MAX_LINES,
 } from '../persona/memory-access.ts';
-import { buildBm25Corpus, formatScore, rankScored, scoreBm25 } from '../persona/bm25.ts';
+import { formatScore } from '../persona/bm25.ts';
 import { buildMemoryIndex } from '../persona/memory-injection.ts';
+import { memoryReference, memoryView, type MemoryReference } from '../persona/memory-references.ts';
+import { MEMORY_SEARCH_MAX_QUERY_CHARS, searchMemory } from '../persona/memory-search.ts';
+import { readMemoryDocument } from '../persona/memory-source.ts';
+import { listMemoryRevisions, readMemoryRevision } from '../persona/memory-history.ts';
 import type { MemoryRead } from '../log/types.ts';
 import {
   ABORTED_RESULT,
@@ -91,14 +101,25 @@ export interface MemoryToolsOptions {
  * `isMemoryPath` 挡掉）与将来任何别名/符号链接的变体都得再想一遍；只判落点的话，
  * 一个绝对路径会被 `join` 悄悄接到根后面。
  */
-function resolveMemoryPath(dataDir: string, relPath: string): { abs: string; rel: string } | null {
+function resolveMemoryPath(dataDir: string, relPath: string): { abs: string; rel: string; root: string } | null {
   const normalized = relPath.replace(/\\/gu, '/');
   if (!isMemoryPath(normalized)) return null;
   const parts = normalized.split('/').filter((p) => p !== '' && p !== '.');
-  const root = memoryDirAbs(dataDir);
+  const root = parts[0] === 'diary' ? join(dataDir, 'workspace', 'diary') : memoryDirAbs(dataDir);
   const abs = normalize(join(root, ...parts.slice(1)));
   if (abs !== root && !abs.startsWith(root + sep)) return null;
-  return { abs, rel: `${parts[0]}/${parts.slice(1).join('/')}` };
+  return { abs, rel: `${parts[0]}/${parts.slice(1).join('/')}`, root };
+}
+
+function resolveMemoryReference(
+  dataDir: string, id: string, previous: MemoryReference | undefined, includeArchive: boolean,
+): MemoryReference | undefined {
+  const target = previous ? resolveMemoryPath(dataDir, previous.path) : null;
+  if (previous && target && readMemoryDocument(target.abs, target.root)?.hash === previous.fileHash) return previous;
+  const find = (includeArchive: boolean) => buildMemoryIndex(dataDir, { full: true, trackView: false, includeArchive })
+    .entries.map(memoryReference).find(reference => reference?.id === id) ?? undefined;
+  if (previous?.archived === true) return find(true);
+  return find(false) ?? (includeArchive ? find(true) : undefined);
 }
 
 /** 三个入口的取值（`null` = 这个入口没被指定） */
@@ -121,19 +142,21 @@ function readByPointer(
   pathInput: string,
   line: number,
   lines: number,
+  expected?: MemoryReference,
+  allowBodyLine = false,
 ): ReturnType<typeof ok> | ReturnType<typeof fail> {
   const resolved = resolveMemoryPath(dataDir, pathInput);
   if (resolved === null) {
     return fail(
       FS_ERROR_CODES.PATH_DENIED,
-      `memory_read 只读 MEMORIES/ 下的记忆文件，收到的是 ${pathInput}。`
+      `memory_read 只读 MEMORIES/ 或 diary/ 下的记忆文件，收到的是 ${pathInput}。`
       + '它吃的是**索引里的指针**（形如 `MEMORIES/facts.md:9`）——请照抄索引里那一条。'
       + '要读别的文件用 safe_read。',
     );
   }
   if (ctx.signal.aborted) return ABORTED_RESULT;
 
-  const result = readMemoryEntry(resolved.abs, resolved.rel, line, lines);
+  const result = readMemoryEntry(resolved.abs, resolved.rel, line, lines, { root: resolved.root, allowBodyLine, ...(expected ? { expected } : {}) });
   if (!result.ok) {
     // 漂了/越界/文件不在：三种都**不给正文**（给了她就拿到可能对不上的记忆，而她自己不知道）
     const code = result.status === 'missing'
@@ -158,16 +181,27 @@ function readByPointer(
     // 静默：账写不进去不该让一次成功的读取变成失败
   }
 
-  const head = `${result.path}:${result.line}${result.pinned ? ' **!pinned**' : ''} · `
+  const head = `${result.path}:${result.line}${result.pinned ? ' **!pinned**' : ''}${expected ? ` id=${expected.id}` : ''} · `
     + `读 ${result.lines} 行 · 摘要「${result.summary}」`;
   const tail = result.nextLine === null
     ? '（已到文件末尾）'
     : `（要接着读用 line=${result.nextLine}）`;
-  return ok(`${head}\n${result.text}\n${tail}`);
+  return ok(`${expected?.archived ? '[归档记忆，仅作历史参考]\n' : ''}${head}\n${result.text}\n${tail}`
+    + (result.truncated ? '\n[截断] 内容超过 16000 字符，请缩小读取范围或使用 safe_read。' : ''));
 }
 
 export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinition {
   const dataDir = options.dataDir;
+  const snapshots = new Map<number, MemoryReference[]>();
+  const snapshot = (turn: number): MemoryReference[] => {
+    const old = snapshots.get(turn);
+    if (old) return old;
+    let view = memoryView(dataDir, turn);
+    if (!view) { buildMemoryIndex(dataDir, { full: true }); view = memoryView(dataDir, turn); }
+    const copy = [...(view ?? [])]; snapshots.set(turn, copy);
+    while (snapshots.size > 2) snapshots.delete(snapshots.keys().next().value!);
+    return copy;
+  };
   return {
     name: 'memory_read',
     // 描述 <100 token 是硬门（registry.ts 的 MAX_DESCRIPTION_TOKENS，超了整件不注册）。
@@ -175,21 +209,23 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
     // 且与参数描述**不重复**（"编号是当次索引的序号"这句必须在，它是判据不是废话：
     // 编号会随索引重建而变，跨轮引用要用 `路径:行号`）。
     description:
-      '读记忆索引里的条目，三个入口任选其一——index：给编号取那一条正文；'
-      + 'query：给一句话，按 BM25 从全量索引挑最相关的几条（默认 5，只给编号+摘要+分数，'
-      + '要正文再按 index 取）；path+line：给索引里的指针。'
-      + '编号是当次索引的序号，跨轮引用请用 `路径:行号`。查不到就说没有相关的。',
+      '读长期记忆。query 按 BM25 全文查找（默认5条），id 读正文；index 是本轮编号，path+line 读指针。'
+      + 'archived 包含归档；history 列版本，revision 读旧版本。跨轮用 id，文件变动后核对引用。',
     parameters: {
       type: 'object',
       properties: {
+        id: { type: 'string', description: '查询或读取回执中的内容指纹；可跨轮引用' },
+        archived: { type: 'boolean', description: 'query 是否包含归档，默认 false' },
+        history: { type: 'boolean', description: '列出 path 的最近版本' },
+        revision: { type: 'string', description: '读取 path 的历史版本，使用完整版本指纹' },
         // ── 三个入口（2026-10-15）──────────────────────────────────────────────
         // 参数描述**不进单件描述那份预算**，但**进清单总量**（catalogTokens 量的就是全段 JSON），
         // 所以这几格也按"一句话、不重复"写：`index` 与 `n` 的默认值/语义各写一遍就够。
-        index: { type: 'integer', description: '编号（1-based，见推荐段或 INDEX.md）' },
+        index: { type: 'integer', description: '本轮推荐或 query 中的编号，1-based' },
         query: { type: 'string', description: '自然语言查询，如 "用户喝什么茶"' },
         n: { type: 'integer', description: `query 取几条，默认 ${MEMORY_QUERY_DEFAULT_N}，上限 ${MEMORY_QUERY_MAX_N}` },
         // ── 指针那条路（v42 起；两格的措辞跟着总量预算收过一轮，判据一个字没删）──
-        path: { type: 'string', description: '路径，如 "MEMORIES/facts.md"（限 MEMORIES/ 下）' },
+        path: { type: 'string', description: 'MEMORIES/ 或 diary/ 下的路径' },
         line: { type: 'integer', description: '行号（1-based），照抄索引' },
         lines: { type: 'integer', description: `读几行，默认 ${MEMORY_READ_DEFAULT_LINES}，最多 ${MEMORY_READ_MAX_LINES}` },
       },
@@ -223,6 +259,7 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
     sideEffect: 'none',
     timeoutMs: 10_000,
     async handler(rawArgs: unknown, ctx: ToolContext) {
+      if (ctx.signal.aborted) return ABORTED_RESULT;
       const args = argsObject(rawArgs, 'memory_read');
       if (args === null) {
         return invalidArgs(
@@ -261,51 +298,87 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
         path: pathInput === null || pathInput === '' ? null : pathInput,
         line: lineRes.value ?? null,
       };
+      const resolvedInput = entry.path ? resolveMemoryPath(dataDir, entry.path) : null;
+      if (resolvedInput) entry.path = resolvedInput.rel;
+      const samePath = (a: string, b: string): boolean => process.platform === 'win32'
+        ? a.toLowerCase() === b.toLowerCase() : a === b;
+      const id = readString(args, 'id');
+      const revision = readString(args, 'revision');
+      for (const field of ['history', 'archived']) if (args[field] !== undefined && typeof args[field] !== 'boolean') {
+        return invalidArgs('memory_read', `${field} 必须是布尔值。`);
+      }
+      if (args.history === true || revision) {
+        if (!entry.path) return invalidArgs('memory_read', '查看历史需要 path。');
+        try {
+          if (!revision) return ok(JSON.stringify({ path: entry.path, versions: listMemoryRevisions(dataDir, entry.path, nRes.value ?? 20) }));
+          const text = readMemoryRevision(dataDir, entry.path, revision);
+          if (text === null) return fail(FS_ERROR_CODES.NOT_FOUND, '找不到该历史版本。');
+          const from = entry.line ?? 1;
+          const all = text.split(/\r?\n/u, Math.min(100_000, from + lines));
+          if (from > all.length) return invalidArgs('memory_read', '历史版本行号超出范围。');
+          const body = all.slice(from - 1, from - 1 + lines).join('\n');
+          return ok(`[历史版本，仅作参考] ${entry.path} ${revision}\n${body.slice(0, 16_000)}${body.length > 16_000 ? '\n[内容已截断]' : ''}`);
+        } catch (error) { return invalidArgs('memory_read', error instanceof Error ? error.message : String(error)); }
+      }
+      const view = snapshot(ctx.turn);
+      if (id !== null) {
+        if (!/^[a-f0-9]{20}$/u.test(id)) return invalidArgs('memory_read', 'id 应是读取或查询回执中的 20 位内容指纹。');
+        const found = resolveMemoryReference(dataDir, id, view.find(ref => ref.id === id), true);
+        if (!found) return fail(FS_ERROR_CODES.NO_MATCH, '该条记忆已修改、删除或超出索引范围，请重新 query。');
+        if (entry.path && !samePath(entry.path, found.path)) return invalidArgs('memory_read', 'path 与 id 指向的文件不一致。');
+        const line = entry.line ?? found.line;
+        if (line < found.line || line > found.endLine) return invalidArgs('memory_read', 'line 不在 id 对应的条目范围内。');
+        return readByPointer(options, ctx, dataDir, found.path, line, Math.min(lines, found.endLine - line + 1), found, true);
+      }
 
       // ── 入口一：按编号取那一条（最高优先级）────────────────────────────────
       if (entry.index !== null) {
-        const all = buildMemoryIndex(dataDir, { full: true }).entries;
+        const all = view;
         const hit = all[entry.index - 1];
         if (hit === undefined) {
           // **如实报错，不许编**：越界时给出真实范围与出路（她多半是拿了个旧编号）
           return fail(
             FS_ERROR_CODES.INVALID_ARGS,
             `编号 ${entry.index} 不存在：当次索引一共 ${all.length} 条（合法范围 1~${all.length}）。`
-            + '编号会随索引重建而变——跨轮引用请用 `路径:行号`（推荐段与 INDEX.md 里都写着）。',
+            + '编号只在本轮有效，跨轮引用请用 query 返回的 id。',
           );
         }
-        return readByPointer(options, ctx, dataDir, hit.path, hit.line, lines);
+        const current = resolveMemoryReference(dataDir, hit.id, hit, hit.archived);
+        if (!current) return fail(FS_ERROR_CODES.NO_MATCH, '该编号对应的记忆已修改或删除，请重新 query 获取 id。');
+        const focusedLine = entry.path === null && entry.query === null ? entry.line : null;
+        if (focusedLine !== null && (focusedLine < current.line || focusedLine > current.endLine)) {
+          return invalidArgs('memory_read', 'line 不在编号对应的条目范围内。');
+        }
+        const count = focusedLine === null ? lines : Math.min(lines, current.endLine - focusedLine + 1);
+        return readByPointer(options, ctx, dataDir, current.path, focusedLine ?? current.line, count, current, true);
       }
 
       // ── 入口二：自然语言查（BM25 在全量索引上取 top-N）────────────────────
       if (entry.query !== null) {
         const n = nRes.value ?? MEMORY_QUERY_DEFAULT_N;
-        const all = buildMemoryIndex(dataDir, { full: true }).entries;
-        if (all.length === 0) {
+        if (entry.query.length > MEMORY_SEARCH_MAX_QUERY_CHARS) return invalidArgs('memory_read', 'query 最多 1000 字符，请缩短查询。');
+        const search = searchMemory(dataDir, entry.query, { limit: n, includeArchive: args.archived === true });
+        if (search.total === 0) {
           return ok('记忆索引现在是空的（她还没写过任何记忆）——没有相关的。');
         }
-        const corpus = buildBm25Corpus(all.map((e) => `${e.path} ${e.summary}`));
-        const ranked = rankScored(
-          scoreBm25(corpus, entry.query),
-          (i) => `${all[i]?.path ?? ''}:${all[i]?.line ?? 0}`,
-        ).slice(0, n);
-        if (ranked.length === 0) {
+        if (search.results.length === 0) {
           // **不许编**：一个词都对不上就直说，并给出路
           return ok(
-            `没有相关的：「${entry.query}」在当次索引（${all.length} 条）里一个词都对不上。`
+            `没有相关的：「${entry.query}」在当次索引（${search.total} 条）里一个词都对不上。${search.incomplete ? '部分文件超出大小或条数上限，未完整索引。' : ''}`
             + '换个说法再试，或者用 safe_read 看 MEMORIES/ 目录里有哪些文件。',
           );
         }
-        const rows = ranked.map((hit) => {
-          const e = all[hit.index];
-          if (e === undefined) return '';
+        const rows = search.results.map(({ entry: e, reference: ref, score, match, index }) => {
           const pinned = e.pinned ? ' **!pinned**' : '';
-          return `${hit.index + 1}. \`${e.path}:${e.line}\`${pinned} `
-            + `分数=${formatScore(hit.score)} ${e.summary}`;
-        }).filter((row) => row !== '');
+          let number = ref ? view.findIndex(item => item.id === ref.id) : index - 1;
+          if (ref && number < 0 && view.length < 5000) { number = view.length; view.push(ref); }
+          const excerpt = match.excerpt === e.summary ? '' : ` · ${match.excerpt}`;
+          return `${number >= 0 ? number + 1 : '—'}. \`${e.path}:${e.line}\`${pinned} ${ref ? `id=${ref.id} ` : ''}`
+            + `分数=${formatScore(score)} ${e.summary} · 命中行=${match.line}${excerpt}${ref?.archived ? ' [归档]' : ''}`;
+        });
         return ok(
-          `${rows.join('\n')}\n（共 ${all.length} 条里挑出 ${rows.length} 条；`
-          + '这是按相关度排的，不一定都对。要哪条的正文就用它的编号调 memory_read）',
+          `${rows.join('\n')}\n（共 ${search.total} 条里挑出 ${rows.length} 条；`
+          + `这是按相关度排的，不一定都对。优先用 id 读取；可带命中行的 line。${args.archived === true ? '包含归档，历史内容不保证仍然有效。' : ''}${search.incomplete ? '索引受容量上限限制，可用文件工具补查。' : ''}）`,
         );
       }
 
@@ -319,7 +392,8 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
       if (entry.line === null) {
         return invalidArgs('memory_read', '缺少 line；索引里那条指针的行号要照抄，不要自己推算');
       }
-      return readByPointer(options, ctx, dataDir, entry.path, entry.line, lines);
+      const expected = view.find(ref => samePath(ref.path, entry.path!) && entry.line! >= ref.line && entry.line! <= ref.endLine);
+      return readByPointer(options, ctx, dataDir, entry.path, entry.line, lines, expected);
     },
   };
 }

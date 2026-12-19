@@ -56,7 +56,7 @@ export const MACHINE_TOOLS: readonly string[] = [
 
 /** 社交类：明确放行的那些（说话、看、发媒体）；其余按本机类处理 */
 export const SOCIAL_TOOLS: readonly string[] = [
-  'speak', 'report', 'read_channel', 'send_media', 'vision_read', 'vision_query',
+  'speak', 'report', 'read_channel', 'send_media', 'vision_read',
   'http_get', 'todo', 'grep', 'find',
   'ask_human',
 ];

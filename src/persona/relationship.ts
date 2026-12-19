@@ -113,7 +113,7 @@ export function sectionNamesOf(text: string, max: number = SECTION_NAMES_MAX): s
  * 这里**读文件**（要量字数、抽小节名），但**只把索引带出去**：正文在这个函数的栈上走完就丢，
  * 一个字节都不进返回结构（见 {@link RelationshipNote}）。
  */
-function relationshipIndexOf(dataDir: string, who: string): RelationshipNote | null {
+export function relationshipIndexOf(dataDir: string, who: string): RelationshipNote | null {
   const content = loadRelationship(dataDir, who);
   if (content === null) return null;
   return {
@@ -162,6 +162,13 @@ export function relationshipForWake(
     if (note !== null) return note;
   }
   return null;
+}
+
+/** Existing assets keep their original Markdown and can be explicitly adopted by the conversation editor. */
+export function legacyExternalRelationship(message: Pick<import('../log/types.ts').WakeChannel['data'], 'channel' | 'chatType' | 'chatId' | 'person'>,
+  dataDir: string): RelationshipNote | null {
+  if (message.chatType !== 'c2c') return relationshipIndexOf(dataDir, message.chatId);
+  return relationshipForWake({ type: 'wake/channel', data: message } as AppEvent, dataDir);
 }
 
 /** 手动唤醒该带谁的标识：GUI / CLI / 看门文件三者共用这一处判据 */

@@ -35,11 +35,12 @@
  *   3. **如实**：候选为空（她还没写过记忆）时**不编**——推荐段整段不出现（{@link renderMemoryRecommendation}
  *      返回空串），而不是印一个空标题。
  *
- * 它**不读盘**：条目由调用方递进来（`fullMemoryIndex(dataDir)`，一轮读一次），
- * 与渲染层"不读文件系统"同一条纪律（缓存铁律 1）。
+ * 2026-11-19：候选由调用方提供，打分通过有界源缓存逐份读取正文；纯渲染函数
+ * renderMemoryRecommendation 仍只使用推荐结果，不读取文件系统。正文不进入事件。
  */
 
-import { buildBm25Corpus, rankScored, scoreBm25 } from './bm25.ts';
+import { memoryMatchLine } from './memory-references.ts';
+import { hasMemoryEvidence, rankMemoryEntries } from './memory-search.ts';
 import type { MemoryIndexEntry } from './memory-injection.ts';
 import type { RecallTrace } from './recall.ts';
 
@@ -110,18 +111,25 @@ export interface MemoryQueryFingerprint {
  */
 export function buildMemoryQuery(
   inputs: readonly MemoryQueryInput[],
+  prioritizeCurrent = false,
 ): { text: string; seqs: number[]; texts: number; truncated: boolean } {
   const recent = [...inputs]
     .sort((a, b) => a.seq - b.seq)
     .slice(-MEMORY_QUERY_INPUT_COUNT);
   let truncated = false;
   const parts: string[] = [];
-  for (const input of recent) {
+  for (const [index, input] of recent.entries()) {
     const raw = input.text.trim();
     if (raw === '') continue;
-    if (raw.length > MEMORY_QUERY_INPUT_MAX_CHARS) {
+    const limit = prioritizeCurrent ? (index === recent.length - 1 ? 480 : 120) : MEMORY_QUERY_INPUT_MAX_CHARS;
+    if (raw.length > limit) {
       truncated = true;
-      parts.push(raw.slice(0, MEMORY_QUERY_INPUT_MAX_CHARS));
+      if (prioritizeCurrent) {
+        const head = Math.floor(limit / 2);
+        parts.push(`${raw.slice(0, head)}\n${raw.slice(-(limit - head - 1))}`);
+      } else {
+        parts.push(raw.slice(0, limit));
+      }
     } else {
       parts.push(raw);
     }
@@ -152,6 +160,7 @@ export interface MemoryRecommendationItem {
   via: 'pinned' | 'bm25';
   /** 命中的查询词（回执里的凭据；pinned 保底进来的可能为空） */
   matched: string[];
+  evidence?: { line: number; excerpt: string };
 }
 
 /**
@@ -226,8 +235,9 @@ export function selectMemoryRecommendation(
   entries: readonly MemoryIndexEntry[],
   inputs: readonly MemoryQueryInput[],
   topN: number = MEMORY_RECOMMEND_TOP_N,
+  automatic = false,
 ): MemoryRecommendation {
-  const query = buildMemoryQuery(inputs);
+  const query = buildMemoryQuery(inputs, automatic);
   const refOf = (entry: MemoryIndexEntry): string => `${entry.path}:${entry.line}`;
   const found = new Map<number, MemoryRecommendationItem>();
 
@@ -252,13 +262,18 @@ export function selectMemoryRecommendation(
   // ② 相关那 topN 个位置（而不是 topN − pinned 个）：语料 = `路径 + 摘要`，口径见 `bm25.ts` 文件头
   const rest: MemoryRecommendationItem[] = [];
   if (query.text !== '') {
-    const corpus = buildBm25Corpus(entries.map((entry) => `${entry.path} ${entry.summary}`));
-    const ranked = rankScored(scoreBm25(corpus, query.text), (i) => refOf(entries[i] as MemoryIndexEntry));
+    const ranked = rankMemoryEntries(entries, query.text, automatic);
+    const seen = new Set(pinnedItems.map(item => item.summary.trim().toLowerCase()));
     for (const hit of ranked) {
       if (rest.length >= topN) break;
       if (found.has(hit.index)) continue; // 已在保底段里（或已在下面收进来），不重复占位
       const entry = entries[hit.index];
       if (entry === undefined) continue;
+      if (automatic && !hasMemoryEvidence(hit.matched, query.text)) continue;
+      const evidence = automatic ? memoryMatchLine(entry, hit.matched) : undefined;
+      const candidateText = (evidence?.excerpt || entry.summary).trim().toLowerCase();
+      if (automatic && seen.has(candidateText)) continue;
+      seen.add(candidateText);
       const item: MemoryRecommendationItem = {
         index: hit.index + 1,
         ref: refOf(entry),
@@ -269,6 +284,7 @@ export function selectMemoryRecommendation(
         score: hit.score,
         via: 'bm25',
         matched: hit.matched,
+        ...(evidence === undefined ? {} : { evidence: { line: evidence.line, excerpt: evidence.excerpt } }),
       };
       rest.push(item);
       found.set(hit.index, item);
@@ -282,6 +298,22 @@ export function selectMemoryRecommendation(
     total: entries.length,
     query,
   };
+}
+
+export function selectAutomaticMemoryRecommendation(
+  entries: readonly MemoryIndexEntry[], inputs: readonly MemoryQueryInput[],
+): MemoryRecommendation {
+  const picked = selectMemoryRecommendation(entries, inputs, 3, true);
+  const lines = picked.items.map(item => {
+    const evidence = item.evidence;
+    if (evidence === undefined) return recommendationLine(item);
+    const location = evidence.line === item.line ? '' : `（第 ${evidence.line} 行）`;
+    const chars = [...evidence.excerpt];
+    const excerpt = chars.length <= 76 ? evidence.excerpt : `${chars.slice(0, 75).join('')}…`;
+    return `${item.index}. \`${item.ref}\`${location} ${excerpt}`;
+  });
+  return { ...picked, segment: lines.length === 0 ? ''
+    : `【可能相关的记忆】用 memory_read 的 index 回读，标出命中行时可加 line\n${lines.join('\n')}` };
 }
 
 // ──────────────────────────────── 渲染 ────────────────────────────────
@@ -370,7 +402,7 @@ function recommendationTail(recommendation: MemoryRecommendation): string {
   const more = hidden > 0 ? `等 ${hidden} 项` : '';
   const outsideText = outside.length === 0
     ? ''
-    : `；索引之外的还有 ${outside.join(' 与 ')}${more}`;
+    : `；记忆目录还有 ${outside.join(' 与 ')}${more}`;
   return `（${inIndex}${outsideText}，可直接用 memory_read 的 \`path\`+\`line\` 入口读，或按路径问我）`;
 }
 

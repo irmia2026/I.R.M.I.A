@@ -105,7 +105,7 @@ $IncludePaths = @(
   'tools',
   'test',
   'scripts',
-  'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.test.json', 'config.example.json',
+  'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.test.json', 'config.example.json', '.gitattributes',
   'examples',
   'sdk',
   # 只归档实际随包分发的公开技能，不递归复制含私有资源的 skills 根。

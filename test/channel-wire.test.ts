@@ -707,25 +707,10 @@ test('界面预览（buildReplay）与运行期对同一批事件给出相同字
     );
   }
 
-  // ③ 此刻层：除 `本机：` 那一行外逐字节相同。
-  //
-  //    为什么独留这一行：本机事实（平台 / 进程已运行多久 / 工作根 / 磁盘剩余）是**宿主的瞬时环境值**，
-  //    日志里一个字都没记，重建不出来。预览**整行不写**是**如实承认**（2026-10-16 口径：拿不到真值
-  //    就整项省略，不写"本机：未知"——与 `用度：` 同源），不是编值——真去补上"现在"的 uptime 与
-  //    磁盘，等于拿此刻的环境冒充当时的，比少一行更坏（CLI 的重放走同一条路：
-  //    `rebuildRenderedRequest` 也不传 machine，两边同为"整行不写"）。
-  //    所以这里的判据是"**只剩这一行**不同"：把运行期那行**删掉**后必须逐字节相等——
-  //    "只剩它"是被证明的，不是被断言掉的。
+  // ③ 此刻层与运行期逐字节相同。
   const viewNow = String((view.request.input.at(-1) as { content?: string }).content ?? '');
   const liveNow = String((live.input.at(-1) as { content?: string }).content ?? '');
-  assert.ok(/(^|\n)本机：/u.test(liveNow), '运行期的此刻层里确实有 `本机：` 那一行（否则下面那条是空断言）');
-  const liveWithoutMachine = liveNow.replace(/(^|\n)本机：[^\n]*/u, '');
-  assert.notEqual(liveWithoutMachine, liveNow, '运行期那一行确实被删掉了（这条对齐要有意义）');
-  assert.equal(
-    viewNow,
-    liveWithoutMachine,
-    `此刻层除「本机：」那一行外必须逐字节相同：\n预览=${viewNow}\n当时（本机行抹平）=${liveWithoutMachine}`,
-  );
+  assert.equal(viewNow, liveNow);
 
   // ④ 三指纹里的版本号确实来自事件（顺带确认这条预览读的是当时的记录本身）
   assert.equal(view.renderVersion, RENDER_VERSION, '预览按事件里记的 renderVersion 报');
@@ -846,7 +831,7 @@ function writeAliasesFixture(dir: string, memberRows: Array<[string, string]>): 
  * 复盘时预览里写着那串 openid，而且**不报错**。预览的全部价值就是"她当时到底收到了什么"。
  *
  * 一条判据、两个方向：有名的那位写名字（**不许**退回裸 id），三张表里都没有的那位照实写 id
- * （认不出不编名字）。判据与其他预览用例一致：此刻层除「本机：」那一行外与运行期**逐字节相同**
+ * （认不出不编名字）。判据与其他预览用例一致：此刻层与运行期**逐字节相同**
  * ——这比"名字出现过"强得多，它证明预览与当时那一屏是同一份字节。
  */
 test('界面预览里只有「群成员别名」的人也写成名字，认不出的照实回落 id（与运行期同字节）', async (t) => {
@@ -859,9 +844,6 @@ test('界面预览里只有「群成员别名」的人也写成名字，认不�
   /** 此刻层那一条（input 末尾那条 developer 消息）：`预警：` 那一行就在它里面 */
   const nowLayerOf = (request: { input: unknown }): string =>
     String((request.input as Array<{ content?: unknown }>).at(-1)?.content ?? '');
-  /** 运行期那条 `本机：` 是宿主的瞬时值、日志里没有 ⇒ 预览**整行不写**（2026-10-16 口径，
-   *  与上面那条用例同一条对齐；旧口径是抹成"本机：未知"） */
-  const withoutMachine = (text: string): string => text.replace(/(^|\n)本机：[^\n]*/u, '');
   /** 界面预览：与页面走同一个入口、同一批盘上事件 */
   const previewNowOf = async (turn: number): Promise<string> => {
     const { buildReplay } = await import('../src/web/server.ts');
@@ -889,8 +871,7 @@ test('界面预览里只有「群成员别名」的人也写成名字，认不�
     `预览里那一行也必须是名字（修之前这里是裸 openid）\n预览=${preview1}`);
   assert.equal(preview1.includes(MEMBER_ONLY_OPENID), false,
     `有名字的人不许在预览里退回裸 id\n预览=${preview1}`);
-  assert.equal(preview1, withoutMachine(live1),
-    `此刻层除「本机：」那一行外必须逐字节相同：\n预览=${preview1}\n当时（本机行抹平）=${withoutMachine(live1)}`);
+  assert.equal(preview1, live1);
 
   // ② 反面（**看预览这一侧**）：三张名字表里都没有的人 ⇒ 照实写那串 id（认不出不编名字）。
   //
@@ -921,9 +902,9 @@ test('界面预览里只有「群成员别名」的人也写成名字，认不�
     '运行期那一侧不写那串 id（它走第四档机器占位名）—— 这一档重建侧拿不到，是本条要摆明的边界');
   assert.notEqual(warnRowsOf(preview2).join('\n'), warnRowsOf(live2).join('\n'),
     '两边那两行本来就不同（第四档只有运行期有）——这就是上面那条边界的形状');
-  assert.equal(stripWarnRows(preview2), stripWarnRows(withoutMachine(live2)),
+  assert.equal(stripWarnRows(preview2), stripWarnRows(live2),
     `除预警那两行外，此刻层必须逐字节相同：\n预览=${stripWarnRows(preview2)}\n`
-    + `当时（本机行抹平）=${stripWarnRows(withoutMachine(live2))}`);
+    + `当时=${stripWarnRows(live2)}`);
 });
 
 test('界面预览的待办：STATE 里那两节有几项，预览的「未完成计划」就有几项（逐字节）', async (t) => {
@@ -933,7 +914,7 @@ test('界面预览的待办：STATE 里那两节有几项，预览的「未完�
   // **一项待办都没有**：`[] === []`，比较不出任何东西。
   //
   // 所以这一条的夹具里**真的放两项**（一项在做、一项排队），而判据与其他预览用例一致：
-  // 此刻层除 `本机：` 那一行外必须与运行期逐字节相同。
+  // 此刻层必须与运行期逐字节相同。
   const { dir, write, loop } = await makeReadyRig(t);
   const personaDir = join(dir, 'persona');
   mkdirSync(personaDir, { recursive: true });
@@ -973,7 +954,7 @@ test('界面预览的待办：STATE 里那两节有几项，预览的「未完�
     .find(content => content.includes('当前任务：')) ?? '';
   // 前置事实：运行期**真的**带出了那两项未完成（少了这一条，下面的比较是空的）
   assert.match(liveText, /未完成计划：/u, `运行期必须带出未完成项：\n${liveText}`);
-  assert.match(liveText, /- 核对备份目录/u);
+  assert.match(liveText, /^当前任务：核对备份目录$/mu);
   assert.match(liveText, /- 看日志尾部/u);
   assert.equal(liveText.includes('- 写结论'), false, '已完成的那一项不进未完成计划');
 
@@ -993,13 +974,35 @@ test('界面预览的待办：STATE 里那两节有几项，预览的「未完�
   const viewNow = String((view.request.input.at(-1) as { content?: string }).content ?? '');
   const liveNow = String((live.input.at(-1) as { content?: string }).content ?? '');
   assert.match(viewNow, /未完成计划：/u, `预览必须与真实请求同源：\n${viewNow}`);
-  assert.match(viewNow, /- 核对备份目录/u);
+  assert.match(viewNow, /^当前任务：核对备份目录$/mu);
   assert.match(viewNow, /- 看日志尾部/u);
 
-  // ② 逐字节：此刻层除 `本机：` 那一行外完全一致（口径同其他预览用例：预览整行不写）
-  const liveWithoutMachine = liveNow.replace(/(^|\n)本机：[^\n]*/u, '');
-  assert.notEqual(liveWithoutMachine, liveNow, '运行期那一行确实被删掉了（这条对齐要有意义）');
-  assert.equal(viewNow, liveWithoutMachine, `此刻层必须逐字节相同：\n预览=${viewNow}\n当时=${liveWithoutMachine}`);
+  assert.equal(viewNow, liveNow);
+
+  const start = events.find(event => event.type === 'step/start' && event.data.turn === 1);
+  assert.ok(start?.type === 'step/start');
+  const registry = new ToolRegistry();
+  for (const name of ['todo', 'read_channel']) {
+    registry.register({
+      name, description: name, parameters: { type: 'object' },
+      executionMode: 'parallel', sideEffect: 'none', timeoutMs: 1000,
+      handler: async () => ({ content: '' }),
+    });
+  }
+  const later = buildReplay({
+    events: [...events, {
+      ...start, seq: events.at(-1)!.seq + 1, data: { ...start.data, step: 2 },
+    }],
+    turn: 1,
+    step: 2,
+    personaRoot: join(dir, 'persona'),
+    config: defaultConfig(dir),
+    registry,
+  });
+  const laterNow = later.request.input.find(item =>
+    item.type === 'message' && typeof item.content === 'string' && item.content.startsWith('────────────【此刻】'));
+  assert.match(String(laterNow?.content), /未完成计划：共 2 项。完整清单可用 todo 查询/u);
+  assert.doesNotMatch(String(laterNow?.content), /- 看日志尾部|外部会话（/u);
 });
 
 test('没有迹象的外部消息：一个字都不写（预警不许变成噪音）', async (t) => {
@@ -1434,15 +1437,18 @@ test('read_channel 不给 sid 且没接线 / 一个会话都没有：两种回�
   assert.match(none.content, /还没有任何外部会话/u, `空清单要如实说：${none.content}`);
 });
 
-// ──────────────────────── ⑤c 会话清单的两类保留（v67） ────────────────────────
+// ──────────────────────── ⑤c 会话清单的保留（v67；v111 加"最近 24 小时"） ────────────────────────
 //
 // 用户 2026-10-16 的纠正（原话）：「省略的会话，**我不是说私聊默认保留**。然后群聊**只放频次最高的
 // 三个**，以及**最近 1h 有提及**的吗。**超过 1h 不提及而且频率很低就自动收起来了**。」
-// ⇒ **私聊与群聊同一套规则**：(a) 最近 1 小时内被 @/提及 ∪ (b) 她回复频次前 3（跨私聊+群聊一起排）。
+// 2026-12-16 再纠正：「以前我设计此刻层里面是留最近聊过天的一部分群聊和单聊的，现在好像只剩单聊，
+// 群聊没有了？」⇒ v111 增加 (c) 最近 24 小时有过活动的群聊/单聊（lastSeenAt），与 (a)/(b) 并列。
+// ⇒ **私聊与群聊同一套规则**：(a) 最近 1 小时内被 @/提及 ∪ (b) 她回复频次前 3（跨私聊+群聊一起排）
+//    ∪ (c) 最近 24 小时有活动。
 // 判据在 `self-brief.sessionListSelection` 一处（纯函数），素材由宿主折（`foldSpokeAndMention`）。
-test('会话清单：私聊与群聊同一套规则（1h 内被提及 ∪ 频次前 3），冷掉的自动收起来', async () => {
+test('会话清单：私聊与群聊同一套规则（1h 内被提及 ∪ 频次前 3 ∪ 24h 内活跃），冷掉的自动收起来', async () => {
   const {
-    SESSION_FREQ_TOP_N, SESSION_FREQ_WINDOW_MS, SESSION_MENTION_WINDOW_MS,
+    SESSION_FREQ_TOP_N, SESSION_FREQ_WINDOW_MS, SESSION_MENTION_WINDOW_MS, SESSION_RECENT_WINDOW_MS,
     renderContactNote, sessionListSelection, spokeFreqOf,
   } = await import('../src/model/self-brief.ts');
   const { foldSpokeAndMention } = await import('../src/runtime/real-loop.ts');
@@ -1455,6 +1461,7 @@ test('会话清单：私聊与群聊同一套规则（1h 内被提及 ∪ 频次
   assert.equal(SESSION_MENTION_WINDOW_MS, hour, '提及窗口 = 1 小时');
   assert.equal(SESSION_FREQ_WINDOW_MS, 7 * day, '频次窗口 = 7 天滚动');
   assert.equal(SESSION_FREQ_TOP_N, 3, '频次取前 3');
+  assert.equal(SESSION_RECENT_WINDOW_MS, day, '最近活跃窗口 = 24 小时');
 
   // ── 夹具**从事件折出来**（不是手搓一张表）：私聊但冷 / 群聊但热都在这里造 ──────────
   // 判据与 `read_channel` 的「我自己的发言」同源：`speak/sent` + channel='reply-url' + text + sid
@@ -1520,11 +1527,11 @@ test('会话清单：私聊与群聊同一套规则（1h 内被提及 ∪ 频次
     messages: 3, label: null, readUpToSeq: 0, unread: 3,
   });
   const book = [
-    base('qq:c2c:COLD', 'c2c', nowMs - hour),
+    base('qq:c2c:COLD', 'c2c', nowMs - 30 * hour),
     base('qq:group:HOT', 'group', nowMs - hour),
     base('qq:c2c:WARM', 'c2c', nowMs - 2 * hour),
     base('qq:group:CALLED', 'group', nowMs - hour),
-    base('qq:group:OLD_CALL', 'group', nowMs - 3 * hour),
+    base('qq:group:OLD_CALL', 'group', nowMs - 30 * hour),
   ];
   const facts = { ...folded, wakeChannel: null, sessions: book };
   const picked = sessionListSelection(book as never, facts, nowMs).map((s) => s.sid);
@@ -1546,10 +1553,11 @@ test('会话清单：私聊与群聊同一套规则（1h 内被提及 ∪ 频次
   // ── 恰好并列第 3：排序稳定（频次降序 → 最近活跃降序 → sid 字典序） ──────────────
   const tie = (sid: string, lastSeenAt: number): Record<string, unknown> => base(sid, 'group', lastSeenAt);
   const tieAll = [
-    tie('qq:group:ZZZ', nowMs - 5 * hour),   // 频次 3、最近活跃最旧 ⇒ 并列里排最后
-    tie('qq:group:AAA', nowMs - 5 * hour),   // 与 ZZZ 同频次、同活跃 ⇒ 按 sid 字典序胜出
-    tie('qq:group:BBB', nowMs - hour),       // 频次 3、最近活跃最新 ⇒ 并列里排最前
-    tie('qq:group:TOP', nowMs - hour),       // 频次 5 ⇒ 稳占第一
+    // 时间都放到 24 小时最近活跃窗口之外（避免 v111 的 (c) 把并列测试搅进来）
+    tie('qq:group:ZZZ', nowMs - 40 * hour),   // 频次 3、最近活跃最旧 ⇒ 并列里排最后
+    tie('qq:group:AAA', nowMs - 40 * hour),   // 与 ZZZ 同频次、同活跃 ⇒ 按 sid 字典序胜出
+    tie('qq:group:BBB', nowMs - 30 * hour),   // 频次 3、最近活跃最新 ⇒ 并列里排最前
+    tie('qq:group:TOP', nowMs - 30 * hour),   // 频次 5 ⇒ 稳占第一
   ];
   const tieFacts = {
     spokeTimes: new Map([
@@ -1582,16 +1590,87 @@ test('会话清单：私聊与群聊同一套规则（1h 内被提及 ∪ 频次
   // ── 全部冷 ⇒ 一条都不留时**文案诚实**（不许留一个空壳标题） ──────────────────────
   const allCold = renderContactNote({
     ...facts,
-    sessions: [base('qq:c2c:COLD', 'c2c', nowMs - hour), base('qq:group:OLD_CALL', 'group', nowMs - 3 * hour)],
+    sessions: [base('qq:c2c:COLD', 'c2c', nowMs - 30 * hour), base('qq:group:OLD_CALL', 'group', nowMs - 30 * hour)],
   } as never, { nowMs });
   assert.match(allCold, /都收起来了/u, `全冷时要照实说收起来了：\n${allCold}`);
   assert.match(allCold, /还有 2 个会话没列/u, `"还有 N 个会话没列"照旧：\n${allCold}`);
+  assert.match(allCold, /最近 24 小时没人说话/u, `全冷的原因要说明：\n${allCold}`);
   assert.match(allCold, /read_channel 不给 sid 可以看全部/u, `出口照旧：\n${allCold}`);
   assert.equal(allCold.includes('qq:c2c:COLD'), false, allCold);
   assert.equal(allCold.includes('qq:group:OLD_CALL'), false, allCold);
   // 一个会话都没有（新装实例）：这一小段整段不出——与引入窗口之前逐字节相同
   const noSessions = renderContactNote({ ...facts, sessions: [] } as never, { nowMs });
   assert.equal(noSessions.includes('外部会话'), false, `没有会话就不出清单那段：\n${noSessions}`);
+});
+
+test('v111：最近 24 小时聊过天的群聊/单聊进清单（0 回复、无 @ 也算），超过 24 小时才收起', async () => {
+  const {
+    SESSION_RECENT_WINDOW_MS, renderContactNote, sessionListSelection,
+  } = await import('../src/model/self-brief.ts');
+  const nowMs = Date.parse('2026-12-16T12:00:00.000Z');
+  const hour = 60 * 60 * 1000;
+  const day = 24 * hour;
+  const iso = (at: number): string => new Date(at).toISOString();
+  const entry = (sid: string, chatType: string, at: number): Record<string, unknown> => ({
+    sid, chatType, channel: sid.startsWith('onebot:') ? 'onebot' : 'qq-official',
+    chatId: sid.split(':').at(-1), person: 'A', lastText: '在聊', lastSeenAt: iso(at),
+    messages: 3, label: null, readUpToSeq: 0, unread: 59,
+  });
+  const book = [
+    entry('qq:group:CHATTING', 'group', nowMs - 20 * 60 * 1000),  // 刚聊过的群：0 回复、无 @
+    entry('qq:c2c:DM_RECENT', 'c2c', nowMs - 30 * 60 * 1000),
+    entry('qq:group:OLDER', 'group', nowMs - SESSION_RECENT_WINDOW_MS - 1),
+    entry('qq:c2c:DM_OLDER', 'c2c', nowMs - SESSION_RECENT_WINDOW_MS - 1),
+  ];
+  const facts = { spokeTimes: new Map<string, number[]>(), mentionedAt: new Map<string, number>() };
+  const picked = sessionListSelection(book as never, facts, nowMs).map((row) => row.sid);
+  assert.deepEqual(picked.sort(), ['qq:c2c:DM_RECENT', 'qq:group:CHATTING'],
+    '24 小时内有活动的群聊和单聊都保留；差 1 毫秒出窗的收起');
+  // 边界：恰好 24 小时仍算最近
+  const edge = sessionListSelection([entry('qq:group:EDGE', 'group', nowMs - day)] as never, facts, nowMs)
+    .map((row) => row.sid);
+  assert.deepEqual(edge, ['qq:group:EDGE']);
+  // 渲染出来确实有那个只聊过天、她没回过的群，且带未读数
+  const note = renderContactNote({
+    ...facts, sessions: book, wakeChannel: null, qqOfficial: false, onebot: false, alertWebhook: false,
+  } as never, { nowMs });
+  assert.ok(note.includes('qq:group:CHATTING'), `刚聊过的群要在清单里：\n${note}`);
+  assert.match(note, /59 条没看/u);
+  assert.equal(note.includes('qq:group:OLDER'), false, '超过 24 小时、无 @、无回复的群要收起');
+});
+
+test('v112：限额私聊 3 个 + 群聊 3 个；多出来的同类会话计入「还有 N 个没列」', async () => {
+  const {
+    SESSION_GROUP_LIMIT, SESSION_LIST_MAX, SESSION_PRIVATE_LIMIT, renderContactNote, sessionListSelection,
+  } = await import('../src/model/self-brief.ts');
+  assert.equal(SESSION_PRIVATE_LIMIT, 3, '私聊限额 = 3');
+  assert.equal(SESSION_GROUP_LIMIT, 3, '群聊限额 = 3');
+  assert.equal(SESSION_LIST_MAX, 6, '总上限 = 私聊 3 + 群聊 3');
+  const nowMs = Date.parse('2026-12-16T12:00:00.000Z');
+  const minute = 60 * 1000;
+  const iso = (at: number): string => new Date(at).toISOString();
+  const entry = (sid: string, chatType: string, at: number): Record<string, unknown> => ({
+    sid, chatType, channel: sid.startsWith('onebot:') ? 'onebot' : 'qq-official',
+    chatId: sid.split(':').at(-1), person: 'A', lastText: '在聊', lastSeenAt: iso(at),
+    messages: 1, label: null, readUpToSeq: 0, unread: 1,
+  });
+  const group = (i: number) => entry(`qq:group:G${i}`, 'group', nowMs - (i + 1) * minute);
+  const dm = (i: number) => entry(`qq:c2c:D${i}`, 'c2c', nowMs - (i + 1) * minute);
+  const book = [0, 1, 2, 3, 4].flatMap((i) => [group(i), dm(i)]);
+  const facts = { spokeTimes: new Map<string, number[]>(), mentionedAt: new Map<string, number>() };
+  const picked = sessionListSelection(book as never, facts, nowMs).map((row) => row.sid);
+  assert.equal(picked.length, 6, '总共只留 3 个私聊 + 3 个群聊');
+  assert.deepEqual(picked.filter((sid) => sid.includes(':group:')).sort(), ['qq:group:G0', 'qq:group:G1', 'qq:group:G2'],
+    '群聊取最近活跃的前 3 个（G3/G4 被限额挡掉）');
+  assert.deepEqual(picked.filter((sid) => sid.includes(':c2c:')).sort(), ['qq:c2c:D0', 'qq:c2c:D1', 'qq:c2c:D2'],
+    '私聊取最近活跃的前 3 个（D3/D4 被限额挡掉）');
+
+  const note = renderContactNote({
+    ...facts, sessions: book, wakeChannel: null, qqOfficial: false, onebot: false, alertWebhook: false,
+  } as never, { nowMs });
+  assert.match(note, /还有 4 个会话没列/u, `被限额挡掉的 4 个要如实计数：\n${note}`);
+  assert.equal(note.includes('qq:group:G3'), false);
+  assert.equal(note.includes('qq:c2c:D3'), false);
 });
 
 // ── 频次素材**跨重启**：它只从日志折得出来（进程内存里不许有独一份） ──────────────────

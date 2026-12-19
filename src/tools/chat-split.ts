@@ -1,12 +1,11 @@
 /**
  * Irmia Agent — 聊天分段（speak 工具专用）
  *
- * 规则来自 YG 本人的口径，两句话就说完：
+ * 一级分段规则来自 YG 本人的口径：
  *
  *   **每个候选标点上只做一个决定——摘不摘它。摘了就分段，不摘就不断。**
  *
- * 没有中间态：不存在"留着符号却在那儿断开"，也不存在"摘了符号还接着写"。所以这套规则
- * 只有一个开关，读起来与做起来是同一件事。
+ * 长段的兜底可在保留标点的同时断开，把标点留在上一段。
  *
  *   | 标点 | 摘不摘 | 为什么 |
  *   |---|---|---|
@@ -84,14 +83,9 @@ export const SHORT_EXCLAIM_CHARS = 5;
 const SOFT_KEEP = new Set<string>(['？', '；', '…', '～']);
 
 /**
- * 兜底断点：切点只能落在这些字符**之后**，且切完不留尾巴。
- *
- * 分两类：`。` `，` `,` 与空格是"丢掉派"（断了就消失，下一段不带着它起头）；
- * 其余是**续写型**——问号、分号、冒号、破折号是**上一句的收尾**，切在它们身上时把它们
- * 留给上一段，下一段从新句子起头。这条修的是实测里「…把话拆成 29 | 条全发出去了」
- * （问号被留在了下一段的头上）。
+ * 长段可在这些标点之后断开。句号和逗号由 `trimTail` 摘除，其余留在上一段。
  */
-const CUT_AFTER = new Set<string>(['。', '，', ',', ' ', '　', '？', '；', '…', '～', '：', '—']);
+const CUT_AFTER = new Set<string>(['。', '，', ',', '？', '；', '…', '～', '：', '—']);
 
 /**
  * 切点**之后**不能是这些字符：它们是上一句的收尾，不该成为下一句的开头。
@@ -101,9 +95,6 @@ const CUT_AFTER = new Set<string>(['。', '，', ',', ' ', '　', '？', '；', 
 const NO_CUT_BEFORE = new Set<string>(['？', '！', '…', '；', '～', '：', '—',
   '」', '』', '）', ')', '》', '〉', '】', '〕', '”', '’',
   '.', ',', ';', ':', '!', '?']);
-
-/** 汉字（含扩展区）：只用来判"汉字 ↔ 非汉字"这个**兜底**断点，不参与一级断点 */
-const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
 
 /**
  * 成对符号的开闭：内部一律不切。
@@ -138,60 +129,11 @@ function pairFamily(ch: string): number {
   return -1;
 }
 
-/** 段长上限：超过它就找二级断点，再不行宁可不切 */
+/** 超过这个长度时尝试在附近的标点处分段。 */
 export const SPLIT_MAX_CHARS = 20;
-
-/**
- * 「汉字↔非汉字交界」算不算断点：两侧至少各有这么多个同侧字符。
- *
- * 旧规则见到交界就下刀，于是 `server.ts` 边上、`2.2MB 的 PNG` 里、`[image/jpeg: 哈希.jpg]`
- * 的词中间都被切过（实测 `我按规矩说的话其实落不到谁手上——你能看 | 见的只是对话流`）。
- * 取 3 是"两侧都够长才认"，短到 `在的 | 。` 这种就不认了；这个数只影响兜底，不影响一级断点。
- */
-const SPLIT_MIN_WORD_CHARS = 3;
 
 export interface SplitOptions {
   max?: number;
-  /** 注入随机源（测试用；缺省 Math.random）——破折号化开是加权随机的，用例要能钉住 */
-  random?: () => number;
-}
-
-/**
- * 破折号化开（用户 2026-10-02 的口径）：`——` 随机换成「，」「~」「...」「。」「！」，
- * **越往后概率越低**。
- *
- * 为什么：`——` 是书面语的连接号，真人聊天几乎不打；她写出来会显得像在写文章。
- * 换成什么由**加权随机**定（下面那张表）。
- *
- * **顺序**（用户 2026-10-02 更正）：切分时 `——` **不算断点**（连接号两边是同一口气），
- * 所以是"**先切、后化开**"——`splitForChat` 在返回前对每条做这件事。反过来先化开的话，
- * "换成逗号"会凭空多出一个断点，分段就不是她要的样子了。
- *
- * 表格（权重越大越常见）：`，` 40 / `~` 25 / `...` 15 / `。` 12 / `！` 8 —— 合计 100。
- * 两个注意：
- *   • 只认**中文双破折号** `——`（以及全角 `—`×2 的变体），ASCII 的 `--` 一律不动
- *     ——它在命令行、代码块、`--flag` 里是词的一部分（与"只认中文标点"同一条纪律）；
- *   • 代码块（``` 围栏）里的破折号**不动**：那是她要保留的原文，改写等于篡改她的输出。
- */
-export function softenDashes(text: string, random: () => number = Math.random): string {
-  if (!text.includes('—')) return text;
-  const table: ReadonlyArray<readonly [string, number]> = [
-    ['，', 40], ['~', 25], ['...', 15], ['。', 12], ['！', 8],
-  ];
-  const total = table.reduce((sum, [, weight]) => sum + weight, 0);
-  const pick = (): string => {
-    let roll = random() * total;
-    for (const [mark, weight] of table) {
-      roll -= weight;
-      if (roll < 0) return mark;
-    }
-    return table[table.length - 1]![0];
-  };
-  // 按代码块切成"可改写段 / 原样段"，只在可改写段里动手
-  const parts = text.split(/(```[\s\S]*?(?:```|$))/u);
-  return parts
-    .map((part) => (part.startsWith('```') ? part : part.replace(/—{2,}/gu, () => pick())))
-    .join('');
 }
 
 /** 中文计字口径：一个字算一个（`text.length` 会把 emoji 数成两个） */
@@ -221,31 +163,22 @@ export function pairsBalanced(text: string): boolean {
   return stack.length === 0;
 }
 
-/** 一条切好的段，外加"这一刀之后丢掉了什么"（续写型标点要跟着上一段走） */
-interface Piece {
-  text: string;
-  /** 切点处被摘掉的那个字符（'' = 没摘任何东西） */
-  dropped: string;
-}
-
 /**
  * 按一级断点切一段文本，切点处的标点丢弃；**成对符号内部不切**（栈式深度）。
  *
  * 收整篇文本（不是一行）：它内部要先认出 ``` 围栏，再把围栏内部整段保护起来。
  * 换行与句末标点同级——她自己分的行就是最准的边界。
  */
-function cutLine(text: string): Piece[] {
-  const out: Piece[] = [];
+function cutLine(text: string): string[] {
+  const out: string[] = [];
   let buffer = '';
-  let dropped = '';
   const stack: string[] = [];
   let inFence = false;
   let fenceMarker = '';
 
-  /** 收一段；`at` 是这一段的切点处摘掉的字符 */
-  const flush = (at: string): void => {
+  const flush = (): void => {
     const piece = buffer.trim();
-    if (piece !== '') out.push({ text: piece, dropped: at });
+    if (piece !== '') out.push(piece);
     buffer = '';
   };
 
@@ -254,15 +187,13 @@ function cutLine(text: string): Piece[] {
     const fence = /^\s*(```|~~~)/u.exec(part);
     if (fence !== null) {
       if (!inFence) {
-        flush(dropped);
-        dropped = '';
+        flush();
         buffer = part;
         inFence = true;
         fenceMarker = fence[1]!;
       } else if (part.trimStart().startsWith(fenceMarker)) {
         buffer += part;
-        flush('');
-        dropped = '';
+        flush();
         inFence = false;
         fenceMarker = '';
       } else {
@@ -289,8 +220,7 @@ function cutLine(text: string): Piece[] {
       const atTop = stack.length === 0;
       // 换行与「一定摘」的句末标点同级：换行本身就是句子结束（句号是书面语，所以它消失、它不留）
       if (atTop && (ch === '\n' || ALWAYS_STRIP.has(ch))) {
-        flush(dropped);
-        dropped = ch;
+        flush();
         continue;
       }
       // 叹号：短句留着它（「好！」摘了就没了那股劲），长句摘掉并断开
@@ -300,8 +230,7 @@ function cutLine(text: string): Piece[] {
           buffer += ch;
           continue;
         }
-        flush(dropped);
-        dropped = ch;
+        flush();
         continue;
       }
       // 问号、分号、省略号、波浪号、顿号：不摘也不断——它们本身就是停顿的表情
@@ -313,43 +242,23 @@ function cutLine(text: string): Piece[] {
       buffer += ch;
     }
   }
-  flush(dropped);
+  flush();
   return out;
 }
 
 /**
- * 过长的一段：在标点、空格或"汉字↔非汉字交界"处切；**找不到断点就停手，剩下的整段留下**。
- *
- * 中文没空格，硬切一定从词中间劈开——实测就切出过「…拆成 29 | 条全发出去了」与
- * 「你能看 | 见的只是对话流」。一条长消息比一个被劈开的词好看得多，所以宁可放长也不硬切。
- *
- * 断点只有三类，且必须是"一个成分的边界"（判据见下）：
- *
- *   ① 空格（半角/全角）；
- *   ② 标点：切在它**之后**；丢不掉的（问号、冒号、破折号…）留给上一段，下一段从新句子起头；
- *   ③ **汉字 ↔ 非汉字交界**——只在①②都找不到时才用，且判据收紧到"两边都成词"：
- *      非汉字那一侧要连续 ≥ `SPLIT_MIN_WORD_CHARS` 个同侧字符（这样 `在的 | 。` 不算交界，
- *      而 `…你手上—— | 你能看见的` 算）。它修的是旧规则"见到交界就下刀"留下的
- *      `[image/jpeg: 哈希 | .jpg]`、`你能看 | 见的` 这类切法（2026-10-02 收窄）。
- *
- * **成对符号内部不切**（与 `cutLine` 同一个栈口径）：`[image/jpeg: 哈希.jpg]` 是一个整体，
- * 顶端被字数封顶截断时也不许把 `[` 与 `]` 分到两条消息里——实测 seq 3989/3991 就是这么劈的。
+ * 在长段前 `max` 字内寻找成对符号之外的标点，找不到就保留整段。
+ * 空格和中英文交界保留在同一气泡内，例如「这个 React 组件」。
  */
-function splitLong(piece: Piece, max: number): Piece[] {
-  const text = piece.text;
-  if (charCount(text) <= max) return [piece];
+function splitLong(text: string, max: number): string[] {
   const minPiece = Math.max(2, Math.floor(max / 3));
-  const minWord = SPLIT_MIN_WORD_CHARS;
-  const out: Piece[] = [];
+  const out: string[] = [];
   let rest = text;
-  let carried = piece.dropped;
   while (charCount(rest) > max) {
     const window = [...rest].slice(0, max).join('');
     const beyond = [...rest].slice(max, max + 1).join('');
     const open: string[] = []; // 开着的成对符号（栈）：非空即"这一刀不许落在这儿"
     let cut = -1;
-    let cutChar = '';
-    let pending = -1; // ①② 都不成时，这里放"汉字↔非汉字交界"的兜底切点
     for (let i = 0; i < window.length; i += 1) {
       const ch = window[i]!;
       if (FAMILY_OPEN.has(ch)) {
@@ -362,41 +271,19 @@ function splitLong(piece: Piece, max: number): Piece[] {
       }
       if (open.length > 0) continue; // 成对符号内部：一个切点都不许有
       if (i < minPiece - 1) continue; // 太靠前就不切（不然会切出「好」这种孤零零一段）
+      if (!CUT_AFTER.has(ch)) continue;
       const next = window[i + 1] ?? beyond;
       if (NO_CUT_BEFORE.has(next)) continue; // 下一段不许以收尾标点起头
-      if (ch === ' ' || ch === '　' || CUT_AFTER.has(ch)) {
-        // 空格后面还是汉字 → 这不是**词与词**的边界，只是中英混排的习惯性空格
-        // （实测 `slice、I11 的 data/events 禁区`）。在这种地方下刀会切出
-        // 「slice、I11 | 的 data/events」这种把定语与中心语劈开的形态，所以跳过它，
-        // 继续往前找真正的句读断点；找不到就整段留着（"宁可放长也不硬切"）。
-        if ((ch === ' ' || ch === '　') && CJK.test(next)) continue;
-        cut = i + 1;
-        cutChar = ch;
-        break;
-      }
-      // 兜底：只有两边都成词的交界才算断点（左 ≥ SPLIT_MIN_WORD_CHARS、右 ≥ SPLIT_MIN_WORD_CHARS）
-      if (pending < 0 && next !== '' && CJK.test(ch) !== CJK.test(next)) {
-        let left = 0;
-        for (let k = i; k >= 0 && CJK.test(window[k]!) === CJK.test(ch); k -= 1) left += 1;
-        let right = 0;
-        for (let k = i + 1; k < window.length && CJK.test(window[k]!) === CJK.test(next); k += 1) right += 1;
-        if (left >= minWord && right >= minWord) pending = i + 1;
-      }
+      cut = i + 1;
+      break;
     }
-    if (cut <= 0) cut = pending;
     if (cut <= 0) break; // 没有断点：不硬切，剩下的整段作为一条
     const headText = rest.slice(0, cut).trim();
-    if (headText !== '') out.push({ text: headText, dropped: carried });
-    carried = segTailChar(cutChar);
+    if (headText !== '') out.push(headText);
     rest = rest.slice(cut).trim();
   }
-  if (rest !== '') out.push({ text: rest, dropped: carried });
+  if (rest !== '') out.push(rest);
   return out;
-}
-
-/** 这一刀摘掉的字符：空格与句读是"丢掉派"，其余（问号、冒号…）跟着上一段走 */
-function segTailChar(ch: string): string {
-  return ch === ' ' || ch === '　' || ALWAYS_STRIP.has(ch) ? ch : '';
 }
 
 /**
@@ -424,26 +311,23 @@ export function splitForChat(text: string, options: SplitOptions = {}): string[]
   if (trimmed === '') return [];
 
   // ① 太短不拆：整段作为一条（先于一切其它规则）
-  if (charCount(trimmed) < SPLIT_MIN_CHARS) return [softenDashes(trimmed, options.random)];
+  if (charCount(trimmed) < SPLIT_MIN_CHARS) return [trimmed];
 
   // ② 成对符号配不齐就保守：整段不拆（宁可一次说完，也不切进括号里）
-  if (!pairsBalanced(trimmed)) return [softenDashes(trimmed, options.random)];
+  if (!pairsBalanced(trimmed)) return [trimmed];
 
   // ③ 选切点。不在外面按行预切：cutLine 要把 ``` 围栏当成整体看，预先拆行会让它再也
   // 认不出 fence（换行本身已由 cutLine 当断点处理，无需另切一道）。
-  const out: Piece[] = [];
+  const out: string[] = [];
   for (const piece of cutLine(trimmed)) {
     // 代码块整段保留：它内部的行长与标点都不该被拆
-    if (/^\s*(```|~~~)/u.test(piece.text)) {
+    if (/^\s*(```|~~~)/u.test(piece)) {
       out.push(piece);
       continue;
     }
     out.push(...splitLong(piece, max));
   }
-  // ④ **先切、后化开**（用户 2026-10-02 更正）：`——` 在切分时**不算断点**（它是连接号，
-  //    两边是同一口气），切完再把每条里的 `——` 加权随机换成 ，/~ /.../。/！
-  //    ——顺序反了的话「换成逗号」会凭空多出一个断点，那不是她要的分段。
   return out
-    .map((p) => softenDashes(trimTail(p.text), options.random))
+    .map(trimTail)
     .filter((seg) => seg !== '');
 }

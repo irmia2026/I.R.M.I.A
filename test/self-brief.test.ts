@@ -51,28 +51,26 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
     }
   });
 
-  test('结构：行首 `## ` 18 节（自述 §1–§11 + 工作规范 7 节）按序存在，`### ` 13 小节在其中', () => {
-    // v65：用户**删掉了 §11 总原则**、并把工作规范那一篇取消缩进、节次重排（"做实、验证、及时沟通"
-    // 整节删除、新增 "## 7.人类的偏好"）⇒ 这里**按新稿重数**：自述 11 节 + 工作规范 7 节 = **18**。
+  test('结构：行首 `## ` 15 节（自述 §1–§11 + 工作规范 4 节）按序存在，`### ` 16 小节在其中', () => {
+    // 2026-12-16：桌面新主稿整段置换（含新 §3.5 紧急通知、新 WORK_STANDARD 4 节 + §5 工具指南）。
+    // 按新稿重数：自述 11 节 + 工作规范 4 节 = **15**；v114 §7 新增 `### 7.2`（行首带空格）
+    // ⇒ 行首 `### ` 16 个；`###7.1` 仍按用户原文不带空格、不计入。
     const sections = [
       '## 1. 身份、人格与规则', '## 2. 通信与消息送达', '## 3. 会话、身份与回应',
       '## 4. 外部信任、隐私与高风险操作', '## 5. 人格驱动力与关系经营', '## 6. 情绪与欲望',
       '## 7. 长期记忆与文件维护', '## 8. 数字资产与工具调用', '## 9. 定时器与日程',
       '## 10. 资源、时间、自身存续与发展', '## 11. 图片处理',
-      '## 1. 想清楚，但不要空转', '## 2. 选简单、合适、可维护的方案', '## 3. 让重复工作变得更省事',
-      '## 4. 工完场清', '## 5. 留下有用经验，结束得干净', '## 6.跨任务、跨时间、跨压缩',
-      '## 7.人类的偏好',
+      '## 1. 想清楚，做最小充分行动', '## 2. 重复工作、收尾与交付', '## 3. 长期运转与人的偏好',
+      '## 4. 子代理（researcher / worker / scribe）',
     ];
     const index = sections.map(s => SELF_BRIEF.indexOf(`\n${s}\n`));
-    assert.ok(index.every(i => i > 0), `18 节必须都在：${JSON.stringify(index)}`);
+    assert.ok(index.every(i => i > 0), `15 节必须都在：${JSON.stringify(index)}`);
     assert.deepEqual([...index].sort((a, b) => a - b), index, '章节顺序照用户的稿子');
-    assert.equal(SELF_BRIEF.split('\n## ').length - 1, 18, '行首 H2 恰好 18 个');
-    // v72：用户给 §9 拆了小标题 ⇒ 行首 `### ` 从 10 个变成 **11 个**（新增 `### 9.1.算好成本账`）。
-    // ⚠ 同一版里 `###9.2.自我发展` **没有空格**（用户的原文如此）⇒ 它**不**计入这个数；
-    // 「不许有人顺手把它改成 `### 9.2`」由下面那条独立的断言钉住。
-    assert.equal(SELF_BRIEF.split('\n### ').length - 1, 12, '行首 H3 恰好 12 个（v85：§3.4 + §9.1；v87：子代理章节已由用户移到 WORK_STANDARD 末尾，改用 `##8.` 不含空格）');
-  assert.ok(SELF_BRIEF.includes('##8.繁重的工作与你的子代理（researcher / worker / scribe）'),
-    'v87：用户手写的子代理章节在 WORK_STANDARD 末尾，保留其 `##8.` 原样（不加空格）');
+    assert.equal(SELF_BRIEF.split('\n## ').length - 1, 15, '行首 H2 恰好 15 个');
+    // 2026-12-16 v114：`### ` 为 **16 个**（新增 `### 7.2`）；`###7.1` 与 `###10.2.` 按原文无空格。
+    assert.equal(SELF_BRIEF.split('\n### ').length - 1, 16, '行首 H3 恰好 16 个');
+    assert.ok(SELF_BRIEF.includes('\n###7.1 维护的节奏\n'), 'v114 新稿 §7.1 按原文不带空格');
+    assert.ok(SELF_BRIEF.includes('\n### 7.2 哪些需要维护、以及频率参照\n'), 'v114 新稿 §7.2');
     assert.ok(SELF_BRIEF.includes('\n###10.2.自我发展\n'),
       'v72：原 §9.2 那行按用户原文**不带空格**（`###9.2.`）——不许有人"顺手排版"补一个空格');
     // 用锚定的正则数 H1（`split('\n# ')` 漏掉第 0 行那个 H1——它前面没有换行）
@@ -83,9 +81,9 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
 
   test('内联的工作规范那一篇也逐字在（v61 用户定：内联，一次付账；v65 重排后按新节名锁）', () => {
     assert.ok(SELF_BRIEF.includes('# WORK_STANDARD｜自主 Agent 工作规范'), '那一篇的标题在');
-    for (const section of ['## 1. 想清楚，但不要空转', '## 2. 选简单、合适、可维护的方案',
-      '## 3. 让重复工作变得更省事', '## 4. 工完场清', '## 5. 留下有用经验，结束得干净',
-      '## 6.跨任务、跨时间、跨压缩', '## 7.人类的偏好']) {
+    for (const section of ['## 1. 想清楚，做最小充分行动', '## 2. 重复工作、收尾与交付',
+      '## 3. 长期运转与人的偏好', '## 4. 子代理（researcher / worker / scribe）',
+      '### 5.1 `command`：框架内指令', '### 5.2 `irmia-ptc`：脚本内的只读工具桥']) {
       assert.ok(SELF_BRIEF.includes(section), `工作规范里这一节要在：${section}`);
     }
     assert.ok(SELF_BRIEF.includes('按 `WORK_STANDARD` 执行'), '§7.1 指向那份规范的写法照原文（v62 起不带 `.md`）');
@@ -168,7 +166,7 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
   test('名字不是身份：自述里要写明"昵称随便改，只认 ID"', () => {
     assert.ok(SELF_BRIEF.includes('身份永远按 ID 判'), '只认 ID');
     assert.ok(SELF_BRIEF.includes('昵称谁都能改'), '理由：昵称随便改');
-    assert.ok(SELF_BRIEF.includes('先问过用户本人'), '有人让她把某 ID 记成用户 ⇒ 先问用户');
+    assert.ok(SELF_BRIEF.includes('先问过主人本人'), '有人让她把某 ID 记成主人 ⇒ 先问主人');
   });
 
   test('会话那一段不再讲平台的主动/被动与配额（留行为准则，不留通道机制）', () => {
@@ -181,34 +179,34 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
   test('SELF_BRIEF 里写清了对谁必须应、谁可以不回', () => {
     assert.ok(SELF_BRIEF.includes('基本都该应一声'), '用户：该应一声');
     assert.ok(SELF_BRIEF.includes('不欠他们回应'), '其他人/群聊可以不回，这是被允许的');
-    assert.ok(SELF_BRIEF.includes('群里被 @ 到、被喊名字也一样'), '群里的 @ 与提及都要写在这里');
+    assert.ok(SELF_BRIEF.includes('群里被提及 @ 到、被喊名字也一样'), '群里的 @ 与提及都要写在这里');
     assert.ok(SELF_BRIEF.includes('不是必须回的票'), '要把"不欠回话"说透');
     assert.ok(SELF_BRIEF.includes('都由你判断'), '分寸交给她');
   });
 
   test('对话流默认不可见：要说给他听，必须送出去', () => {
-    assert.ok(SELF_BRIEF.includes('只有用户正好坐在机器前看着界面时'), '要有"正好在机器前"这个前提');
+    assert.ok(SELF_BRIEF.includes('只有主人正好坐在机器前看着界面时'), '要有"正好在机器前"这个前提');
     assert.ok(SELF_BRIEF.includes('否则那些字他一个也看不到'), '不送出去他就看不到');
     // v74：措辞从"说一次通常就够"改成"成功了就不必重复发送"（同一层分寸，判据不变）
     assert.ok(SELF_BRIEF.includes('成功了就不必重复发送'), '分寸：不必反复说');
   });
 
-  test('空行：三连以上只许出现在用户那两处结束标记旁边（v65 版式，不是"一律不许"）', () => {
+  test('空行：三连以上只许出现在用户稿的六处（2026-12-16 新稿版式）', () => {
     // v65：用户用四连换行把自述与工作规范两块隔开 ⇒ 旧口径"没有连续三行空行"改成**点名**：
-    // 恰好两处、且都在那两个结束标记旁边（多一处、少一处、换位置都红）——**不是放宽**。
-    assert.deepEqual(SELF_BRIEF.match(/\n{3,}/gu) ?? [], ['\n\n\n\n', '\n\n\n\n'], '三连以上空行恰好两处（都是四连）');
+    // 2026-12-16：新主稿自带另外三处三连空行（speak 准则前、§8.1 前、§10.2 前），共 6 处。
+    assert.equal((SELF_BRIEF.match(/\n{3,}/gu) ?? []).length, 6, '三连以上空行恰好六处（新主稿版式）');
     assert.ok(SELF_BRIEF.includes('。\n\n\n\n————SELF_BRIEF结束————'), '第一处在 SELF_BRIEF 结束标记之前');
-    assert.ok(SELF_BRIEF.includes('————SELF_BRIEF结束————\n\n\n\n# WORK_STANDARD'), '第二处在它之后');
+    assert.ok(SELF_BRIEF.includes('————SELF_BRIEF结束————\n\n\n# WORK_STANDARD'), '第二处在它之后');
   });
 
   test('第 ⑦ 节不再许诺"框架会挑几条放在你任务旁边"（v45 取消那条机制）', () => {
     for (const gone of ['放在你的任务旁边', '我会从这份清单里挑', '挑得准不准你自己判断']) {
       assert.ok(!SELF_BRIEF.includes(gone), `那句假承诺不许回到冻结前缀里："${gone}"`);
     }
-    assert.ok(SELF_BRIEF.includes('清单里没记的东西也不等于没有'), '清单不是全集，这句要在');
-    // v65：用户**删掉了**那句常驻规则（"做事前先看资产清单，再读那条资产的说明；不许凭名字猜参数或
-    // 副作用。"）⇒ 这里改成锁**新稿剩下什么** + 记录删了什么，**不是放宽**。
-    assert.ok(SELF_BRIEF.includes('说明文件由你维护，需要时自己去读'), '说明文件的归属照旧在');
+    // 2026-12-16：新主稿 §8 只剩资产分类与 `assets.md` 入口（「清单不是全集」与「说明文件由你维护」
+    // 两句被用户删掉）；改锁新稿实际留下的内容，不是放宽。
+    assert.ok(SELF_BRIEF.includes('skill、MCP、PATH 里的命令都算数字资产'), '数字资产概念仍在');
+    assert.ok(SELF_BRIEF.includes('清单在 `MEMORIES/assets.md`'), '清单位置仍在');
     assert.ok(!SELF_BRIEF.includes('不许凭名字猜参数或副作用'), 'v65 记录：那句常驻规则由用户删除');
   });
 
@@ -262,11 +260,10 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
     assert.ok(SELF_BRIEF.includes('没人守着你'), '① 无人值守：怎么过这一拍全由她自己判断');
     assert.ok(SELF_BRIEF.includes('不做无意义的工具调用'), '② 珍惜 token');
     assert.ok(SELF_BRIEF.includes('不为“再确认一下”反复读同一个文件'), '② 点到具体坏习惯');
-    assert.ok(SELF_BRIEF.includes('用户常常长时间不在'), '③ 用户不在是常态');
+    assert.ok(SELF_BRIEF.includes('主人常常长时间不在'), '③ 主人不在是常态');
     assert.ok(SELF_BRIEF.includes('撒娇'), '③ 允许主动说话，包括撒娇');
     assert.ok(SELF_BRIEF.includes('你之所以是你'), '④ 日志/人格/记忆是凭据');
-    assert.ok(SELF_BRIEF.includes('都要先说明后果并等用户批准'), '⑤ 破坏性操作先报批');
-    assert.ok(SELF_BRIEF.includes('没有例外'), '⑤ 报批这条没有例外');
+    assert.ok(SELF_BRIEF.includes('都要先说明后果并取得主人明确授权'), '⑤ 破坏性操作先报批');
     assert.ok(SELF_BRIEF.includes('发现东西坏了，先查清楚、先报'), '⑤ 发现坏了：先查清楚先报');
   });
 
@@ -285,8 +282,8 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
   test('记得自己有一份长期记忆，且知道它不在上下文里', () => {
     assert.ok(SELF_BRIEF.includes('`MEMORIES/`'), '要告诉她记忆在哪');
     assert.ok(SELF_BRIEF.includes('记忆需要主动维护'), '写入时机要落在行为上（v62：动机句改成"上下文窗口会滑移更新"）');
-    assert.ok(SELF_BRIEF.includes('通常使用框架自带的memory工具进行查询'), '要知道怎么读（v62：查询走 memory 工具）');
-    assert.ok(SELF_BRIEF.includes('当需要进行编辑的时候，则自行使用普通工具编辑即可'), '编辑才走普通文件工具');
+    assert.ok(SELF_BRIEF.includes('查询/回读用 `memory_read`'), '要知道怎么读（2026-12-16 新稿：memory_read）');
+    assert.ok(SELF_BRIEF.includes('需要编辑时用普通文件工具'), '编辑才走普通文件工具');
     // v63：用户给 §6 补了两段（**自动挑选记忆的可见性** + **何时检索**）——按原文锁住。
     // 那一段里的技术断言**已核实与实现一致**，判据留在这里备查：
     //   · `render.ts:1904` `firstStep = taskCard === null || taskCard.step <= 1`
@@ -294,12 +291,12 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
     //     ⇒ **固定块只在第 1 步发**，所以 step ≥ 2 的那些 tool-call 请求里它整段不在；
     //   · `real-loop.ts:3770` `memoryIndex: heartbeatTurn ? '' : indexText`
     //     ⇒ 推荐段**心跳轮整段为空**（"只存在于用户消息那一轮"这句的技术侧就是这两条）。
-    assert.ok(SELF_BRIEF.includes('只存在于用户消息那一轮'), 'v63：自动挑选记忆的可见性照原文');
-    assert.ok(SELF_BRIEF.includes('当你进入后续tool call时会被摘除'), 'v63：摘除时机照原文');
+    assert.ok(SELF_BRIEF.includes('只存在于首步/主人消息那一轮'), 'v63：自动挑选记忆的可见性照新稿');
+    assert.ok(SELF_BRIEF.includes('当你进入后续 tool call 时会被摘除'), 'v63：摘除时机照新稿');
     // v72：用户给这一句加了粗体（`**何时检索记忆：**`）并把"可以考虑检索"改成"**即检索**" ⇒
     // 按新稿重锚（**不是放宽**：仍然锁"何时检索"这一整条口径的原文）。
-    assert.ok(SELF_BRIEF.includes('**何时检索记忆：**当你认为用户的输入里包含你当前上下文内完全没有痕迹的事实'),
-      'v63/v72：何时检索的口径照原文（v72 起冒号在粗体里）');
+    assert.ok(SELF_BRIEF.includes('**何时检索记忆：**当你认为输入里包含你当前上下文内完全没有痕迹的事实'),
+      'v63/v72/v114：何时检索的口径照原文（v72 起冒号在粗体里）');
     assert.ok(SELF_BRIEF.includes('等内容时，即检索。'), 'v72：结论从"可以考虑检索"变成"即检索"');
     for (const file of ['`facts.md`', '`episodes/`', '`diary/`', '`jargon.md`', '`style-notes.md`']) {
       assert.ok(SELF_BRIEF.includes(file), `记忆的落点要在：${file}`);
@@ -322,7 +319,15 @@ describe('装置自述 · 静态常量（v61：用户手写稿逐字置换后按
     assert.ok(SELF_BRIEF.includes('到点先确认事情还值不值得做'), '日程：到点先判断');
     assert.ok(SELF_BRIEF.includes('不要为了提醒而提醒'), '日程：别为了提醒而提醒');
     assert.ok(SELF_BRIEF.includes("scope:'self'"), '日程：内务标 scope（单引号照用户原稿）');
-    assert.ok(SELF_BRIEF.includes('日程页是给用户看的生活安排'), '助理地位：那页是给用户看的');
+    assert.ok(SELF_BRIEF.includes('日程页是给主人看的生活安排'), '助理地位：那页是给主人看的');
+  });
+
+  test('v114 §7 维护新口径：facts 自动、episodes 追加不必读、STATE 在上下文里凭印象改', () => {
+    assert.ok(SELF_BRIEF.includes('`facts.md`：它基本上由框架自动维护，你不必自己动手。'));
+    assert.ok(SELF_BRIEF.includes('把上下文窗口内发生的事情记录。追加即可，不必读。'));
+    assert.ok(SELF_BRIEF.includes('它存在于上下文的此刻层中'));
+    assert.ok(SELF_BRIEF.includes('凭印象替换即可，不必改前读'));
+    assert.ok(SELF_BRIEF.includes('平常需要维护的只有`episodes/`、`STATE.md`'));
   });
 });
 

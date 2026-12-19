@@ -23,6 +23,22 @@ import { defaultVisibility } from '../src/log/types.ts';
 import { estimateTokens } from '../src/tools/registry.ts';
 import type { AppEvent, BudgetConsumed } from '../src/log/types.ts';
 
+test('token estimation preserves Unicode code-point counts and the original CJK ranges', () => {
+  const reference = (value: string): number => {
+    let cjk = 0;
+    let other = 0;
+    for (const char of value) {
+      if (/[\u2e80-\u9fff\u3000-\u303f\uff00-\uffef]/u.test(char)) cjk++;
+      else other++;
+    }
+    return Math.ceil(cjk / 1.5 + other / 4);
+  };
+  const allCodeUnits = Array.from({ length: 0x10000 }, (_, code) => String.fromCharCode(code)).join('');
+  for (const value of ['', 'ASCII\n/123', '中Ａ文。🧑‍💻𠀀e\u0301', '\ud800abc\udc00', allCodeUnits, allCodeUnits.repeat(2)]) {
+    assert.equal(estimateTokens(value), reference(value));
+  }
+});
+
 // ──────────────────────────────── 脚手架 ────────────────────────────────
 
 const T0_MS = Date.parse('2026-03-01T00:00:00.000Z');

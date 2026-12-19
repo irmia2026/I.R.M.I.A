@@ -29,7 +29,7 @@ extension _LogsPanels on _LogsPageState {
     final peak = tokenSeries.isEmpty ? 0 : tokenSeries.reduce((a, b) => a > b ? a : b).round();
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(26, 16, 26, 30),
+      padding: const EdgeInsets.fromLTRB(26, 16, 26, 21),
       children: [
         Row(
           children: [

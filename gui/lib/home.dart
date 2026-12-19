@@ -131,10 +131,11 @@ int? _badgeOf(AppState state, PageEntry page) {
   return null;
 }
 
-/// 导航文案：新入口走文案表（英文界面下是 Subagents）；其余旧入口维持原样，
-/// 不在这轮做一次全局重命名（那会把既有页面的中文测试断言一起带偏）。
-String _navLabel(AppStrings strings, PageEntry page) =>
-    page.id == 'subagents' ? strings.navSubagents : page.label;
+/// 导航文案：新入口走文案表（英文界面下是 Subagents）；其余旧入口维持原样。
+String _navLabel(AppStrings strings, PageEntry page) => switch (page.id) {
+  'subagents' => strings.navSubagents,
+  _ => page.label,
+};
 
 class _Brand extends StatelessWidget {
   const _Brand({required this.state});

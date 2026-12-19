@@ -113,9 +113,7 @@ async function call(fx: Fixture, args: unknown): Promise<ToolHandlerResult> {
 }
 
 async function delegateTask(fx: Fixture, task: string): Promise<string> {
-  const def = fx.registry.get('delegate');
-  assert.notEqual(def, null, 'delegate 工具必须已注册');
-  const result = await def!.handler({task}, ctxOf(fx));
+  const result = await call(fx, {action: 'create', task});
   assert.equal(result.isError, undefined, result.content);
   return (JSON.parse(result.content) as {agentId: string}).agentId;
 }
@@ -129,17 +127,17 @@ async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<void> {
   assert.fail(`等待条件超时（${timeoutMs}ms）`);
 }
 
-test('启用后父工具清单：只有 delegate + subagent，旧三件不再注册', async (t) => {
+test('启用后父工具清单：只有 subagent，旧 delegate 与三件 subagent_* 不再注册', async (t) => {
   const fx = await make(t);
-  assert.deepEqual(fx.tools.map((def) => def.name), ['delegate', 'subagent']);
-  assert.deepEqual([...SUBAGENT_TOOL_NAMES], ['delegate', 'subagent']);
-  assert.ok(fx.registry.has('delegate'), 'delegate 必须在');
+  assert.deepEqual(fx.tools.map((def) => def.name), ['subagent']);
+  assert.deepEqual([...SUBAGENT_TOOL_NAMES], ['subagent']);
+  assert.equal(fx.registry.has('delegate'), false, 'delegate 已并入 subagent 的 create');
   assert.ok(fx.registry.has('subagent'), 'subagent 必须在');
-  for (const gone of ['subagent_message', 'subagent_cancel', 'subagent_status']) {
+  for (const gone of ['delegate', 'subagent_message', 'subagent_cancel', 'subagent_status']) {
     assert.equal(fx.registry.get(gone), null, `${gone} 不许再注册（每轮都要为它付 schema）`);
   }
   const modelNames = fx.registry.listForModel({includeDestructive: true}).map((spec) => spec.name);
-  assert.equal(modelNames.filter((name) => name === 'delegate').length, 1);
+  assert.equal(modelNames.filter((name) => name === 'delegate').length, 0);
   assert.equal(modelNames.filter((name) => name === 'subagent').length, 1);
 });
 
@@ -258,6 +256,29 @@ test('subagent message：运行中入 inbox（queued=true），当前轮结束�
   await waitFor(() => fx.manager.status(agentId)?.status === 'completed');
 });
 
+test('子代理仍在排队时改令：首轮同时保留原委派和补充', async t => {
+  const notes: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fx = await make(t, { runTurnFn: async (_deps, wakes) => {
+    const note = wakes.filter(wake => wake.type === 'wake/manual').map(wake => wake.data.note).join('\n');
+    notes.push(note);
+    if (note.includes('占住并发槽')) await gate;
+    return {kind: 'completed'};
+  } });
+  t.after(release);
+  fx.config.subagents.maxConcurrent = 1;
+  await delegateTask(fx, '占住并发槽');
+  const agentId = await delegateTask(fx, '读并整理会议记录');
+  assert.equal(fx.manager.status(agentId)?.status, 'queued');
+  assert.equal((await call(fx, {action: 'message', agentId, message: '写入原文件'})).isError, undefined);
+  assert.equal((await call(fx, {action: 'message', agentId, message: '先别改原文件', interrupt: true})).isError, undefined);
+  release();
+  await waitFor(() => fx.manager.status(agentId)?.status === 'completed');
+  assert.match(notes[1]!, /读并整理会议记录[\s\S]*写入原文件[\s\S]*先别改原文件/u);
+  assert.equal(notes.length, 2, '旧补充已经进了改令批次，随后不应单独再跑');
+});
+
 test('subagent cancel：运行中触发 AbortSignal，状态 cancelled', async (t) => {
   let seenSignal: AbortSignal | null = null;
   const fx = await make(t, {
@@ -309,7 +330,7 @@ test('subagent 参数错误：缺 action / 未知 action / 缺 agentId / 空 mes
   const fx = await make(t);
   const cases: Array<[string, unknown, RegExp]> = [
     ['缺 action', {}, /缺少必填参数 action/u],
-    ['未知 action', {action: 'kill'}, /action 只能是 status \/ message \/ cancel/u],
+    ['未知 action', {action: 'kill'}, /action 只能是 create \/ status \/ message \/ cancel/u],
     ['message 缺 agentId', {action: 'message', message: 'x'}, /缺少必填参数 agentId/u],
     ['cancel 缺 agentId', {action: 'cancel'}, /缺少必填参数 agentId/u],
     ['message 空串', {action: 'message', agentId: 'sub-0000000000000000', message: '   '},
@@ -324,7 +345,7 @@ test('subagent 参数错误：缺 action / 未知 action / 缺 agentId / 空 mes
   }
 });
 
-test('子代理内部：schema 保留 delegate/subagent，执行期递归 guard 拒绝', async (t) => {
+test('子代理内部：schema 保留 subagent，执行期递归 guard 拒绝', async (t) => {
   let childRegistry: ToolRegistry | null = null;
   const fx = await make(t, {
     runTurnFn: async (deps) => {
@@ -336,11 +357,11 @@ test('子代理内部：schema 保留 delegate/subagent，执行期递归 guard 
   await waitFor(() => fx.manager.status(agentId)?.status === 'completed');
   assert.notEqual(childRegistry, null);
 
-  for (const name of ['delegate', 'subagent']) {
-    const def = childRegistry!.get(name);
-    assert.notEqual(def, null, `${name} 的 schema 必须保留（禁用不摘除）`);
-    const result = await def!.handler({action: 'status'}, ctxOf(fx));
-    assert.equal(result.isError, true, `${name} 必须执行期拒绝`);
+  const def = childRegistry!.get('subagent');
+  assert.notEqual(def, null, 'subagent 的 schema 必须保留（禁用不摘除）');
+  for (const args of [{action: 'status'}, {action: 'create', task: '不许递归'}] ) {
+    const result = await def!.handler(args, ctxOf(fx));
+    assert.equal(result.isError, true, '子代理调用 subagent 必须执行期拒绝');
     assert.equal(result.error?.code, 'depth-exceeded');
   }
   // 「subagent 不得变成可递归创建」：子代理里那次调用没有真的建出第三个会话

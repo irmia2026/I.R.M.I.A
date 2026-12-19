@@ -9,7 +9,9 @@
  * 具体工具按需填。
  */
 
-import type { SideEffect } from '../log/types.js';
+import type { SideEffect, ToolResultStatus } from '../log/types.js';
+import type { NewUserInput } from '../channel/user-input.js';
+import type { ListForModelOptions, ToolRegistry } from './registry.js';
 
 // ──────────────────────────────── 对外类型（与 schema §10 逐字对齐） ────────────────────────────────
 
@@ -20,6 +22,10 @@ export interface ToolContext {
   callId: string;
   turn: number;
   step: number;
+  /** 同一轮模型上下文的身份；增量观察只在接收者确有基线时复用。 */
+  observationScope?: string;
+  /** 会阻止当前发言的输入：请求之后到达，或尚未纳入本轮的同会话批次。 */
+  newUserInput?: (sid: string) => NewUserInput | null;
   /** 取消信号。工具必须响应：超时后仍在后台跑的 handler 会制造"日志说没成、现实成了"的假阴性 */
   signal: AbortSignal;
   /**
@@ -32,17 +38,19 @@ export interface ToolContext {
    * 现在只有 `speak` 用它（它天然是"慢"工具，会在几十秒里一直占着人）。
    */
   interruptEpoch?: () => number;
-  /**
-   * 「有人插话」的销账口：**只在她真被打断时**调它，把打断她的那条唤醒（`userSpoke()` 给的
-   * `wakeSeq`）补记进本轮的认领账。
-   *
-   * 为什么非记不可：那条唤醒是在 turn 进行中到的，从没进过本轮开头那一笔记账；
-   * 她已经因为看见它而被打断了，账上不留痕，它就会留在待办队列里——
-   * 下一轮被重新认领，同一个问题再答一遍（docs/review.md「未了结」）。
-   * 账本仍由循环层写，工具只报告"我真被打断了"这个事实。
-   */
+  /** 旧独立调用方的兼容口。生产循环不再注入：完整输入交给下一份请求时统一认领。 */
   claimInterruption?: (wakeSeq: number) => void;
-  /** 工作目录白名单根，文件工具必须用它做校验 */
+  /**
+   * 「这一轮到此让位」：speak **真被打断**时调用。
+   *
+   * 不能只靠回执里那句“这一轮到此为止”——模型会继续调 speak，而那条待处理输入还在
+   * pending 里，于是每一次都再判一次打断。由循环层把它落成 `turn/end{deferred}`，
+   * 下一轮完整处理那条输入。
+   */
+  deferTurn?: () => void;
+  /** 本轮已让位时，跳过同一步尚未发送的后续发言。 */
+  isTurnDeferred?: () => boolean;
+  /** 工具相对路径的解析基准；生产主循环为 <生效数据目录>/workspace。 */
   workspaceRoot: string;
   /**
    * 活动边界根（`config.trust.mode` 的执行形态）。**fs 工具族与 pwsh 的边界都只读它**：
@@ -62,6 +70,33 @@ export interface ToolContext {
    * `ctx.boundaryRoot ?? ctx.workspaceRoot`——这条边界要么真的管住所有路径入口，要么就不该存在。
    */
   boundaryRoot?: string | null;
+  /** 与本次父调用一致的工具可见性口径（PTC 桥/嵌套调用也要用同一份）。 */
+  modelVisibility?: ListForModelOptions;
+  /** 本次调用实际使用的注册表（子代理的 scoped registry 可能不同）；PTC 用它做可用性判断。 */
+  registry?: ToolRegistry;
+  /**
+   * PTC 桥的执行口（由执行器在每次工具调用时注入，见 executor.ts）。
+   * 普通工具不使用；`pwsh` 的 PTC 桥在脚本内 `irmia-ptc call` 时调用它，
+   * 让嵌套调用仍走同一份注册表可见性、Plan/authz 门与工具超时。
+   * 只允许 ptc-policy 的只读白名单（在 executor 里硬校验）。
+   */
+  ptcExecute?: (request: PtcNestedRequest) => Promise<PtcNestedResult>;
+}
+
+/** PTC 嵌套调用请求：callId 由桥生成，arguments 是原始 JSON 文本（与 tool/call 同形）。 */
+export interface PtcNestedRequest {
+  callId: string;
+  name: string;
+  arguments: string;
+}
+
+/** PTC 嵌套调用结果：与 ToolExecutionResult 相同的最小字段集（桥只关心这些）。 */
+export interface PtcNestedResult {
+  content: string;
+  isError?: boolean;
+  error?: { message: string; code: string };
+  status: ToolResultStatus;
+  durationMs: number;
 }
 
 export interface ToolHandlerResult {

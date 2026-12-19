@@ -32,9 +32,10 @@ void main() {
     expect(IrmiaTheme.danger, const Color(0xFFE03131));
   });
 
-  test('一级七项、其余收进「更多」：顺序与注册表稳定', () {
+  test('常用功能在一级，外部会话并入聊天页，其余收进「更多」', () {
     // 条数不是判据：一级只放高频功能。2026-11 情绪上移后，人格 / 扩展 / 消息适配器也
     // 移回一级，只把子代理 / 记忆 / 日志 / 设置留在「更多」（见 app.dart 里 navPages 上方的注释）。
+    // 2026-12-14：外部会话改为聊天页里的分段视图，一级保持七项。
     expect(navPages.map((p) => p.id).toList(), [
       'overview',
       'chat',
@@ -57,6 +58,7 @@ void main() {
   });
 
   test('注册表按 id 唯一定位，默认页在表内', () {
+    expect(defaultPageId, 'overview', reason: '应用打开是运行情况');
     final ids = allPages.map((p) => p.id).toList();
     expect(ids.toSet().length, ids.length, reason: '页面 id 有重复');
     expect(pageEntryById(defaultPageId)?.id, defaultPageId, reason: '默认页不在注册表里');

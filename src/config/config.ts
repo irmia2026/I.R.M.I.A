@@ -30,7 +30,7 @@
 
 import { createHash } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm, copyFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, resolve, isAbsolute } from 'node:path';
 
 import { McpConfigError, parseMcpServers } from '../mcp/client.ts';
 import type { McpServerEntry, McpToolAttributes } from '../mcp/client.js';
@@ -148,18 +148,13 @@ export const DEFAULT_MEMORY_MAINTAIN_CRON = '0 4 * * *';
 export const DEFAULT_STATE_BUDGET_BYTES = 8 * 1024;
 
 /**
- * `wake.heartbeatTargetMeanMin`（心跳目标均值，分钟）的合理范围：**5~60**。
+ * `wake.heartbeatTargetMeanMin`（心跳目标均值，分钟）的下限：**5**。
  *
- * 这是"外层合理性"那一道，不是判据本体：真正的判据是"必须严格落在 heartbeatFloorMin 与
- * heartbeatCeilMin 之间"（见 `checkHeartbeatTargetMean`）——下面这两个数只是把明显荒唐的值
- * （平均 0 分钟、平均 10 小时）挡在门外，让报错信息说得出一个可照抄的范围。
- *
- * 为什么还是留着这一层：下限/上限**可以被使用者改**（例如 floor=1、ceil=120），
- * 而"平均 2 分钟醒一次"或"平均 90 分钟才醒"在语义上已经越过心跳这件事的边界
- * （心跳是呼吸，不是轮询、也不是排班表），所以在交叉校验之外单列一条。
+ * 2026-12-16：取消原来的 59/60 分钟上限——目标均值可以写 60、120……；
+ * 超过 `heartbeatCeilMin` 时解析器会自动把有效 ceil 扩到 `target + (ceil−floor)`，
+ * 让概率模型能达到目标均值（0–6 点还会整体 ×2）。
  */
 export const HEARTBEAT_TARGET_MEAN_MIN = 5;
-export const HEARTBEAT_TARGET_MEAN_MAX = 60;
 
 // ──────────────────────────────── JSON 值类型 ────────────────────────────────
 
@@ -304,9 +299,10 @@ export interface WakeConfig {
    * （`src/wake/heartbeat.ts` 的 `solveHeartbeatAlpha`，用的是与实测同一套 pmf，二分且确定）。
    * 想要平均 30 分钟醒一次就写 30，不需要知道 α 是什么。
    *
-   * 校验（写错了当场报配置错，不做"尽力而为"的猜测）：必须**严格**落在安静下限与上限之间
-   * （`heartbeatFloorMin` < 本字段 < `heartbeatCeilMin`），且落在 5~60 的合理范围内——
+   * 校验：必须**严格大于**安静下限且 ≥5；旧 59/60 分钟上限已取消（2026-12-16）。
+   * 目标高于 `heartbeatCeilMin` 时解析器自动把有效 ceil 扩到 target + (ceil − floor)；
    * 一个比下限还小的"平均"是自相矛盾的（下限那一段根本不触发）。
+   * 凌晨 00:00–06:00（timezone 本地）四个时间参数整体 ×2。
    * 模型实际能表达的均值区间是 [floor + tick, ceil]：tick 粒度会让"最短均值"变成 floor + tick，
    * 够不着的目标会被解到搜索边界（启动日志与分布摘要里报的解析均值才是实际值）。
    *
@@ -318,6 +314,10 @@ export interface WakeConfig {
    * 到期以 `wake/timer` 唤醒，real-loop 按 payload.kind 认出这是整理而不是普通 turn。
    */
   memoryMaintainCron: string;
+  /** 开 turn 前的安静窗口；0 关闭等待。turn 开始后不再收集。 */
+  messageDebounceMs: number;
+  /** 开 turn 前一次收集最多等多久，防止持续来消息导致无限等待。 */
+  messageDebounceMaxMs: number;
   // ── 已删除的两个字段（2026-10-04，随概率模型一起；别再加回来）──
   //   `heartbeatBaselineMin` 与 `idleBackoffMax` 是旧确定性排程的参数
   //   （间隔 = 基线 × min(2^n, 退避上限) × 压力调制）。新模型里**没有任何地方会读它们**：
@@ -373,7 +373,8 @@ export interface VisionConfig {
   /**
    * 图片直通上下文（默认开）。
    *
-   * 开：人在 QQ 上发来的图片会**直接进上下文**（模型亲眼看），最多 `maxContextImages` 张；
+   * 开：人在 QQ 上发来的图片会**直接进上下文**（模型亲眼看），只进入紧接它后的下一次请求，
+   * 每次最多 `maxContextImages` 张；下一步 `step/start` 之后旧图自动摘除，不再每轮重发；
    * 同时 `vision_read` 多了一个 `inline` 参数——她可以把某张图从"转述"改成"我要原图"。
    * 关：图片一律不进上下文，只剩消息里的地址与 `vision_read` 的文字转述。
    *
@@ -382,14 +383,17 @@ export interface VisionConfig {
    */
   imagesToContext: boolean;
   /**
-   * 最多几张图片同时待在上下文里（默认 2）。
+   * 单次模型请求里最多带几张图片（默认 2）。
    *
-   * 图片每轮请求都要重发一遍，不像工具结果读一次就完了；留太多等于每轮都在为旧图付费。
+   * v110 起图片是**一次性的**：只进入产生它之后的下一次请求，下一步 `step/start` 后自动从
+   * 请求里摘除、历史退回文字占位。这里只是单次请求内并发到多张图时的上限。
    */
   maxContextImages: number;
 }
 
 export interface ToolsConfig {
+  browser?: import('../browser/config.js').BrowserConfig;
+  computer?: import('../computer/config.js').ComputerConfig;
   /**
    * destructive 工具的开关，三态（与 src/tools/registry.ts 的 includeDestructive 同构）：
    * false → 一件都不列；true → 全列（**出厂默认**，2026-10-21 用户裁决「默认全开」）；
@@ -857,6 +861,8 @@ export interface ChannelsConfig {
    * 从进程环境读（与 readApiKey 同一条纪律）。两者齐备且 enabled 时才起适配器。
    */
   qqOfficial: {
+    commandWrites?: string[];
+    groupMemberEvents?: boolean;
     enabled: boolean;
     /** AppID 所在环境变量名 */
     appIdEnv: string;
@@ -894,6 +900,9 @@ export interface ChannelsConfig {
    * access_token 若协议端开了校验，同样只写**环境变量名**，值在建连时从进程环境读。
    */
   onebot: {
+    /** 允许模型执行的 QQ 写指令，逐项授权，不支持通配符。 */
+    commandWrites?: string[];
+    bridge?: { dir: string; uin: string };
     enabled: boolean;
     /** 协议端正向 ws 地址（如 ws://127.0.0.1:3001） */
     wsUrl: string;
@@ -1095,7 +1104,7 @@ export interface StickersConfig {
   };
 }
 
-/** 后台可续聊子代理（P1）。默认关闭；打开才会注册 `delegate` / `subagent` 两件工具。 */
+/** 后台可续聊子代理（P1）。默认关闭；打开才会注册 `subagent` 一件工具（create/status/message/cancel）。 */
 export interface SubagentsConfig {
   enabled: boolean;
   /** 同一进程内并发运行的 AgentSession 上限。 */
@@ -1285,6 +1294,8 @@ function buildDefaults(dir: string): AppConfig {
       // 它同时也是"没写过这个字段的人"的值。
       heartbeatTargetMeanMin: 45,
       memoryMaintainCron: DEFAULT_MEMORY_MAINTAIN_CRON,
+      messageDebounceMs: 1200,
+      messageDebounceMaxMs: 3000,
     },
     vision: {
       imagesToContext: true,
@@ -1305,28 +1316,11 @@ function buildDefaults(dir: string): AppConfig {
       inputNotify: true,
     },
     persona: {
-      // 出厂压缩阈值 = 200000（可见历史估算超过它就压一次）：把**可见历史预算放大一倍**
-      //（`persona.compactionThresholdTokens: 200000`）。
-      //
-      // 为什么是 200000（用户 2026-10-12 的裁决：「预算 compact 线（history 大小），
-      // 默认从 100k 提升到 200k」）：这一格量的是**她干活时能直接看见的那段历史**——
-      // 抬高它 = 一次完整工作（读几份文件、改几处代码、跑一轮测试）不必中途被折成交接笔记。
-      // 为什么原来是 100000：现场 2026-10-04 从 32000 抬上来的口径是"32000 太勤"——
-      // 每次压缩自己也要花一次 light 调用，压得太勤反而把"省上下文"变成"多花钱"；
-      // 200000 是同一条理由再往前走一步（压得更少 = 更少次摘要调用）。
-      //
-      // ⚠️ 单位是**估算器读数**，不是供方计数。已知校准（现场口径，本仓未复测）：
-      // `estimateHistoryTokens`（src/persona/handoff-note.ts）按"中文约 1.5 字/token"折算，
-      // **比供方回报的 input 计数偏低约 1.65~1.66 倍**——同一段历史，这里算出 100k 时
-      // 供方那边约 165k~166k。所以"这条线 = 200000 估算"对应供方口径约 33 万，
-      // **不是"供方 200k"**；别拿这个数字直接去跟上下文上限比余量。
-      //
-      // ⚠️ 写**十进制字面量**（不写 `1e5`、也不写算式）：出包脚本 Read-CodeDefaults 按正则抓字段
-      // 默认值，算式抓不到就当场拒绝出包（"字段改名了？"）。理由与 budget.taskTokens 那条同源。
-      // ⚠️ 上面那段注释里的 `persona.compactionThresholdTokens: 200000` **与这一行必须同值**：
-      // 那个脚本按**行序**取"第一次出现的 `名字: 字面量`"（注释里的那次也算），两处不一致时
-      // 它以注释里的数为准，于是出包会报"出厂值 ≠ 代码默认值"。改这一格要连注释一起改。
-      compactionThresholdTokens: 200_000,
+      // 2026-11-27 的 DeepSeek Flash 样本中，可见历史 25–30 万时缓存仍命中约 99.1%。
+      // 30 万为对话保留足够长的原文，也给更长历史持续增加的缓存输入费设一道线。
+      // 单位是可见历史估算 token。实测越线时，供方整次请求的输入约 43 万 token。
+      // 用十进制字面量，出包脚本会核对配置示例与代码默认值。
+      compactionThresholdTokens: 300_000,
       handoffBudgetTokens: 4_096,
       handoffFoldTokens: 1_024,
       owner: 'owner',
@@ -1356,6 +1350,8 @@ function buildDefaults(dir: string): AppConfig {
       // 默认**关**：见 ToolsConfig.taskEnabled 那一段（清单是冻结前缀的一部分，
       // 加一件 = 一次缓存 miss + 常驻 token，所以要人显式要，而不是默认替所有人付）
       taskEnabled: false,
+      browser: { enabled: false, executablePath: '', headless: false, idleTimeoutMin: 5 },
+      computer: { enabled: false, pythonPath: '', idleTimeoutMin: 3, maxImageSize: 1280, settleMs: 150 },
     },
     // 默认一个 server 都不声明（**不是"没有这个键"**）：`mcp` 入口工具照旧常驻，
     // 调用时如实回"没有已声明的 server"。理由见 McpConfig 的注释与 tools/mcp-entry.ts 判据 1。
@@ -1677,23 +1673,28 @@ function defaultDocument(dir: string): JsonObject {
         '**改频率只需要改 heartbeatTargetMeanMin（目标均值，分钟）**——平均多久醒一次就写多少，',
         '  曲线的形状指数 α 由它在启动时反解出来，不用（也不能）手调。',
         '默认 5 / 60 / 1 / 30 分钟：安静不足 5 分钟绝不触发，到 60 分钟必然触发，中间每 1 分钟抽一次签。',
-        'heartbeatTargetMeanMin 必须**严格**落在 heartbeatFloorMin 与 heartbeatCeilMin 之间（否则启动报配置错），',
-        '  且落在 5~60 的合理范围内；它与 floor/ceil/tick 一样是**启动参数：改完要重启进程才生效**。',
+        'heartbeatTargetMeanMin 只要求 ≥5 且**严格大于** heartbeatFloorMin（旧 59 分钟上限已取消）；',
+        '  高于 heartbeatCeilMin 时有效 ceil 自动扩到 target + (原 ceil − floor)；与 floor/ceil/tick 一样是**启动参数，改完要重启**。',
+        '凌晨 00:00–06:00（timezone 本地时间）floor/ceil/tick/目标均值整体 ×2，因此间隔分布翻倍。',
         'floor / ceil 仍然兜住两端：不管目标均值写多少，安静不足 floor 分钟绝不触发、到 ceil 分钟必然触发。',
         '任何外部事件到达即复位安静计时。',
         'memoryMaintainCron：每日记忆整理的 cron（五段：分 时 日 月 周），默认凌晨 4 点；空串关闭该任务。',
+        'messageDebounceMs：开 turn 前等同会话短暂安静，默认 1200ms；0 关闭等待。',
+        'messageDebounceMaxMs：每次开 turn 前收集的硬上限，默认 3000ms；turn 开始后不再收集。',
       ],
       heartbeatFloorMin: d.wake.heartbeatFloorMin,
       heartbeatCeilMin: d.wake.heartbeatCeilMin,
       heartbeatTickMin: d.wake.heartbeatTickMin,
       heartbeatTargetMeanMin: d.wake.heartbeatTargetMeanMin,
       memoryMaintainCron: d.wake.memoryMaintainCron,
+      messageDebounceMs: d.wake.messageDebounceMs,
+      messageDebounceMaxMs: d.wake.messageDebounceMaxMs,
     },
     vision: {
       $comment: [
         '图片进上下文的两条途径（design.md §4.20）：聊天图片直接进上下文（模型亲眼看），以及 vision_read 的文字转述。',
-        'imagesToContext：默认 true。开 = QQ 发来的图片直接进上下文（最多 maxContextImages 张），且 vision_read 可用 inline 参数把指定图放进上下文；关 = 图片一律不进，只剩地址与转述。',
-        'maxContextImages：同时待在上下文里的图片张数上限（默认 2）。图片每轮都要重发，留太多等于每轮都为旧图付费。',
+        'imagesToContext：默认 true。开 = QQ 发来的图片直接进上下文（下一次模型请求可见，单次最多 maxContextImages 张），且 vision_read 可用 inline 参数把指定图放进上下文；下一步后旧图自动摘除；关 = 图片一律不进，只剩地址与转述。',
+        'maxContextImages：单次模型请求里最多带几张图片（默认 2）。图片一次有效，上一步的图下一步自动摘除。',
       ],
       imagesToContext: d.vision.imagesToContext,
       maxContextImages: d.vision.maxContextImages,
@@ -1716,7 +1717,7 @@ function defaultDocument(dir: string): JsonObject {
     persona: {
       $comment: [
         '人格连续性与上下文压缩（design.md §4.11/§4.13、persona.md §4）。',
-        'compactionThresholdTokens：可见历史估算超过它就在 turn 结束时压缩（写 compaction/summary，历史只遮蔽不重写）。默认 200000（用户 2026-10-12 把可见历史预算放大一倍）：这个量级够一段完整工作留在可见历史里，又远在上下文上限之下；调小会压得更勤（每次压缩自己也要花一次调用）。单位是估算器读数，不是供方计数——估算比供方偏低约 1.65~1.66 倍，200000 估算约合供方 33 万。同一格也是"压缩临近（80%）"那条维护窗口信号的分母（预警与压缩读的是同一个键）。',
+        'compactionThresholdTokens：默认 300000，按可见历史估算 token 计。超过阈值后在这一轮结束时生成交接笔记，完整历史仍保存在日志里。长历史即使命中缓存也会累积输入费，压缩后接续与重建缓存也有费用。供应商计费以实际 token 为准。达到阈值的 80% 后进入预警范围。',
         'handoffBudgetTokens / handoffFoldTokens：交接笔记的总预算与最近条目的单条满预算。',
         'owner：本机用户的档案标识。你在聊天框说话时它会作为 person 注入，于是 persona/RELATIONSHIPS/<owner>.md 自动生效——文件名必须和这里一致（默认 owner）。',
         'memoryEnabled：**框架代管记忆**的总开关，默认 true（框架生成 MEMORIES/INDEX.md、每轮注入索引、每日 4 点整理、并维护 !pinned 与条目 TTL）。',
@@ -1758,6 +1759,8 @@ function defaultDocument(dir: string): JsonObject {
       askHumanTimeoutMin: d.tools.askHumanTimeoutMin,
       taskEnabled: d.tools.taskEnabled,
       disabled: [...d.tools.disabled],
+      browser: { ...d.tools.browser },
+      computer: { ...d.tools.computer },
     },
     mcp: {
       $comment: [
@@ -1887,6 +1890,8 @@ function defaultDocument(dir: string): JsonObject {
       mentionKeywords: [...d.channels.mentionKeywords],
       qqOfficial: {
         enabled: d.channels.qqOfficial.enabled,
+        ...(d.channels.qqOfficial.commandWrites ? {commandWrites:d.channels.qqOfficial.commandWrites} : {}),
+        ...(d.channels.qqOfficial.groupMemberEvents === undefined ? {} : {groupMemberEvents:d.channels.qqOfficial.groupMemberEvents}),
         appIdEnv: d.channels.qqOfficial.appIdEnv,
         useMarkdown: d.channels.qqOfficial.useMarkdown,
         clientSecretEnv: d.channels.qqOfficial.clientSecretEnv,
@@ -1897,6 +1902,8 @@ function defaultDocument(dir: string): JsonObject {
         wsUrl: d.channels.onebot.wsUrl,
         tokenEnv: d.channels.onebot.tokenEnv,
         stickers: d.channels.onebot.stickers,
+        ...(d.channels.onebot.commandWrites ? { commandWrites: d.channels.onebot.commandWrites } : {}),
+        ...(d.channels.onebot.bridge ? { bridge: d.channels.onebot.bridge } : {}),
         // managed 只在写了的时候带上：它一出现就意味着"框架接管启动"，
         // 归一化时凭空补一个默认值，会把"用外部协议端"悄悄变成"框架接管"
         ...(d.channels.onebot.managed === undefined ? {} : { managed: d.channels.onebot.managed }),
@@ -1936,8 +1943,8 @@ function defaultDocument(dir: string): JsonObject {
     },
     subagents: {
       $comment: [
-        '后台可续聊子代理（P1）。默认 false：不注册 delegate / subagent，不改变现有工具清单与缓存前缀。',
-        '打开后注册两件：delegate（创建）与 subagent（action：status/message/cancel）。',
+        '后台可续聊子代理（P1）。默认 false：不注册 subagent，不改变现有工具清单与缓存前缀。',
+        '打开后注册一件：subagent（action：create/status/message/cancel；create 即原来的 delegate）。',
         'maxConcurrent 是进程内同时运行的 AgentSession 上限（1–16）；archiveAfterDays 暂保留给后续清理任务。',
       ],
       enabled: d.subagents.enabled,
@@ -2396,19 +2403,34 @@ function parseOneBotManaged(raw: JsonValue | undefined): ChannelsConfig['onebot'
 function parseOneBotChannel(raw: JsonValue | undefined, base: ChannelsConfig['onebot']): ChannelsConfig['onebot'] {
   const obj = objectOr(raw, 'channels.onebot');
   const managed = parseOneBotManaged(obj['managed']);
+  const bridge = obj['bridge'] == null ? undefined : parseQQBinding(obj['bridge']);
+  if (managed && bridge) throw new ConfigError('QQ Bridge 和 managed 不能同时启用','channels.onebot');
   return {
+    ...(bridge ? {bridge} : {}),
     enabled: pickBoolean(obj['enabled'], 'channels.onebot.enabled', base.enabled),
     wsUrl: pickOneBotWsUrl(obj['wsUrl'], 'channels.onebot.wsUrl') ?? base.wsUrl,
     tokenEnv: pickEnvName(obj['tokenEnv'], 'channels.onebot.tokenEnv', base.tokenEnv),
     stickers: pickBoolean(obj['stickers'], 'channels.onebot.stickers', false),
+    ...(obj['commandWrites'] === undefined ? {} : { commandWrites: pickToolNameList(obj['commandWrites'], 'channels.onebot.commandWrites', []) }),
     ...(managed === undefined ? {} : { managed }),
   };
+}
+
+export function parseQQBinding(raw: unknown) {
+  const {dir,uin} = (raw ?? {}) as Record<string,unknown>;
+  if (typeof dir !== 'string' || !isAbsolute(dir) || /^[\\/]{2}|[\0\r\n]/.test(dir)
+      || typeof uin !== 'string' || !/^[1-9]\d{0,15}$/.test(uin)) {
+    throw new ConfigError('QQ Bridge 需要本地绝对路径和账号','channels.onebot.bridge');
+  }
+  return {dir,uin};
 }
 
 function parseQqOfficialChannel(raw: JsonValue | undefined, base: ChannelsConfig['qqOfficial']): ChannelsConfig['qqOfficial'] {
   const obj = objectOr(raw, 'channels.qqOfficial');
   const out: ChannelsConfig['qqOfficial'] = {
     enabled: pickBoolean(obj['enabled'], 'channels.qqOfficial.enabled', base.enabled),
+    ...(obj['commandWrites'] === undefined ? {} : {commandWrites:pickToolNameList(obj['commandWrites'],'channels.qqOfficial.commandWrites',[])}),
+    ...(obj['groupMemberEvents'] === undefined ? {} : {groupMemberEvents:pickBoolean(obj['groupMemberEvents'],'channels.qqOfficial.groupMemberEvents',false)}),
     appIdEnv: pickEnvName(obj['appIdEnv'], 'channels.qqOfficial.appIdEnv', base.appIdEnv),
     useMarkdown: pickBoolean(obj['useMarkdown'], 'channels.qqOfficial.useMarkdown', base.useMarkdown),
     clientSecretEnv: pickEnvName(obj['clientSecretEnv'], 'channels.qqOfficial.clientSecretEnv', base.clientSecretEnv),
@@ -2463,10 +2485,8 @@ function pickGatewayUrlOptional(raw: JsonValue | undefined, where: string): stri
  * 消息里必须**同时给出两个边界的值**（floor 与 ceil），否则拿到报错的人还得回去翻配置才知道
  * 该改成什么；顺手把"能填的范围"与"另一条出路（改 floor/ceil）"也说出来。
  *
- * ⚠️ 报出来的"能填的范围"是**两条约束的交**：除了 floor < 目标 < ceil，本字段自身还限定
- * 5~60（见 `HEARTBEAT_TARGET_MEAN_MIN/MAX`）。只报 `floor+1 ~ ceil−1` 会给出一个填进去仍然报错的
- * 范围（例如 floor=20、ceil=90 时那个范围是 21~89，而 61 以上根本过不了外层校验）；
- * 两条约束凑不出任何值时（floor ≥ 60 或 ceil ≤ 5）得如实说"先改 floor / ceil"。
+ * 2026-12-16：取消 59 分钟上限后，只剩 floor < 目标 < ceil 与 ≥5 的下限；
+ * 目标超过 ceil 时解析器会自动扩 ceil（见 parseAppConfig），所以这里只处理真正的错（≤ floor）。
  *
  * 两条边界之外还有一条**退化区间**：ceil ≤ floor（上限写反了，解析器已按"上限 = 下限"夹过）。
  * 那种配置里分布只剩"到点必响"一个点，α 无意义，**不做这条校验**——既有夹取语义一个字不改
@@ -2481,18 +2501,17 @@ function checkHeartbeatTargetMean(wake: WakeConfig, explicit: boolean): void {
   const target = wake.heartbeatTargetMeanMin;
   if (!(ceil > floor)) return; // 退化区间：没有中间地带，也就没有"目标均值"可谈
   if (target > floor && target < ceil) return;
-  // 两条约束的交：floor < 目标 < ceil **且** 5 ≤ 目标 ≤ 60
+  // floor < 目标 < ceil **且** 目标 ≥ 5
   const low = Math.max(floor + 1, HEARTBEAT_TARGET_MEAN_MIN);
-  const high = Math.min(ceil - 1, HEARTBEAT_TARGET_MEAN_MAX);
-  const range = low <= high
-    ? `能填的是 ${low}~${high} 之间的整数分钟（floor < 目标 < ceil，且本字段限定 ${HEARTBEAT_TARGET_MEAN_MIN}~${HEARTBEAT_TARGET_MEAN_MAX}）`
-    : `当前 floor / ceil 下**没有任何合法取值**（floor < 目标 < ceil 与"本字段限定 ${HEARTBEAT_TARGET_MEAN_MIN}~${HEARTBEAT_TARGET_MEAN_MAX} 分钟"两条凑不到一起）`;
+  const range = low <= ceil - 1
+    ? `能填的是 ≥ ${low} 的整数分钟（floor < 目标 < ceil；超过当前 ceil 会自动扩展有效上限）`
+    : `当前 floor / ceil 下**没有任何合法取值**（需 floor + 1 ≥ ${HEARTBEAT_TARGET_MEAN_MIN}）`;
   const origin = explicit ? '' : `（这个 ${target} 是**代码默认值**，你没在配置里写过 heartbeatTargetMeanMin）`;
   throw new ConfigError(
-    `wake.heartbeatTargetMeanMin（心跳目标均值：平均多久醒一次，分钟）= ${target} 必须**严格**落在`
-    + `安静下限与上限之间，收到 floor = ${floor}、ceil = ${ceil}${origin}；${range}。两条出路：`
+    `wake.heartbeatTargetMeanMin（心跳目标均值：平均多久醒一次，分钟）= ${target} 必须**严格**大于`
+    + `安静下限，收到 floor = ${floor}、ceil = ${ceil}${origin}；${range}。两条出路：`
     + `① 把 wake.heartbeatTargetMeanMin 改成上面那个范围里的整数；`
-    + `② 或者把 wake.heartbeatFloorMin（现在 ${floor}）调小 / wake.heartbeatCeilMin（现在 ${ceil}）调大。`,
+    + `② 或者把 wake.heartbeatFloorMin（现在 ${floor}）调小（目标高于 ceil 时会自动扩展有效上限）。`,
     'wake.heartbeatTargetMeanMin',
   );
 }
@@ -2534,6 +2553,8 @@ function parseAppConfig(doc: JsonObject, dir: string): AppConfig {
 
   const wakeRaw = objectOr(doc['wake'], 'wake');
   const wake: WakeConfig = {
+    messageDebounceMs: pickInt(wakeRaw['messageDebounceMs'], 'wake.messageDebounceMs', base.wake.messageDebounceMs, 0, 5000),
+    messageDebounceMaxMs: pickInt(wakeRaw['messageDebounceMaxMs'], 'wake.messageDebounceMaxMs', base.wake.messageDebounceMaxMs, 0, 10000),
     heartbeatFloorMin: pickInt(
       wakeRaw['heartbeatFloorMin'], 'wake.heartbeatFloorMin', base.wake.heartbeatFloorMin, 1,
     ),
@@ -2555,14 +2576,18 @@ function parseAppConfig(doc: JsonObject, dir: string): AppConfig {
   );
   // 抽签节奏不许超过下限：超过就不是"每分钟抽一次"，而是"下限被推后"，那会改掉分布的支撑下界
   wake.heartbeatTickMin = Math.min(wake.heartbeatTickMin, wake.heartbeatFloorMin);
-  // 目标均值：外层先卡一个合理范围（5~60 分钟），"必须落在 (floor, ceil) 里"那条交叉校验在下面
+  // 目标均值：只卡下限（≥5）；上不封顶——目标超过 ceil 时自动把有效 ceil 扩到能取到该均值。
   wake.heartbeatTargetMeanMin = pickInt(
     wakeRaw['heartbeatTargetMeanMin'],
     'wake.heartbeatTargetMeanMin',
     base.wake.heartbeatTargetMeanMin,
     HEARTBEAT_TARGET_MEAN_MIN,
-    HEARTBEAT_TARGET_MEAN_MAX,
   );
+  // 旧口径要求 target < ceil；放开 59 分钟后，若目标超过 ceil，就按原区间宽度把尾巴延长，
+  // 保持 floor / tick 不变、α 可解且实际均值能落在目标上。
+  if (wake.heartbeatCeilMin > wake.heartbeatFloorMin && wake.heartbeatTargetMeanMin >= wake.heartbeatCeilMin) {
+    wake.heartbeatCeilMin = wake.heartbeatTargetMeanMin + Math.max(1, wake.heartbeatCeilMin - wake.heartbeatFloorMin);
+  }
   checkHeartbeatTargetMean(wake, wakeRaw['heartbeatTargetMeanMin'] !== undefined);
 
   const visionRaw = objectOr(doc['vision'], 'vision');
@@ -2706,7 +2731,22 @@ function parseAppConfig(doc: JsonObject, dir: string): AppConfig {
   };
 
   const toolsRaw = objectOr(doc['tools'], 'tools');
+  const browserRaw = objectOr(toolsRaw['browser'], 'tools.browser');
+  const computerRaw = objectOr(toolsRaw['computer'], 'tools.computer');
   const tools: ToolsConfig = {
+    computer: {
+      enabled: pickBoolean(computerRaw['enabled'], 'tools.computer.enabled', false),
+      pythonPath: pickString(computerRaw['pythonPath'], 'tools.computer.pythonPath', '').trim(),
+      idleTimeoutMin: pickInt(computerRaw['idleTimeoutMin'], 'tools.computer.idleTimeoutMin', 3, 1, 60),
+      maxImageSize: pickInt(computerRaw['maxImageSize'], 'tools.computer.maxImageSize', 1280, 512, 2048),
+      settleMs: pickInt(computerRaw['settleMs'], 'tools.computer.settleMs', 150, 0, 2000),
+    },
+    browser: {
+      enabled: pickBoolean(browserRaw['enabled'], 'tools.browser.enabled', false),
+      executablePath: pickString(browserRaw['executablePath'], 'tools.browser.executablePath', '').trim(),
+      headless: pickBoolean(browserRaw['headless'], 'tools.browser.headless', false),
+      idleTimeoutMin: pickInt(browserRaw['idleTimeoutMin'], 'tools.browser.idleTimeoutMin', 5, 1, 60),
+    },
     destructiveEnabled: parseDestructive(toolsRaw['destructiveEnabled'], 'tools.destructiveEnabled', base.tools.destructiveEnabled),
     groupSceneHardRefusal: pickBoolean(
       toolsRaw['groupSceneHardRefusal'],

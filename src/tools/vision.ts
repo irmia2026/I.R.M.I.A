@@ -1,14 +1,15 @@
 /**
  * Irmia Agent — 视觉工具（docs/design.md §4.18「vision 基础版设计」、docs/schema.md §10）
  *
- * 两件工具：`vision_read`（读图入缓存）与 `vision_query`（查缓存）。
+ * 一件工具：`vision_read`，两个模式——`action:"read"`（默认，读图入缓存）与
+ * `action:"query"`（查缓存；2026-12-15 由原来的 `vision_query` 并入）。
  *
  * 设计要点与理由：
  *   - **缓存键是内容，不是文件名**：`sha256(图片字节) + 模型 + 问题` 三者共同决定一条
  *     结果，文件落在 `data/vision-cache/<sha256>.json`（同一张图的不同问题共存于一个文件
  *     的 entries 数组里）。同一张图换个名字不会重复烧钱，换个问题才会重新调模型。
  *   - **不把全文还给调用方**：`vision_read` 只回计数摘要 + 一句话 peek，正文留在缓存里
- *     由 `vision_query` 按需取——读图是「入账」，不是「灌上下文」（§4.18 原则 4）。
+ *     由 `vision_read(action:"query")` 按需取——读图是「入账」，不是「灌上下文」（§4.18 原则 4）。
  *   - **只依赖注入的 dsClient**：模型通道由宿主注入（§4.14 provider 抽象），工具内绝不
  *     new 客户端、不读环境变量，这样测试可以用 mock 精确断言「命中缓存后不再调用模型」。
  *     请求形状对齐 DS Responses 的线格式：`lane`/`model` 选路，`input` 里放 `input_text`
@@ -37,6 +38,7 @@ import { FS_ERROR_CODES } from './fs/types.ts';
 // 挑图用的是同一个函数——两处各抄一份名单，必然漂成"回执说进了、请求体里没有"（2026-10-11 修）
 import { CONTEXT_IMAGE_MEDIA_TYPES, contextImageMimeAllowed } from '../log/types.ts';
 import { ensureGifMatrix, gifMatrixPath, isGifFile } from '../channel/gif-matrix.ts';
+import { createFileLock } from '../config/file-lock.ts';
 import type { DsReasoningEffort, DsResponse } from '../model/ds-client.ts';
 import {
   TOOL_ERROR_CODES,
@@ -193,7 +195,7 @@ export interface VisionGenerateRequest {
 
 /** 落盘的缓存条目 */
 export interface VisionCacheEntry {
-  /** 确定性 id：sha256 前缀 + (模型+问题) 哈希前缀，可被 vision_query 直接引用 */
+  /** 确定性 id：sha256 前缀 + (模型+问题) 哈希前缀，可被 vision_read(action:"query") 直接引用 */
   result_id: string;
   sha256: string;
   model: string;
@@ -244,7 +246,7 @@ export interface VisionToolsOptions {
    *   · `vision_read` 的**缓存未命中**那一支 ⇒ 调一次（一张图一次，`DsResponse` 原样交出）；
    *   · `vision_read` 命中缓存 ⇒ **不调**（`vision.ts` 的 `hit !== undefined` 分支直接 `continue`）；
    *   · `vision_read { inline: true }` ⇒ **不调**（那条路一个模型请求都不发）；
-   *   · `vision_query` ⇒ **不调**（纯缓存读，全程只碰盘）；
+   *   · `vision_read(action:"query")` ⇒ **不调**（纯缓存读，全程只碰盘）；
    *   · 模型调用失败 ⇒ **不调**（没有响应可交；失败那笔账归主循环，不在这里编一个 0）。
    *
    * 不传 = 不记账，与 2026-10-11 之前的行为逐字节相同（那时 vision 的 64 次真实请求
@@ -470,6 +472,18 @@ async function readCacheEntries(path: string): Promise<VisionCacheEntry[]> {
 }
 
 let tmpSeq = 0;
+const cacheLocks = new Map<string, { run: ReturnType<typeof createFileLock>; users: number }>();
+
+async function withVisionCacheLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const lock = cacheLocks.get(key) ?? { run: createFileLock(), users: 0 };
+  cacheLocks.set(key, lock);
+  lock.users++;
+  try {
+    return await lock.run(task);
+  } finally {
+    if (--lock.users === 0) cacheLocks.delete(key);
+  }
+}
 
 /** 统一的「写 tmp + rename 覆盖」规则（schema §11），旧文件保持完整直到新文件就位 */
 async function writeCacheEntries(cacheDir: string, sha256: string, entries: VisionCacheEntry[]): Promise<void> {
@@ -547,7 +561,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
   ): Promise<{ ok: true; path: string; isDirectory: boolean } | { ok: false; result: ToolHandlerResult }> {
     // v64：先过**与 fs 族同一张别名表**（`MEMORIES/`、`diary/` 落记忆目录）——用户 2026-10-13
     // 的裁决要求"具名根在所有工具里语义一致"，所以这件不再是"只按仓库根 join"。
-    const aliased = expandAliases(raw, pathAliasesFor(ctx), ctx.workspaceRoot);
+    const aliased = expandAliases(raw, pathAliasesFor(ctx, options.dataDir), ctx.workspaceRoot);
     const probe = isAbsolute(aliased) ? aliased : join(ctx.workspaceRoot, aliased);
     let kind: 'file' | 'directory' | 'missing' = 'missing';
     try {
@@ -558,7 +572,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
     // 边界与 fs 工具族同一份；**v64 起读类不设边界**（`access: 'read'` ⇒ `trust.mode` 不管读）
     const guard = await resolveInsideRoot(
       ctx.workspaceRoot,
-      raw,
+      aliased,
       {
         access: 'read',
         ...(kind === 'directory'
@@ -577,26 +591,37 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
   const visionRead: ToolDefinition = {
     name: 'vision_read',
     description:
-      '读图入缓存：图片路径（png/jpg/webp/gif/bmp，目录递归），逐张读成 peek/text/tags 落 '
-      + 'data/vision-cache/（SHA256 为键，命中不重读）。只回计数与 peek，全文用 vision_query 取。'
-      + 'inline:true 时原图进上下文。',
+      '读图入缓存或查缓存。action:"read"（默认，paths 必填）：图片路径/目录（png/jpg/webp/gif/bmp，递归），'
+      + '逐张读成 peek/text/tags 落 data/vision-cache/（SHA256 为键，命中不重读），只回计数与 peek；'
+      + 'inline:true 原图进上下文。action:"query"：按 query/filename/recent/result_id/offset/limit 查缓存；'
+      + '不带参数列全部。',
     parameters: {
       type: 'object',
       properties: {
+        action: {
+          type: 'string',
+          enum: ['read', 'query'],
+          description: 'read 读图入缓存（默认；paths 必填） / query 查视觉缓存',
+        },
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: '图片文件或目录路径（相对仓库根），目录会递归收集图片；GIF 只取首帧',
+          description: 'read：图片文件或目录路径（相对工作根），目录会递归收集图片；GIF 只取首帧',
         },
-        question: { type: 'string', description: '针对这批图片的问题；不传则用通用描述要求' },
+        question: { type: 'string', description: 'read：针对这批图片的问题；不传则用通用描述要求' },
         inline: {
           type: 'boolean',
           description:
-            'true = 不转述，把原图直接放进你的上下文（你自己看）。默认 false 走转述（省 token、'
+            'read：true = 不转述，把原图直接放进你的上下文（你自己看）。默认 false 走转述（省 token、'
             + '结果可检索）。只在你确实需要看清画面细节时用——比如表情包、截图、要看笔迹或版式。',
         },
+        query: { type: 'string', description: 'query：关键词，空格分隔；全部命中（AND 子串匹配 peek/text/tags/文件名）' },
+        filename: { type: 'string', description: 'query：文件名子串过滤' },
+        recent: { type: 'integer', description: 'query：只取最近 N 条（按读入时间倒序）' },
+        offset: { type: 'integer', description: 'query：分页偏移，默认 0' },
+        limit: { type: 'integer', description: 'query：本次返回条数，默认 20，最大 100' },
+        result_id: { type: 'string', description: 'query：给定则返回该条完整内容（含 text 全文）' },
       },
-      required: ['paths'],
       additionalProperties: false,
     },
     executionMode: 'parallel',
@@ -605,6 +630,14 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
     handler: async (args, ctx) => {
       if (ctx.signal.aborted) return errorResult('调用已被取消，未读取任何图片。', TOOL_ERROR_CODES.aborted);
       const a = argsRecord(args, 'vision_read');
+      const action = optionalString(a, 'action', { maxLength: 16 }) ?? 'read';
+      if (action === 'query') return await visionQuery.handler(args, ctx);
+      if (action !== 'read') {
+        return errorResult(
+          `vision_read 的 action 只能是 read 或 query，收到 ${JSON.stringify(action)}。`,
+          TOOL_ERROR_CODES.invalidArgs,
+        );
+      }
       const rawPaths = a['paths'];
       if (!Array.isArray(rawPaths)) {
         return errorResultFromThrown(new ToolArgumentError('paths', 'paths 必须是字符串数组'), VISION_ERROR_CODES.INTERNAL_ERROR);
@@ -765,129 +798,138 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
           const sha256 = sha256Hex(bytes);
           const mime = imageMimeOf(visionFile) ?? 'application/octet-stream';
           const resultId = visionResultId(sha256, model, question);
-          const entries = await readCacheEntries(join(cacheDir, `${sha256}.json`));
-          const hit = entries.find((entry) => entry.result_id === resultId);
-          if (hit !== undefined) {
-            cachedCount += 1;
-            items.push({
-              filename,
-              result_id: hit.result_id,
-              peek: hit.peek,
-              tags: hit.tags,
-              bytes: hit.bytes,
-              cached: true,
-              ...(hit.note === undefined ? {} : { note: hit.note }),
-            });
-            continue;
-          }
+          const cacheFile = join(cacheDir, `${sha256}.json`);
+          // Coalesce identical analyses without holding the file lock during a model call.
+          const item = await withVisionCacheLock(`${cacheFile}\0${resultId}`, async (): Promise<VisionReadItem> => {
+            if (ctx.signal.aborted) {
+              return { filename, error: { code: TOOL_ERROR_CODES.aborted, message: '读图已取消' } };
+            }
+            const entries = await withVisionCacheLock(cacheFile, () => readCacheEntries(cacheFile));
+            const hit = entries.find((entry) => entry.result_id === resultId);
+            if (hit !== undefined) {
+              return {
+                filename,
+                result_id: hit.result_id,
+                peek: hit.peek,
+                tags: hit.tags,
+                bytes: hit.bytes,
+                cached: true,
+                ...(hit.note === undefined ? {} : { note: hit.note }),
+              };
+            }
 
-          const note = gifNote ?? (mime === 'image/gif' ? 'GIF 仅首帧：按静态图读取，动图后续帧未分析' : undefined);
+            const note = gifNote ?? (mime === 'image/gif' ? 'GIF 仅首帧：按静态图读取，动图后续帧未分析' : undefined);
 
-          const request: VisionGenerateRequest = {
-            lane: 'light',
-            model,
-            input: [
-              {
-                role: 'user',
-                content: [
-                  { type: 'input_text', text: question },
-                  { type: 'input_image', image_url: `data:${mime};base64,${bytes.toString('base64')}` },
-                ],
-              },
-            ],
-            text: { type: 'json_schema', name: 'vision_result', schema: VISION_RESULT_SCHEMA },
-            // 思考强度：**用户的口径（2026-10-06）—— light 一律 `low`，不提供更改**。
-            // 这一行不是随手选的：补上之前它是**缺席**的，而缺席 = 服务端默认 `high`
-            // （官方文档），也就是每张图都在最贵的档上想。**别给这里加配置项**——
-            // 判据钉在 `test/thinking-effort-invariant.test.ts`（六处调用点逐个断言）。
-            reasoning: { effort: 'low' },
-          };
+            const request: VisionGenerateRequest = {
+              lane: 'light',
+              model,
+              input: [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'input_text', text: question },
+                    { type: 'input_image', image_url: `data:${mime};base64,${bytes.toString('base64')}` },
+                  ],
+                },
+              ],
+              text: { type: 'json_schema', name: 'vision_result', schema: VISION_RESULT_SCHEMA },
+              // 思考强度：**用户的口径（2026-10-06）—— light 一律 `low`，不提供更改**。
+              // 这一行不是随手选的：补上之前它是**缺席**的，而缺席 = 服务端默认 `high`
+              // （官方文档），也就是每张图都在最贵的档上想。**别给这里加配置项**——
+              // 判据钉在 `test/thinking-effort-invariant.test.ts`（六处调用点逐个断言）。
+              reasoning: { effort: 'low' },
+            };
 
-          let raw: string;
-          let response: DsResponse;
-          try {
-            response = await options.dsClient.generate({
-              ...request,
-              // 单调用超时（2026-10-11 补，见 DEFAULT_VISION_REQUEST_TIMEOUT_MS）：与
-              // `injection-judge.ts:150` / `topic.ts:135` 同形。两个信号合成一个——
-              // `AbortSignal.any` 要么等本 turn 的 `ctx.signal`（她按了停），要么等这一发自己
-              // 到点；原先一个都没挂，这条路上唯一的界是执行器那个 120s 的工具超时。
-              signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(requestTimeoutMs)]),
-            });
-            // 记账出口：**真发出去一次请求**才走到这里（缓存命中在上面的 `hit` 分支就 continue 了，
-            // `inline` 与 `vision_query` 根本不进这一段）。原样把整个响应交出去，尤其不许丢
-            // `response.usage`——2026-10-11 之前它就是在下面那一行被压成字符串之后丢掉的。
-            options.onUsage?.(response, ctx.turn, ctx.step);
-          } catch (err) {
-            // 超时也是一种 `AbortError`（`AbortSignal.timeout` 的中断理由名是 `TimeoutError`），
-            // 而"她按了停"与"这一发自己卡死了"是两件事。判据落在**本 turn 的信号**上
-            // （`ctx.signal.aborted`）：它成立就是她按了停，否则只可能是这一发的超时到点了
-            // ——于是超时**新**拿到 `E_TIMEOUT`，两条路不再混成同一个码；
-            // 其余失败（网络、429、5xx）照旧 `MODEL_FAILED`，一个字节都没挪。
-            items.push({
-              filename,
-              error: {
-                code: ctx.signal.aborted
-                  ? TOOL_ERROR_CODES.aborted
-                  : (err instanceof Error && err.name === 'TimeoutError'
-                    ? TOOL_ERROR_CODES.timeout
-                    : VISION_ERROR_CODES.MODEL_FAILED),
-                message: err instanceof Error ? err.message : String(err),
-              },
-            });
-            continue;
-          }
-          raw = extractResponseText(response);
-          if (raw === '') {
-            items.push({
-              filename,
-              error: { code: VISION_ERROR_CODES.EMPTY_RESPONSE, message: '模型返回空内容，未写缓存' },
-            });
-            continue;
-          }
+            let raw: string;
+            let response: DsResponse;
+            try {
+              response = await options.dsClient.generate({
+                ...request,
+                // 单调用超时（2026-10-11 补，见 DEFAULT_VISION_REQUEST_TIMEOUT_MS）：与
+                // `injection-judge.ts:150` / `topic.ts:135` 同形。两个信号合成一个——
+                // `AbortSignal.any` 要么等本 turn 的 `ctx.signal`（她按了停），要么等这一发自己
+                // 到点；原先一个都没挂，这条路上唯一的界是执行器那个 120s 的工具超时。
+                signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(requestTimeoutMs)]),
+              });
+              // 记账出口：**真发出去一次请求**才走到这里（缓存命中在上面的 `hit` 分支就 continue 了，
+              // `inline` 与 `vision_read(action:"query")` 根本不进这一段）。原样把整个响应交出去，尤其不许丢
+              // `response.usage`——2026-10-11 之前它就是在下面那一行被压成字符串之后丢掉的。
+              options.onUsage?.(response, ctx.turn, ctx.step);
+            } catch (err) {
+              // 超时也是一种 `AbortError`（`AbortSignal.timeout` 的中断理由名是 `TimeoutError`），
+              // 而"她按了停"与"这一发自己卡死了"是两件事。判据落在**本 turn 的信号**上
+              // （`ctx.signal.aborted`）：它成立就是她按了停，否则只可能是这一发的超时到点了
+              // ——于是超时**新**拿到 `E_TIMEOUT`，两条路不再混成同一个码；
+              // 其余失败（网络、429、5xx）照旧 `MODEL_FAILED`，一个字节都没挪。
+              return {
+                filename,
+                error: {
+                  code: ctx.signal.aborted
+                    ? TOOL_ERROR_CODES.aborted
+                    : (err instanceof Error && err.name === 'TimeoutError'
+                      ? TOOL_ERROR_CODES.timeout
+                      : VISION_ERROR_CODES.MODEL_FAILED),
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              };
+            }
+            raw = extractResponseText(response);
+            if (raw === '') {
+              return {
+                filename,
+                error: { code: VISION_ERROR_CODES.EMPTY_RESPONSE, message: '模型返回空内容，未写缓存' },
+              };
+            }
 
-          const parsed = parseVisionResult(raw);
-          const record: VisionCacheEntry = {
-            result_id: resultId,
-            sha256,
-            model,
-            question,
-            filename,
-            peek: parsed.peek,
-            text: parsed.text,
-            tags: parsed.tags,
-            createdAt: clock().toISOString(),
-            bytes: bytes.byteLength,
-            mime,
-            ...(note === undefined ? {} : { note }),
-            ...(parsed.fallback ? { fallback: true } : {}),
-          };
-          try {
-            await writeCacheEntries(cacheDir, sha256, [
-              ...entries.filter((entry) => entry.result_id !== resultId),
-              record,
-            ]);
-          } catch (err) {
-            items.push({
+            const parsed = parseVisionResult(raw);
+            const record: VisionCacheEntry = {
+              result_id: resultId,
+              sha256,
+              model,
+              question,
               filename,
-              error: {
-                code: VISION_ERROR_CODES.CACHE_WRITE_FAILED,
-                message: err instanceof Error ? err.message : String(err),
-              },
-            });
-            continue;
-          }
-          freshCount += 1;
-          items.push({
-            filename,
-            result_id: record.result_id,
-            peek: record.peek,
-            tags: record.tags,
-            bytes: record.bytes,
-            cached: false,
-            ...(note === undefined ? {} : { note }),
-            ...(parsed.fallback ? { fallback: true } : {}),
+              peek: parsed.peek,
+              text: parsed.text,
+              tags: parsed.tags,
+              createdAt: clock().toISOString(),
+              bytes: bytes.byteLength,
+              mime,
+              ...(note === undefined ? {} : { note }),
+              ...(parsed.fallback ? { fallback: true } : {}),
+            };
+            try {
+              await withVisionCacheLock(cacheFile, async () => {
+                const currentEntries = await readCacheEntries(cacheFile);
+                await writeCacheEntries(cacheDir, sha256, [
+                  ...currentEntries.filter((entry) => entry.result_id !== resultId),
+                  record,
+                ]);
+              });
+            } catch (err) {
+              return {
+                filename,
+                error: {
+                  code: VISION_ERROR_CODES.CACHE_WRITE_FAILED,
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              };
+            }
+            return {
+              filename,
+              result_id: record.result_id,
+              peek: record.peek,
+              tags: record.tags,
+              bytes: record.bytes,
+              cached: false,
+              ...(note === undefined ? {} : { note }),
+              ...(parsed.fallback ? { fallback: true } : {}),
+            };
           });
+          items.push(item);
+          if ('cached' in item) {
+            if (item.cached) cachedCount += 1;
+            else freshCount += 1;
+          }
         }
 
         const failed = items.filter((item) => 'error' in item).length;
@@ -903,8 +945,8 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
           images: items,
           hint:
             failed > 0
-              ? '失败项见 images[].error；缓存写入失败的图片下次调用会重试。全文用 vision_query(result_id=...) 取。'
-              : '全文用 vision_query(result_id=...) 取，可按关键词/文件名/recent 检索。',
+              ? '失败项见 images[].error；缓存写入失败的图片下次调用会重试。全文用 vision_read(action:"query", result_id=...) 取。'
+              : '全文用 vision_read(action:"query", result_id=...) 取，可按关键词/文件名/recent 检索。',
         };
         return okResult(JSON.stringify(summary));
       })().catch((err: unknown) => errorResultFromThrown(err, VISION_ERROR_CODES.INTERNAL_ERROR));
@@ -933,7 +975,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
     handler: async (args, ctx) => {
       if (ctx.signal.aborted) return errorResult('调用已被取消，未查询缓存。', TOOL_ERROR_CODES.aborted);
       try {
-        const a = argsRecord(args, 'vision_query');
+        const a = argsRecord(args, 'vision_read');
         const resultId = optionalString(a, 'result_id', { maxLength: 128 });
         const query = optionalString(a, 'query', { maxLength: 4_096 });
         const filenameFilter = optionalString(a, 'filename', { maxLength: 1_024 });
@@ -958,14 +1000,15 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
 
         const all: VisionCacheEntry[] = [];
         for (const name of names.filter((n) => n.endsWith('.json')).sort()) {
-          all.push(...(await readCacheEntries(join(cacheDir, name))));
+          const path = join(cacheDir, name);
+          all.push(...await withVisionCacheLock(path, () => readCacheEntries(path)));
         }
 
         if (resultId !== null && resultId !== undefined) {
           const found = all.find((entry) => entry.result_id === resultId);
           if (found === undefined) {
             return errorResult(
-              `缓存里没有 result_id=${resultId} 的结果。先用 vision_query 列表确认 id。`,
+              `缓存里没有 result_id=${resultId} 的结果。先用 vision_read(action:"query") 列表确认 id。`,
               FS_ERROR_CODES.NOT_FOUND,
             );
           }
@@ -1020,5 +1063,5 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
     },
   };
 
-  return [visionRead, visionQuery];
+  return [visionRead];
 }

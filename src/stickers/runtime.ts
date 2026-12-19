@@ -109,7 +109,11 @@ export class StickerRuntime {
     return selection;
   }
 
-  async deliver(input: StickerDelivery): Promise<boolean> {
+  async deliver(input: StickerDelivery, canSend?: () => boolean): Promise<boolean> {
+    if (canSend?.() === false) {
+      this.deps.emit('sticker/skipped', { reason: 'interrupted' });
+      return false;
+    }
     if (input.target === null || this.deps.mediaPoster === undefined) {
       this.deps.emit('sticker/skipped', { reason: 'channel-unsupported' });
       return false;
@@ -127,13 +131,13 @@ export class StickerRuntime {
         data: this.deps.store.readEntryBytes(input.entry.id),
         path,
         name: basename(path),
-      });
+      }, canSend);
     } catch {
       this.deps.emit('sticker/skipped', { reason: 'media-failed' });
       return false;
     }
     if (!outcome.ok) {
-      this.deps.emit('sticker/skipped', { reason: 'media-failed' });
+      this.deps.emit('sticker/skipped', { reason: outcome.cancelled ? 'interrupted' : 'media-failed' });
       return false;
     }
     this.deps.store.recordSent(input.entry.id, this.now(), input.turn);
@@ -144,6 +148,8 @@ export class StickerRuntime {
       source: input.source,
       tag: input.tag,
       stickerId: input.entry.id,
+      sid: input.target.url,
+      ...(outcome.messageId ? { messageId: outcome.messageId } : {}),
       position: input.position,
       dice: input.dice,
       ...(input.affect === undefined ? {} : { affect: input.affect }),
@@ -158,7 +164,11 @@ export class StickerRuntime {
     channel: string;
     target: ReplyTarget | null;
     toolFailure: boolean;
-  }): Promise<boolean> {
+  }, canSend?: () => boolean): Promise<boolean> {
+    if (canSend?.() === false) {
+      this.deps.emit('sticker/skipped', { reason: 'interrupted' });
+      return false;
+    }
     if (this.cooldownActive()) {
       this.deps.emit('sticker/skipped', { reason: 'cooldown' });
       return false;
@@ -186,7 +196,7 @@ export class StickerRuntime {
         position: 'after',
         target: input.target,
         affect: { dominant, value: current.emotions[dominant] },
-      });
+      }, canSend);
     }
     if (!affectEnabled(config)) {
       this.deps.emit('sticker/skipped', { reason: 'affect-disabled' });
@@ -222,7 +232,7 @@ export class StickerRuntime {
       position: 'after',
       target: input.target,
       affect: { dominant, value },
-    });
+    }, canSend);
   }
 
   /** Global cooldown: latest successful sticker send gates both active and passive. */

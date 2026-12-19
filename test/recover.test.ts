@@ -16,6 +16,9 @@ import { PROJECTION_CACHE_FILE } from '../src/state/projection-cache.ts';
 import { acquireInstanceLock, LockHeldError } from '../src/runtime/instance-lock.ts';
 import { EVENT_LOG_DIR_NAME, MAX_CLAIM_COUNT, recover, type RecoverResult } from '../src/runtime/recover.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { TimerStore } from '../src/wake/timer-store.ts';
+import { TimerWakeSource } from '../src/wake/sources.ts';
+import { applyOne } from '../src/state/fold.ts';
 
 /** 固定基准时刻：事件内容可重复构造 */
 const EPOCH_MS = 1_780_000_000_000;
@@ -103,6 +106,48 @@ function event(seq: number, type: string, data: unknown, offsetSec: number, visi
 
 const wakeManual = (seq: number, note = 'test wake'): AppEvent =>
   event(seq, 'wake/manual', { note, dedupeKey: `k${seq}` }, seq, 'model');
+
+test('恢复时保留过期定时器，直到宿主接好持久唤醒出口；缺少 hint 文件也不丢', async t => {
+  const fixture = makeFixture(t, [
+    event(1, 'timer/set', { timerId: 'old-a', at: ts(-20), payload: { note: 'first overdue' } }, -30),
+    event(2, 'timer/set', { timerId: 'old-b', at: ts(-10), payload: { note: 'second overdue' } }, -25),
+  ]);
+  let clock = EPOCH_MS;
+  const jobs = new Set<{ fn: () => void; at: number }>();
+  const timers = new TimerStore(join(fixture.dir, 'timers.json'), {
+    now: () => new Date(clock),
+    setTimeout: (fn, ms) => { const job = { fn, at: clock + ms }; jobs.add(job); return job; },
+    clearTimeout: handle => { jobs.delete(handle as { fn: () => void; at: number }); },
+  });
+  const result = await recover({ dataDir: fixture.dir, timers, deferTimerStart: true, log: () => {} });
+  t.after(() => result.lock.release());
+  try {
+    assert.equal(timers.list().length, 2);
+    assert.equal(jobs.size, 0, '初始化再慢，也不能提前在临时回调里消费条目');
+    const append = (type: string, data: unknown, visibility: 'internal' | 'model') => {
+      const e = { seq: result.log.nextSeq(), ts: new Date(clock).toISOString(), type, data, visibility, origin: 'test' } as AppEvent;
+      result.log.append(e, { sync: true });
+      applyOne(result.projection, e);
+    };
+    const source = new TimerWakeSource(timers, {
+      timerFired: id => append('timer/fired', { timerId: id }, 'internal'),
+      wake: emission => append(emission.type, emission.data, 'model'),
+    }, () => new Date(clock));
+    source.start();
+    while (jobs.size > 0) {
+      const job = [...jobs].sort((a, b) => a.at - b.at)[0]!;
+      jobs.delete(job); clock = job.at; job.fn();
+    }
+    assert.deepEqual(result.projection.timers, []);
+    const wakes = fixture.readEvents().filter(e => e.type === 'wake/timer');
+    assert.deepEqual(wakes.map(e => e.type === 'wake/timer' ? e.data.payload : null), [{ note: 'first overdue' }, { note: 'second overdue' }]);
+    assert.equal(result.projection.pending.length, 2);
+  } finally {
+    timers.stop();
+    await timers.flush();
+    result.log.close();
+  }
+});
 
 // ──────────────────────────────── ① 正常空目录启动 ────────────────────────────────
 
@@ -213,6 +258,27 @@ test('③ 开放 turn：补写 turn/end{interrupted}，认领输入退回队列'
     assert.equal(result.projection.openTurn, null);
     assert.deepEqual(result.projection.pending.map(p => [p.wakeSeq, p.claimCount, p.source]), [[1, 1, 'manual']]);
     assert.deepEqual(result.projection.claimedByTurn, {});
+  });
+});
+
+test('在改令回执与轮次收尾之间崩溃：保留新输入和读结果，跳过的写入无需重新确认', async t => {
+  const fixture = makeFixture(t, [
+    wakeManual(1, '读完再写'),
+    event(2, 'turn/start', { turn: 1 }, 2),
+    event(3, 'input/claimed', { turn: 1, wakeSeqs: [1], claimCounts: [0] }, 3),
+    event(4, 'tool/call', { turn: 1, step: 1, callId: 'read', name: 'safe_read', arguments: '{}', sideEffect: 'none' }, 4, 'model'),
+    wakeManual(5, '先别写'),
+    event(6, 'tool/result', { turn: 1, step: 1, callId: 'read', callSeq: 4, status: 'ok', content: '保留下来的读取结果' }, 6, 'model'),
+    event(7, 'tool/skipped', { turn: 1, step: 1, callId: 'write', name: 'safe_write', arguments: '{}', content: '工具未执行' }, 7, 'model'),
+  ]);
+  await withRecover(t, fixture, result => {
+    assert.deepEqual(result.projection.pending.map(item => item.wakeSeq).sort((a, b) => a - b), [1, 5]);
+    assert.deepEqual(result.projection.openTools, []);
+    assert.deepEqual(result.projection.needsReview, []);
+    const events = fixture.readEvents();
+    assert.equal(events.filter(event => event.type === 'tool/result' && event.data.callId === 'read').length, 1);
+    assert.equal(events.filter(event => event.type === 'tool/skipped' && event.data.callId === 'write').length, 1);
+    assert.equal(events.filter(event => event.type === 'tool/call' && event.data.callId === 'write').length, 0);
   });
 });
 

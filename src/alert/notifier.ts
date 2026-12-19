@@ -124,6 +124,12 @@ export interface NotifierOptions {
   webhookUrl?: string | undefined;
   /** fetch 注入（测试用）；缺省全局 fetch */
   fetchImpl?: typeof fetch | undefined;
+  /**
+   * 一条新告警被放行（未被指纹限流，且至少落盘/发出一条）后的异步回调。
+   * 供紧急通知路由使用：只在 notifier 的限流窗口放行时跟发外部会话，不另造一套限流。
+   * 抛错/拒绝不影响告警文件、webhook 与返回结果。
+   */
+  onDelivered?: ((input: AlertInput, fingerprint: string) => void | Promise<void>) | undefined;
 }
 
 /** 任务接口：文件档 + Webhook 档 + 限流 + stall 恢复（admin.ts 的 Notifier 形状 + 扩展） */
@@ -160,6 +166,8 @@ export interface CreateNotifierOptions {
   fetchImpl?: typeof fetch | undefined;
   /** 启动恢复：已有事件流，折进限流窗口后再开张 */
   history?: Iterable<AppEvent> | undefined;
+  /** 新告警被放行后的回调（见 NotifierOptions.onDelivered） */
+  onDelivered?: ((input: AlertInput, fingerprint: string) => void | Promise<void>) | undefined;
 }
 
 // ──────────────────────────────── 指纹与折叠 ────────────────────────────────
@@ -304,6 +312,7 @@ export function createNotifier(options: CreateNotifierOptions): AlertNotifier {
     },
     ...(webhookUrl !== undefined ? { webhookUrl } : {}),
     ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.onDelivered === undefined ? {} : { onDelivered: options.onDelivered }),
   });
   if (options.history !== undefined) core.restore(options.history);
   return {
@@ -345,6 +354,7 @@ export class Notifier {
   /** webhook 出口属于"告警开关"，同在白名单内：非 readonly，走 setWebhookUrl */
   private webhookUrl: string | undefined;
   private readonly record: ((record: AlertRecord) => void) | undefined;
+  private readonly onDelivered: ((input: AlertInput, fingerprint: string) => void | Promise<void>) | undefined;
 
   /** 限流窗口：指纹 → 最近一次成功发出（含落盘）的时刻 */
   private readonly windowsMap = new Map<string, number>();
@@ -378,6 +388,7 @@ export class Notifier {
     this.webhookUrl = options.webhookUrl;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.record = options.record;
+    this.onDelivered = options.onDelivered;
     if (options.history !== undefined) {
       for (const [fingerprint, at] of options.history.entries()) {
         const previous = this.windowsMap.get(fingerprint);
@@ -613,7 +624,7 @@ export class Notifier {
       this.counters.sent += 1;
       this.windowsMap.set(fingerprint, nowMs);
       this.noteFault(fault, fingerprint, true);
-      this.record?.({
+      this.record?.({ 
         fingerprint,
         level: input.level,
         title: input.title,
@@ -621,6 +632,13 @@ export class Notifier {
         key: fault?.key ?? null,
         ...(fault?.recovered === true ? { recovered: true } : {}),
       });
+      if (this.onDelivered !== undefined) {
+        try {
+          // 不阻塞告警/健康检查/HTTP 响应：外部通道可能慢到超时；回调自己的失败不影响原告警。
+          const pending = this.onDelivered(input, fingerprint);
+          if (pending !== undefined) void Promise.resolve(pending).catch(() => undefined);
+        } catch { /* 外部通知失败不影响告警本身 */ }
+      }
     } else {
       this.counters.failed += 1;
       this.noteFault(fault, fingerprint, false);

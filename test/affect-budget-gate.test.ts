@@ -17,6 +17,35 @@ import { makeRealWakeRig, type RealWakeRig } from './fixtures/real-wake-rig.ts';
 
 const APPRAISAL = { r: 1, s: 0, u: -0.8, g: 0, b: 0, n: 0.2, z: 0.5, c: 0.1, q: 1 };
 
+test('RealLoop records actual light reasoning and distinguishes a failed appraisal with missing usage', async (t) => {
+  const rig = await makeRealWakeRig({
+    patchConfig: config => {
+      config.affect.enabled = true;
+      config.affect.evaluatorEnabled = true;
+    },
+    stream: [{ text: '', toolCalls: [] }, { text: '', toolCalls: [] }],
+    generate: [
+      { outputItems: [{ type: 'message', id: 'm-meter', text: JSON.stringify(APPRAISAL) }],
+        usage: { inputTokens: 112, outputTokens: 40, cachedTokens: 72, reasoningTokens: 20 } },
+      { throws: new Error('request failed without usage') },
+    ],
+  });
+  t.after(() => rig.dispose());
+  rig.append('wake/manual', { note: '今天考试失败了，我好难过。' });
+  await rig.tick();
+  rig.append('wake/manual', { note: '刚收到通知，这次我又没有通过面试。' });
+  await rig.tick();
+
+  const rows = (await rig.events()).flatMap(event =>
+    event.type === 'budget/consumed' && event.data.affectEvaluation ? [event.data] : []);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]?.reasoningTokens, 20);
+  assert.equal(rows[0]?.cacheHitTokens, 72);
+  assert.equal(rows[0]?.tier, 'off');
+  assert.equal(rows[1]?.usageMissing, true);
+  assert.equal(rows[1]?.finishReason, 'failed');
+});
+
 test('RealLoop：task 层暂停时，候选循环前跳过评价（0 次 light / 0 条 affect）', async (t) => {
   let rig!: RealWakeRig;
   rig = await makeRealWakeRig({

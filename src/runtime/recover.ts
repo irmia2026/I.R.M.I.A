@@ -49,6 +49,8 @@ export interface RecoverDeps {
    * 并用 timersOf() 暴露——M1 阶段没有到期回调的消费者，恢复流程只负责重新布防。
    */
   timers?: TimerStore;
+  /** The host installs the durable wake callback after startup; keep overdue entries intact until then. */
+  deferTimerStart?: boolean;
 }
 
 export interface RecoverResult {
@@ -258,12 +260,16 @@ export async function recover(deps: RecoverDeps, options: AcquireOptions = {}): 
     if (deps.timers === undefined) internalTimers.set(lock, timers);
     await timers.importEntries(state.projection.timers);
     // 已过期条目由 TimerStore 按到期先后错峰补触发（相邻 >= 5 秒），恢复流程不干预
-    timers.start((entry) => {
-      log('debug', '定时器到期（恢复期布防，回调待宿主接管）', { timerId: entry.timerId, at: entry.at });
-    });
+    if (deps.deferTimerStart !== true) {
+      timers.start((entry) => {
+        log('debug', '定时器到期（恢复期布防，回调待宿主接管）', { timerId: entry.timerId, at: entry.at });
+      });
+    }
     if (state.projection.timers.length > 0) {
       ctx.repairs.push(
-        `恢复定时器：${state.projection.timers.length} 条来自投影，已布防 ${timers.armedCount()} 个在途句柄`,
+        deps.deferTimerStart === true
+          ? `恢复定时器：${state.projection.timers.length} 条来自投影，等待宿主连接唤醒出口后布防`
+          : `恢复定时器：${state.projection.timers.length} 条来自投影，已布防 ${timers.armedCount()} 个在途句柄`,
       );
     }
     for (const warning of timers.warnings()) ctx.repairs.push(`定时器表：${warning}`);

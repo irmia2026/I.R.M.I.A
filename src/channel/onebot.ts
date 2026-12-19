@@ -45,11 +45,13 @@ import { randomUUID } from 'node:crypto';
 import { isFetchableAttachmentUrl, type WakeChannel } from '../log/types.ts';
 import { type ChannelNoticeData } from './self-identity.ts';
 import {
+  MEDIA_SEND_CANCELLED,
   reconnectDelayMs,
   type AttachmentResolution,
   type ChannelAdapter,
   type QqChatType,
   type SendOutcome,
+  type SendMediaOptions,
   type SendTextOptions,
 } from './qq-official.ts';
 import { connect as wsConnect, parseWsUrl, type WsClient, type WsConnectOptions } from './ws-client.ts';
@@ -813,7 +815,7 @@ export class OneBotEndpointMemo {
 // ──────────────────────────────── 动作调用 ────────────────────────────────
 
 export type OneBotActionResult =
-  | { ok: true; retcode: number; data: Record<string, unknown> | null }
+  | { ok: true; retcode: number; data: Record<string, unknown> | null; rows?: unknown[] }
   | { ok: false; retcode: number | null; klass: OneBotFailureClass; reason: string };
 
 interface PendingCall {
@@ -866,6 +868,7 @@ export interface OneBotClientOptions {
    * 没接线 = 这一路整条不落（与 notice 之前的现状逐字相同，不静默改行为）。
    */
   onNotice?: (data: ChannelNoticeData) => void;
+  onRequest?: (data: Record<string, unknown>) => void;
   /**
    * 某个 message_id 是不是**她自己发出去的**那条（给了才判得出"被回复=在叫她"）。
    *
@@ -1185,7 +1188,8 @@ export class OneBotClient {
     const retcode = readNumber(payload, 'retcode') ?? -1;
     const klass = classifyRetcode(retcode);
     if (klass === 'ok' || klass === 'async') {
-      call.resolve({ ok: true, retcode, data: asRecord(payload['data']) });
+      const data = payload['data'];
+      call.resolve({ ok: true, retcode, data: asRecord(data), ...(Array.isArray(data) ? { rows: data } : {}) });
       return;
     }
     const detail = readString(payload, 'wording') || readString(payload, 'msg') || readString(payload, 'status');
@@ -1235,6 +1239,7 @@ export class OneBotClient {
       this.onMetaEvent(payload);
       return;
     }
+    if (postType === 'request') this.options.onRequest?.(payload);
     if (postType !== 'message') {
       /**
        * 非 message 的事件**留一行日志**（与官方通道同一条口径，见 qq-official.ts 的
@@ -1395,6 +1400,12 @@ export interface OneBotChannelOptions {
 
 /** OneBot 通道：客户端 + 发送封装的组合，对系统只暴露 `ChannelAdapter` 形状 */
 export class OneBotChannel implements ChannelAdapter {
+  onRequest?: (data: Record<string, unknown>) => void;
+
+  callAction(action: string, params: Record<string, unknown>): Promise<OneBotActionResult> {
+    // message.recall 先查归属再撤回，两次调用合计需落在 command 的 20 秒内。
+    return this.client.call(action, params, 8_000);
+  }
   readonly name = ONEBOT_CHANNEL_NAME;
 
   onMessage?: (event: WakeChannel['data']) => void;
@@ -1458,6 +1469,7 @@ export class OneBotChannel implements ChannelAdapter {
       // 群里动静：转成 `channel/notice` 之后交给宿主（它落成另一种事件，见 main.ts）。
       // **两个出口都走这里**（装配期的 `options.onNotice` 与装配后赋的 `this.onNotice`）：
       // 与 `onWake`/`onMessage` 那一对逐字同形，宿主少一处特例。
+      onRequest: (data) => this.onRequest?.(data),
       onNotice: (data) => {
         this.notices += 1;
         options.onNotice?.(data);
@@ -1595,7 +1607,7 @@ export class OneBotChannel implements ChannelAdapter {
     chatType: OneBotChatType,
     chatId: string,
     media: OneBotMediaInput,
-    options: SendTextOptions = {},
+    options: SendMediaOptions = {},
   ): Promise<SendOutcome> {
     // 与 sendText 同一条纪律：`msgId` / `msgSeq` 是官方被动回复窗口的字段，本通道没有这个概念。
     // 但**不收起来假装没有**——签名留着它，这里显式说明为什么不用（报告 §3.11）。
@@ -1608,6 +1620,7 @@ export class OneBotChannel implements ChannelAdapter {
     }
     const built = oneBotMediaCall(isGroup, chatId, media);
     if (!built.ok) return { ok: false, reason: built.reason, passive: false };
+    if (options.canSend?.() === false) return { ...MEDIA_SEND_CANCELLED, passive: false };
     const result = await this.client.call(built.action, built.params);
     if (!result.ok) return { ok: false, reason: result.reason, passive: false };
     const messageId = built.returnsMessageId ? readScalar(result.data, 'message_id') : '';

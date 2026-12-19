@@ -359,7 +359,7 @@ test('memory_read ①：编号**越界 / 不存在** ⇒ 如实报错，且不�
       res.content.includes(`一共 ${all.length} 条`),
       `要给出真实范围（实际索引 ${all.length} 条）：\n${res.content}`,
     );
-    assert.match(res.content, /路径:行号/u, '要给跨轮引用的出路（编号会随索引重建而变）');
+    assert.match(res.content, /id/u, '跨轮引用使用内容指纹，编号只在本轮有效');
     assert.ok(!res.content.includes('喝茶不挑'), `越界不许给任何正文：\n${res.content}`);
   }
   // 0 在参数层就被挡（编号是 1-based：0 是"没指定"与"第一条"的混淆）
@@ -424,12 +424,12 @@ test('memory_read ②：自然语言查询**无命中** ⇒ 如实说"没有相�
 
 test('memory_read ②：`n` 控制条数，超上限被拒（不静默夹取）', async (t) => {
   const h = await fixture(t);
-  const one = await h.tool.handler({ query: '他的事', n: 1 }, h.ctx);
-  const two = await h.tool.handler({ query: '他的事', n: 2 }, h.ctx);
+  const one = await h.tool.handler({ query: '用户', n: 1 }, h.ctx);
+  const two = await h.tool.handler({ query: '用户', n: 2 }, h.ctx);
   const lines = (text: string): number => (text.match(/^\d+\. `MEMORIES\//gmu) ?? []).length;
   assert.equal(lines(one.content), 1, `n=1 只给一条：\n${one.content}`);
   assert.ok(lines(two.content) >= 1, 'n=2 至少一条（命中不足时不凑）');
-  const bad = await h.tool.handler({ query: '他的事', n: 999 }, h.ctx);
+  const bad = await h.tool.handler({ query: '用户', n: 999 }, h.ctx);
   assert.equal(bad.isError, true, 'n 超上限要**拒绝**而不是夹到 20');
   assert.equal(bad.error?.code, FS_ERROR_CODES.INVALID_ARGS);
 });

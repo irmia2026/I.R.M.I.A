@@ -200,7 +200,7 @@ test('工具清单：run_command / notify 不许回来；ask_human **入口已�
   );
 });
 
-test('工具清单：六件被压到 60 token 以内的描述不许悄悄长回去', async () => {
+test('工具清单：五件被压到 60 token 以内的描述不许悄悄长回去', async () => {
   // 单件硬线是 100（超过直接拒绝注册），但这一轮的取舍是**压到 60**：
   // 常驻开销按这几件一起算才看得出收益，单看每一件都"还没超线"。
   //
@@ -214,7 +214,9 @@ test('工具清单：六件被压到 60 token 以内的描述不许悄悄长回�
   // v35：定时器三件（set_timer / cancel_timer / list_timers）并成一件 `timer`。
   // **那条 <60 的线跟着合并后的那一件走，不放宽**：合并的理由之一就是省常驻 token，
   // 而合并最容易发生的退步恰恰是"三个动作各写一段说明"把描述顶回去。
-  const tightened = ['speak', 'todo', 'vision_read', 'timer', 'pwsh', 'safe_edit'];
+  // vision_read 2026-12-15 合并了 vision_query：描述从 60 以内涨到 89（仍是 <100 硬门），
+  // 因为一件工具要同时说清 read 与 query 两种用法；从这份 <60 收紧名单移出。
+  const tightened = ['speak', 'todo', 'timer', 'pwsh', 'safe_edit'];
 
   // ① **先判"它还在不在"**，再判长度。
   //
@@ -358,7 +360,7 @@ test('工具清单：v52 的五件一批在上界之内（余量别被下一件�
   assert.deepEqual(problems, [], `有工具被跳过：${problems.join('；')}`);
   const total = registry.catalogTokens({ includeDestructive: true });
   const names = registry.listForModel({ includeDestructive: true }).map((tool) => tool.name);
-  assert.equal(names.length, 21, `代码口径的件数变了（21 = 运行期 22 件 − mcp）：${names.length}`);
+  assert.equal(names.length, 20, `代码口径的件数变了（本轮删除 delegate 后 21 → 20）：${names.length}`);
   // 两件"这一批动过的"必须在场：`web_search` 是新加的、`pwsh` 是改造过的
   assert.ok(names.includes('web_search'), 'web_search 必须常驻（它固化的是她一直在手搓的那条路）');
   assert.ok(names.includes('pwsh'), 'pwsh 必须常驻');

@@ -150,6 +150,11 @@ function writeOldEpisode(dataDir: string): void {
   const dir = join(dataDir, 'workspace', 'MEMORIES', 'episodes');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, '2026-09-20.md'), '# 2026-09-20\n\n- 用户说周三晚上做备份演练\n', 'utf8');
+  // force 手动整理：当日日记有自己的素材，不能借用过期流水。
+  writeFileSync(join(dir, `${NOW_ISO.slice(0, 10)}.md`), '当日记录：完成一次备份演练。', 'utf8');
+  const diary = join(dataDir, 'workspace', 'diary');
+  mkdirSync(diary, { recursive: true });
+  writeFileSync(join(diary, '2026-09-20.md'), '# 2026-09-20\n\n这一天已经回顾过。', 'utf8');
 }
 
 // ──────────────────────────────── ① 六个写入点都带 reasoningTokens ────────────────────────────────

@@ -17,7 +17,8 @@ export interface IntimacyLightClient {
     signal?: AbortSignal;
   }): Promise<{
     outputItems: readonly {type: string; text?: string}[];
-    usage?: {inputTokens: number; outputTokens: number; cachedTokens: number};
+    usage?: {inputTokens: number; outputTokens: number; cachedTokens: number; reasoningTokens?: number};
+    usageMissing?: true;
     model?: string;
     protocol?: string;
   }>;

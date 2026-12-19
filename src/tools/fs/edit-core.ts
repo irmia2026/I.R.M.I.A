@@ -25,7 +25,9 @@ import type { FsEnv } from './env.ts';
 import {
   VERSION_SCOPE_WORKSPACE, workspaceVersionRelOf, writeFileVersion,
 } from '../../persona/versions.ts';
-import { insideAny, readOnlyPrefixOfWrite } from './path-guard.ts';
+import { memoryPathForAbsolute, recordMemoryChanges } from '../../persona/memory-history.ts';
+import { decodeText } from '../../util/bytes-text.ts';
+import { insideAnyResolved, readOnlyPrefixOfWrite } from './path-guard.ts';
 import { checkSyntax, describeVerdict, type SyntaxVerdict } from './syntax-check.ts';
 import { encodeText, positionAt, previewLine, splitLines, type DetectedEncoding, type Eol } from './text-codec.ts';
 import {
@@ -601,7 +603,14 @@ export async function guardedWrite(
   // 数据目录之后，`skills/x` 会被别名改写到 `<dataDir>/skills/x`，只判 `relPath` 会让那批技能
   // 成为唯一"读得到也改得动"的技能目录。
   for (const target of targets) {
-    const prefix = readOnlyPrefixOfWrite(env.readOnlyPrefixes, target);
+    let prefix = readOnlyPrefixOfWrite(env.readOnlyPrefixes, target);
+    // 数据目录可以独立于启动目录，不能只靠相对前缀保护真实资产。
+    // 解析链接后再比较，绝对路径、../ 与目录联接都不能绕过同一只读根。
+    if (prefix === null) {
+      for (const [name, root] of Object.entries(env.readOnlyRoots)) {
+        if (await insideAnyResolved([root], target.path)) { prefix = name; break; }
+      }
+    }
     if (prefix === null) continue;
     return {
       ok: false,
@@ -616,7 +625,7 @@ export async function guardedWrite(
   // 第零步之二：受保护文件（钩子配置等「防护自身定义」，绝对路径）。同样放在最前面：
   // 命中就不该产生备份、更不该碰盘。绕过它等于让 agent 自己拆掉拦自己的门（design §4.19 第 5 条）。
   for (const target of targets) {
-    if (!insideAny(env.protectedPaths, target.path)) continue;
+    if (!await insideAnyResolved(env.protectedPaths, target.path)) continue;
     return {
       ok: false,
       code: FS_ERROR_CODES.PATH_DENIED,
@@ -732,6 +741,10 @@ export async function guardedWrite(
         workspaceVersionRelOf(ctx.workspaceRoot, item.target.path),
         item.target.text,
       );
+      const memoryPath = memoryPathForAbsolute(versionDataDir, item.target.path);
+      if (memoryPath) await recordMemoryChanges(versionDataDir, [{ path: memoryPath,
+        before: item.target.original === null ? null : decodeText(item.target.original).text,
+        after: item.target.text }], `tool:${ctx.callId}`);
     } catch (err) {
       snapshotNotes.push(`${item.target.relPath}（${toErrorMessage(err)}）`);
     }

@@ -31,8 +31,10 @@ import { NOW_LAYER_BANNER } from '../../src/model/render.ts';
 import type { PersonaAssets } from '../../src/persona/loader.ts';
 import type { SkillManager } from '../../src/skill/skills.ts';
 import { RealLoop } from '../../src/runtime/real-loop.ts';
+import { ExternalConversations } from '../../src/channel/external-conversations.ts';
 import { applyOne, fold } from '../../src/state/fold.ts';
 import { ToolRegistry } from '../../src/tools/registry.ts';
+import type { ToolContext } from '../../src/tools/types.ts';
 
 /** 固定"现在"：同一场景内恒定，请求才可比字节 */
 export const RIG_NOW = '2026-02-14T10:00:00.000+08:00';
@@ -67,6 +69,7 @@ export interface RealWakeRig {
   log: EventLog;
   projection: Projection;
   loop: RealLoop;
+  externalConversations?: ExternalConversations;
   /** 模型收到的每一次请求（heavy 的 stream 与 light 的 generate 都记在这里，按到达顺序） */
   requests: RigRequest[];
   /** 循环往日志面写出的行（`out` 的落点）：启动摘要那类"只说给人听"的话在这里 */
@@ -81,6 +84,7 @@ export interface RealWakeRig {
 }
 
 export interface RigOptions {
+  externalConversations?: boolean;
   /** heavy（stream）脚本；缺省空 */
   stream?: StreamScript[];
   /** light（generate）脚本；给了才允许 light 调用，否则多一次调用直接抛 */
@@ -158,7 +162,7 @@ export interface RigOptions {
      * `runStep` 开头跑，所以插事件的时机只能是工具执行那一刻）。以前那种用例只能
      * `registry.get(name).handler = …` 去改台子的内部对象，既绕又不稳。
      */
-    handler?: (args: Record<string, unknown>) => Promise<{ content: string }>;
+    handler?: (args: Record<string, unknown>, ctx: ToolContext) => Promise<{ content: string }>;
   }[];
   /** 贴纸被动路径的真实运行期；不传时 RealLoop 保持原有空装配。 */
   stickerRuntime?: import('../../src/stickers/runtime.ts').StickerRuntime;
@@ -258,6 +262,8 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
   } as unknown as DsClient;
 
   let nowMs = options.nowMs ?? Date.parse(RIG_NOW);
+  const externalConversations = options.externalConversations ? new ExternalConversations(log, () => new Date(nowMs)) : undefined;
+  await externalConversations?.start();
   // 注册表：默认空（与以前逐字节相同）。给了 `registerTools` 就按定义装进去——
   // `listForModel` 只看 name/description/parameters/sideEffect，所以描述与参数表给最小合规值即可。
   const registry = new ToolRegistry();
@@ -283,6 +289,7 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
     timezone: RIG_TZ,
     ds,
     registry,
+    ...(externalConversations === undefined ? {} : { externalConversations }),
     persona: PERSONA,
     config,
     out: (line) => lines.push(line),
@@ -327,6 +334,7 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
     log,
     projection,
     loop,
+    ...(externalConversations === undefined ? {} : { externalConversations }),
     requests,
     lines,
     append,

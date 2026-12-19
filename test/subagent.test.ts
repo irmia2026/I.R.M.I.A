@@ -235,7 +235,7 @@ function rebuildChildRequest(
   fx: { registry: ToolRegistry },
   callId: string,
   step: number,
-): { input: ReturnType<typeof deriveRequest>['input']; instructions: string } {
+): ReturnType<typeof deriveRequest> {
   const stepStart = events.find(
     (event): event is AppEvent & { type: 'step/start' } =>
       event.type === 'step/start' && event.parentCallId === callId && event.data.step === step,
@@ -267,6 +267,7 @@ function rebuildChildRequest(
         step: stepStart.data.step,
         todoOpen: [],
       },
+    previousNowLayer: step === 1 ? null : rebuildChildRequest(events, fx, callId, step - 1).nowLayerFull,
     now: stepStart.ts,
     model: stepStart.data.model,
   });

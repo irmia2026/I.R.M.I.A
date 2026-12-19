@@ -1,6 +1,11 @@
 /**
  * Irmia Agent — 记忆索引与注入（B2：2026-10-04；**只给索引**改于同日）
  *
+ * 2026-11-19：候选扩展到主题 Markdown 和 diary/，正文由有界缓存按需加载；
+ * archive 默认排除，内容指纹与本轮编号在 memory-references.ts 中维护。
+ * 旧注释所述“仅四份白名单/只按日期命名”不再是整个候选集的限制。
+ * 当前契约与资源上限见 docs/memory-system-upgrade.md。
+ *
  * 与 `docs/memory-injection.md` 逐条对齐。两件事，各管一段：
  *
  *   ① **索引**（`MEMORIES/INDEX.md`）：一份**指针表**——每条只有「相对路径:行号 + 一行摘要 +
@@ -28,11 +33,22 @@
  *   • **不引入任何价格 / 货币 / 计费口径**（用户的明确要求）。
  */
 
-import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { estimateTokens } from '../tools/registry.ts';
 import { EPISODE_DIR_NAME, MEMORY_DIR_NAME, parseEntryLine } from './memory-maintain.ts';
+import { memoryDirectoryEntries, readMemoryDocument, type MemoryDocument } from './memory-source.ts';
+import { attachMemoryReference, memoryReference, rememberMemoryView, MAX_MEMORY_INDEX_ENTRIES } from './memory-references.ts';
+
+const documentIndexes = new WeakMap<MemoryDocument, Map<string, MemoryIndexEntry[]>>();
+function cachedEntries(document: MemoryDocument, key: string, build: () => MemoryIndexEntry[]): MemoryIndexEntry[] {
+  let indexes = documentIndexes.get(document);
+  if (!indexes) { indexes = new Map(); documentIndexes.set(document, indexes); }
+  let entries = indexes.get(key);
+  if (!entries) { entries = build(); indexes.set(key, entries); }
+  return entries;
+}
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -118,6 +134,8 @@ export interface MemoryIndex {
   entries: MemoryIndexEntry[];
   /** 预算丢掉的条数（0 = 全都在）。尾部那句"另有 N 条未展开"用它 */
   dropped: number;
+  /** Files/entries omitted by a size or count limit; retrieval reports partial coverage. */
+  incomplete?: boolean;
 }
 
 /**
@@ -172,11 +190,19 @@ export function buildMemoryIndex(
    *   · 默认档（`full` 省略）= 老行为**逐字节不变**：预算丢弃照旧（盘上 `INDEX.md` 的形态、
    *     `memory/selected.entries` 的规模口径都不动）。
    */
-  options: { full?: boolean } = {},
+  options: { full?: boolean; includeArchive?: boolean; trackView?: boolean } = {},
 ): MemoryIndex {
-  const entries = collectIndexEntries(dataDir);
-  if (options.full === true) return { entries, dropped: 0 };
-  return applyIndexBudget(entries);
+  const collected = collectIndexEntries(dataDir, false);
+  if (options.includeArchive) {
+    const archived = collectIndexEntries(dataDir, true);
+    collected.entries.push(...archived.entries);
+    collected.incomplete ||= archived.incomplete;
+  }
+  if (options.full === true && !options.includeArchive && options.trackView !== false) {
+    rememberMemoryView(dataDir, collected.entries);
+  }
+  const index = options.full === true ? { entries: collected.entries, dropped: 0 } : applyIndexBudget(collected.entries);
+  return collected.incomplete ? { ...index, incomplete: true } : index;
 }
 
 /**
@@ -201,18 +227,23 @@ export function applyIndexBudget(entries: readonly MemoryIndexEntry[]): MemoryIn
   //     （实测 8 条约 231 token）——这也正是"盘上那份不进每轮注入"的如实代价：
   //     它的预算是**文件大小**，不是每轮成本。
   const episodes = entries.filter(isEpisodeEntry);
-  const kept = entries.filter((entry) => !isEpisodeEntry(entry));
-  let dropped = 0;
-  while (kept.length > 0 && estimateTokens(renderIndexEntries(kept, 0).text) > INDEX_TOKEN_BUDGET) {
-    let victim = -1;
-    for (let i = kept.length - 1; i >= 0; i -= 1) {
-      if (kept[i]?.pinned !== true) { victim = i; break; }
-    }
-    // 只剩 pinned 条目还超预算：摘要已经短到不能再短，只能照实印（置顶不许被丢）
-    if (victim === -1) break;
-    kept.splice(victim, 1);
-    dropped += 1;
+  const candidates = entries.filter((entry) => !isEpisodeEntry(entry));
+  const count = candidates.filter(entry => !entry.pinned).length;
+  const prefix = (n: number): MemoryIndexEntry[] => {
+    let seen = 0;
+    return candidates.filter(entry => entry.pinned || seen++ < n);
+  };
+  let low = 0;
+  let high = count;
+  // Removing non-pinned entries from the tail is monotonic. Find the same boundary
+  // without rendering the entire index once per discarded entry.
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (estimateTokens(renderIndexEntries(prefix(middle), 0).text) <= INDEX_TOKEN_BUDGET) low = middle;
+    else high = middle - 1;
   }
+  const kept = prefix(low);
+  const dropped = count - low;
   // 专档接在最后（= 白名单之后），保持 `collectIndexEntries` 给出的那一段顺序（日期倒序）
   return { entries: [...kept, ...episodes], dropped };
 }
@@ -239,18 +270,79 @@ function isEpisodeEntry(entry: MemoryIndexEntry): boolean {
  *   ⚠ ② 是**追加**在①之后：现有 178 条的编号**一个都不变**（append-only）。若把它插在中间，
  *   她按编号取到的就会是另一条记忆——而"编号错位"是静默的。
  */
-function collectIndexEntries(dataDir: string): MemoryIndexEntry[] {
+function collectIndexEntries(dataDir: string, archiveOnly: boolean): { entries: MemoryIndexEntry[]; incomplete: boolean } {
   const memDir = join(dataDir, 'workspace', MEMORY_DIR_NAME);
   const entries: MemoryIndexEntry[] = [];
+  let incomplete = false;
+  const add = (path: string, document: MemoryDocument, collected: MemoryIndexEntry[]): void => {
+    for (let i = 0; i < collected.length; i++) {
+      if (entries.length >= MAX_MEMORY_INDEX_ENTRIES) { incomplete = true; break; }
+      const entry = collected[i]!;
+      let end = (collected[i + 1]?.line ?? document.lines.length + 1) - 1;
+      if (path.endsWith('/facts.md')) {
+        for (let line = entry.line; line < end; line++) {
+          if (/^#{1,6}\s/u.test(document.lines[line] ?? '')) { end = line; break; }
+        }
+      }
+      if (!memoryReference(entry)) attachMemoryReference(entry, document, Math.max(entry.line, end));
+      entries.push(entry);
+    }
+    incomplete ||= document.partial;
+  };
   for (const name of INDEX_FILES) {
-    const text = readTextIfPresent(join(memDir, name));
-    if (text === null) continue;
+    if (archiveOnly && name !== 'facts.md') continue;
+    const doc = readMemoryDocument(join(memDir, name), memDir);
+    if (doc === null) { incomplete ||= existsSync(join(memDir, name)); continue; }
     const path = `${MEMORY_DIR_NAME}/${name}`;
-    if (name === 'facts.md') entries.push(...factsEntries(text, path));
-    else entries.push(...looseEntries(text, path));
+    add(path, doc, cachedEntries(doc, `${path}:${archiveOnly}`, () => name === 'facts.md'
+      ? factsEntries(doc.lines.join('\n'), path, archiveOnly) : looseEntries(doc.lines.join('\n'), path)));
   }
-  entries.push(...episodeEntries(memDir));
-  return entries;
+  const roots = [[memDir, MEMORY_DIR_NAME], [join(dataDir, 'workspace', 'diary'), 'diary']] as const;
+  let visited = 0;
+  const episodes: string[] = [];
+  const walk = (directory: string, prefix: string, root: string, depth = 0, inArchive = false): void => {
+    if (depth > 32 || visited >= 20_000) { incomplete = true; return; }
+    let children;
+    try {
+      const listed = memoryDirectoryEntries(directory, 20_000 - visited);
+      children = listed.entries; visited += children.length; incomplete ||= listed.partial;
+    }
+    catch { incomplete = true; return; }
+    for (const child of children) {
+      if (entries.length >= MAX_MEMORY_INDEX_ENTRIES) { incomplete = true; return; }
+      if (child.name.startsWith('.') || child.isSymbolicLink()) continue;
+      const path = `${prefix}/${child.name}`;
+      if (child.isDirectory()) {
+        const archived = inArchive || child.name.toLowerCase() === 'archive';
+        if (archiveOnly || !archived) walk(join(directory, child.name), path, root, depth + 1, archived);
+        continue;
+      }
+      if (archiveOnly !== inArchive) continue;
+      if (!child.isFile() || !/\.md$/iu.test(child.name) || child.name === MEMORY_INDEX_FILE) continue;
+      if (prefix === MEMORY_DIR_NAME && (INDEX_FILES as readonly string[]).includes(child.name)) continue;
+      if (prefix === `${MEMORY_DIR_NAME}/${EPISODE_DIR_NAME}` && EPISODE_FILE_RE.test(child.name)) { episodes.push(child.name); continue; }
+      const doc = readMemoryDocument(join(directory, child.name), root);
+      if (!doc) { incomplete = true; continue; }
+      const found = cachedEntries(doc, path, () => {
+        const found: MemoryIndexEntry[] = [];
+        for (let index = 0; index < doc.lines.length; index++) {
+          const line = doc.lines[index]!.trim();
+          if (!line || /^#{1,6}\s|^<!--|^```|^~~~|^\s*\|[-: ]+\|/u.test(line)) continue;
+          found.push({ path, line: index + 1, summary: summaryOf(line.replace(/^[-*]\s+/u, '')), pinned: false });
+          if (found.length >= MAX_MEMORY_INDEX_ENTRIES) break;
+        }
+        return found;
+      });
+      incomplete ||= found.length >= MAX_MEMORY_INDEX_ENTRIES;
+      add(path, doc, found);
+    }
+  };
+  for (const [root, prefix] of roots) if (existsSync(root)) walk(root, prefix, root);
+  for (const entry of episodeEntries(memDir, episodes, MAX_MEMORY_INDEX_ENTRIES - entries.length, () => { incomplete = true; })) {
+    const doc = readMemoryDocument(join(dataDir, 'workspace', entry.path), memDir);
+    if (doc) add(entry.path, doc, cachedEntries(doc, entry.path, () => [entry]));
+  }
+  return { entries, incomplete };
 }
 
 /**
@@ -276,21 +368,17 @@ function collectIndexEntries(dataDir: string): MemoryIndexEntry[] {
  *   · **日期倒序**（新的在前）：与 `INDEX_FILES` 那段的"优先级即顺序"同一个理——万一以后超预算
  *     要从尾部丢，丢的是**更旧**的那一天。
  */
-function episodeEntries(memDir: string): MemoryIndexEntry[] {
+function episodeEntries(memDir: string, files: readonly string[], limit: number, onPartial: () => void): MemoryIndexEntry[] {
   const dir = join(memDir, EPISODE_DIR_NAME);
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    // 她还没写过任何经历：正常状态，不是错误（与 `readTextIfPresent` 同一条口径）
-    return [];
-  }
+  const sorted = [...files].sort().reverse();
+  if (sorted.length > limit) onPartial();
+  const names = sorted.slice(0, Math.max(0, limit));
   const out: MemoryIndexEntry[] = [];
   for (const name of names) {
     if (!EPISODE_FILE_RE.test(name)) continue;
-    const text = readTextIfPresent(join(dir, name));
-    if (text === null) continue;
-    const lines = text.split(/\r?\n/u);
+    const doc = readMemoryDocument(join(dir, name), memDir);
+    if (doc === null) { onPartial(); continue; }
+    const lines = doc.lines;
     // 摘要：**第一条 bullet 行**（`- ` 开头）。
     // ⚠ 不能直接用 `looseEntryAt` 扫：那个判据只跳过 `#` 与括号开头的行，`>` 引用**不算说明行**
     //   ⇒ 它会抓走 episode 开头那句"注：本日…记在 2026-10-13.md 末尾"——实测踩到。
@@ -342,12 +430,15 @@ export function emptyMemoryIndex(): MemoryIndex {
  *   `facts.md` 同判）——调用方手里常常只有文件名（`readMemoryEntry` 就是这种情况）
  */
 export function entryShapeAt(pathOrName: string, line: string): MemoryEntryShape | null {
-  const name = pathOrName.replace(/\\/gu, '/').split('/').pop() ?? '';
-  if (name === 'facts.md') return factsEntryAt(line);
+  const path = pathOrName.replace(/\\/gu, '/');
+  const name = path.split('/').pop() ?? '';
+  if (path === 'facts.md' || path === `${MEMORY_DIR_NAME}/facts.md`) return factsEntryAt(line);
   // episode：**文件头那一行**（`# YYYY-MM-DD`）就是一个条目（2026-10-15 起 episodes 进索引，
   // 指针指的就是那一行，见 `episodeEntries`）。判据挂在**文件名**上而不是靠"内容长得像"：
   // 别的文件里也可能有 `# 标题`，而只有 episode 把"文件头"当作那一天的坐标。
-  if (EPISODE_FILE_RE.test(name)) return episodeEntryAt(line, name);
+  if (EPISODE_FILE_RE.test(name) && (path === name || path === `${MEMORY_DIR_NAME}/${EPISODE_DIR_NAME}/${name}`)) {
+    return episodeEntryAt(line, name);
+  }
   return looseEntryAt(line);
 }
 
@@ -388,20 +479,22 @@ function looseEntryAt(line: string): MemoryEntryShape | null {
  * 行号是**原文件的行号**（`safe_read` 回显的就是它）：分区标题、空行、说明行都计数，
  * 所以指针指过去读到的就是那一条，不会差一行。
  */
-function factsEntries(text: string, path: string): MemoryIndexEntry[] {
+function factsEntries(text: string, path: string, archiveOnly: boolean): MemoryIndexEntry[] {
   const lines = text.split(/\r?\n/u);
   const out: MemoryIndexEntry[] = [];
   let sectionIndex = -1;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? '';
     const title = FACTS_SECTION_TITLES.findIndex((t) => line.trim() === t);
-    if (title !== -1) { sectionIndex = title; continue; }
+    if (title !== -1) { sectionIndex = archiveOnly ? -1 : title; continue; }
+    if (archiveOnly && /^##\s+归档/u.test(line)) { sectionIndex = FACTS_SECTION_TITLES.length; continue; }
     // 走到归档区（或任何别的 `##` 区）就停止收集：它后面的一切都不进索引
     if (/^##\s/u.test(line)) { sectionIndex = -1; continue; }
     if (sectionIndex === -1) continue;
     const shape = factsEntryAt(line);
     if (shape === null) continue;
     out.push({ path, line: i + 1, summary: shape.summary, pinned: shape.pinned });
+    if (out.length > MAX_MEMORY_INDEX_ENTRIES) break;
   }
   return out;
 }
@@ -422,6 +515,7 @@ function looseEntries(text: string, path: string): MemoryIndexEntry[] {
     const shape = looseEntryAt(lines[i] ?? '');
     if (shape === null) continue;
     out.push({ path, line: i + 1, summary: shape.summary, pinned: shape.pinned });
+    if (out.length > MAX_MEMORY_INDEX_ENTRIES) break;
   }
   return out;
 }
@@ -436,9 +530,12 @@ function summaryOf(body: string): string {
   const firstLine = body.split(/\r?\n/u)[0] ?? '';
   const withoutSource = firstLine.replace(/^\(source:[^)]*\)\s*/u, '').trim();
   if (withoutSource === '') return '';
-  return withoutSource.length <= ENTRY_SUMMARY_MAX_CHARS
+  const summary = withoutSource.length <= ENTRY_SUMMARY_MAX_CHARS
     ? withoutSource
     : `${withoutSource.slice(0, ENTRY_SUMMARY_MAX_CHARS)}…`;
+  // V8 can otherwise keep an entire multi-megabyte note alive through a 40-char
+  // sliced/concatenated summary, even after the bounded source cache evicts it.
+  return Buffer.from(summary, 'utf8').toString('utf8');
 }
 
 /**
@@ -529,9 +626,9 @@ export function renderMemoryIndex(index: MemoryIndex): string {
  *
  * 返回动作，供启动摘要与测试断言（'created' | 'updated' | 'unchanged'）。
  */
-export function ensureMemoryIndex(dataDir: string): 'created' | 'updated' | 'unchanged' {
+export function ensureMemoryIndex(dataDir: string, index = buildMemoryIndex(dataDir)): 'created' | 'updated' | 'unchanged' {
   const path = memoryIndexPath(dataDir);
-  const text = renderMemoryIndex(buildMemoryIndex(dataDir));
+  const text = renderMemoryIndex(index);
   const current = readTextIfPresent(path);
   if (current === text) return 'unchanged';
   mkdirSync(join(dataDir, 'workspace', MEMORY_DIR_NAME), { recursive: true });
@@ -563,10 +660,5 @@ export function readMemoryIndexTextReadOnly(dataDir: string): string {
 
 /** 读文本；不存在 / 读不到 → null（记忆文件缺失是正常状态，不是错误） */
 function readTextIfPresent(path: string): string | null {
-  try {
-    if (!existsSync(path)) return null;
-    return readFileSync(path, 'utf8');
-  } catch {
-    return null;
-  }
+  return readMemoryDocument(path)?.text ?? null;
 }

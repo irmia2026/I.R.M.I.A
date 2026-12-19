@@ -24,15 +24,19 @@
  */
 
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { writePillowImage } from '../media/pillow.ts';
+import { isInside } from '../tools/boundary.ts';
 
 import type { RenderImageRef } from '../model/render.ts';
 import { decodeText } from '../util/bytes-text.ts';
 import {
   buildContextImage,
   parseImageDataUrl,
+  sniffImageMediaType,
   type ContextImageChosen,
   type ContextImageSkipReason,
 } from '../log/types.ts';
@@ -114,11 +118,12 @@ export interface ImageCompressResult {
   reason?: string;
 }
 
-let compressor: ImageCompressor = compressWithGdiPlus;
+const defaultCompressor: ImageCompressor = process.platform === 'linux' ? compressWithPillow : compressWithGdiPlus;
+let compressor: ImageCompressor = defaultCompressor;
 
 /** 测试注入点：传 null 恢复默认 */
 export function setImageCompressorForTest(fn: ImageCompressor | null): void {
-  compressor = fn ?? compressWithGdiPlus;
+  compressor = fn ?? defaultCompressor;
 }
 
 /**
@@ -213,6 +218,17 @@ function verifyCompressedProduct(dest: string): ImageCompressResult {
  * `export` 是给"真 PowerShell"的验收与反向用例用的：它是默认实现、不是注入点，
  * 用例里注入不了它（见 `_research/verify-ctx-compress.mts`）。
  */
+async function compressWithPillow(
+  source: string,
+  dest: string,
+  options: { maxEdge: number; quality: number; timeoutMs: number },
+): Promise<ImageCompressResult> {
+  const outcome = await writePillowImage('resize', source, dest,
+    [String(Math.trunc(options.maxEdge)), 'JPEG', String(Math.trunc(options.quality))],
+    options.timeoutMs, file => verifyCompressedProduct(file).ok);
+  return 'error' in outcome ? { ok: false, reason: outcome.error } : { ok: true };
+}
+
 export async function compressWithGdiPlus(
   source: string,
   dest: string,
@@ -552,6 +568,81 @@ export function readAttachmentDataUrl(
 ): string | null {
   const read = readAttachmentImage(dataDir, ref, hardBytes);
   return read.ok ? read.image.dataUrl : null;
+}
+
+/** Preserve the original animation for the local chat viewer. Never fetch an external URL here. */
+export interface AttachmentPreview { bytes: Buffer; mediaType: string }
+
+const SENT_IMAGE_PREVIEW_MAX_BYTES = 12 * 1024 * 1024;
+const SENT_IMAGE_REF = /^sent-image:[0-9a-f]{64}$/u;
+
+/** Save the accepted outbound image bytes independently of the source file. */
+export async function archiveSentImage(dataDir: string, bytes: Buffer): Promise<string | undefined> {
+  if (bytes.length > SENT_IMAGE_PREVIEW_MAX_BYTES || sniffImageMediaType(bytes) === null) return;
+  const ref = `sent-image:${createHash('sha256').update(bytes).digest('hex')}`;
+  const destination = attachmentPath(dataDir, ref);
+  if (existsSync(destination)) return ref;
+  const temporary = `${destination}.${randomUUID()}.tmp`;
+  try {
+    await mkdir(attachmentDir(dataDir), { recursive: true });
+    await writeFile(temporary, bytes, { flag: 'wx' });
+    await rename(temporary, destination);
+    return ref;
+  } catch {
+    return existsSync(destination) ? ref : undefined;
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+export async function readSentImage(dataDir: string, ref: string): Promise<AttachmentPreview | null> {
+  if (!SENT_IMAGE_REF.test(ref)) return null;
+  return readBoundedPreview(attachmentPath(dataDir, ref));
+}
+
+/** Old send_media receipts can recover an unchanged image still in the original workspace. */
+export async function readLegacySentImage(dataDir: string, path: string, sentAt: string): Promise<AttachmentPreview | null> {
+  const sentMs = Date.parse(sentAt);
+  if (!Number.isFinite(sentMs)) return null;
+  try {
+    const workspace = await realpath(join(dataDir, 'workspace'));
+    const imagePath = await realpath(resolve(workspace, path));
+    return isInside(workspace, imagePath) ? readBoundedPreview(imagePath, sentMs) : null;
+  } catch { return null; }
+}
+
+async function readBoundedPreview(path: string, sentMs = Infinity): Promise<AttachmentPreview | null> {
+  try {
+    const file = await open(path, 'r');
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size === 0 || stat.size > SENT_IMAGE_PREVIEW_MAX_BYTES || stat.mtimeMs > sentMs) return null;
+      const { buffer: bytes, bytesRead } = await file.read({ buffer: Buffer.alloc(stat.size), position: 0 });
+      if (bytesRead !== stat.size || (await file.stat()).mtimeMs !== stat.mtimeMs) return null;
+      const mediaType = sniffImageMediaType(bytes);
+      return mediaType === null ? null : { bytes, mediaType };
+    } finally { await file.close(); }
+  } catch { return null; }
+}
+
+export function readAttachmentPreview(dataDir: string, ref: RenderImageRef): AttachmentPreview | null {
+  const maxBytes = 4 * 1024 * 1024;
+  if (/^data:/iu.test(ref.key.trim())) {
+    const image = parseImageDataUrl(ref.key);
+    if (image !== null && image.bytes.length <= maxBytes) return image;
+    return null;
+  }
+  try {
+    const path = attachmentPath(dataDir, ref.key);
+    const stat = statSync(path);
+    if (stat.isFile() && stat.size > 0 && stat.size <= maxBytes) {
+      const bytes = readFileSync(path);
+      const mediaType = sniffImageMediaType(bytes);
+      if (mediaType !== null) return { bytes, mediaType };
+    }
+  } catch { /* Older messages may only have a resized copy. */ }
+  const fallback = readAttachmentDataUrl(dataDir, ref, 512 * 1024);
+  return fallback === null ? null : parseImageDataUrl(fallback);
 }
 
 /**

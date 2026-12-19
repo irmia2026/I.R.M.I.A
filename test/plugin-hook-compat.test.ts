@@ -81,7 +81,7 @@ test('兼容：model.request / tool.before / tool.after / reply.decorate 的修�
 
   assert.equal(
     await harness.host.modelRequestSuffix({ lane: 'heavy', model: 'test-model', instructions: '原始指令' }),
-    '[compat:原始指令]',
+    '[插件附加指令]\n[compat:原始指令]',
   );
 
   const before = await harness.host.tapToolBefore({

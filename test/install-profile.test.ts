@@ -4,10 +4,45 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 import { defaultConfig } from '../src/config/config.ts';
-import { applyInstallProfile, type FirstRunRunner } from '../src/runtime/install-profile.ts';
+import { applyInstallProfile, computerPythonRequirements, type FirstRunRunner } from '../src/runtime/install-profile.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
-test('install-profile 首启：office 安装包、deskhand 安装并挂一条 disabled MCP', async (t: TestContext) => {
+test('computer packages follow the host platform and keep Windows-only dependencies off X11/macOS', () => {
+  assert.deepEqual(computerPythonRequirements('win32').imports, ['PIL', 'win32api', 'uiautomation']);
+  assert.deepEqual(computerPythonRequirements('linux').packages, ['Pillow', 'pynput>=1.8.2,<2']);
+  assert.ok(computerPythonRequirements('darwin').imports.includes('Quartz'));
+  assert.throws(() => computerPythonRequirements('freebsd'), /Unsupported/);
+});
+
+test('new official computer profile takes precedence over the legacy MCP preset and preserves unrelated servers', async () => {
+  const root = tempDirSync('irmia-official-install-profile-');
+  const dataDir = join(root, 'data');
+  const pythonDir = join(dataDir, 'tools', 'python');
+  mkdirSync(pythonDir, { recursive: true });
+  const python = join(pythonDir, 'python.exe');
+  writeFileSync(python, '');
+  const configPath = join(root, 'config.json');
+  const existing = [{ name: 'existing', command: 'keep' }];
+  writeFileSync(configPath, JSON.stringify({ mcp: { servers: existing } }));
+  writeFileSync(join(root, 'install-profile.json'), JSON.stringify({
+    components: ['core', 'deskhand'],
+    officialExtensions: { computer: { enabledByDefault: false } },
+    mcpPresets: { deskhand: { enabledByDefault: true } },
+  }));
+  const calls: string[][] = [];
+  const result = await applyInstallProfile({ dataDir, configPath, config: defaultConfig(dataDir),
+    deps: { managedDir: () => pythonDir, install: async () => { throw new Error('Managed Python already exists'); } } as never,
+    run: async (_exe, args) => { calls.push([...args]); return { code: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(result.deskhand, 'ready');
+  assert.deepEqual(calls[0]!.slice(5), computerPythonRequirements().packages);
+  const saved = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.deepEqual(saved.mcp.servers, existing);
+  assert.equal(saved.tools.computer.enabled, false);
+  assert.equal(saved.tools.computer.pythonPath, python);
+});
+
+test('install-profile 首启：office 安装包、计算机操作安装原生运行组件且默认关闭', async (t: TestContext) => {
   const root = tempDirSync('irmia-install-profile-');
   t.after(() => { /* temp-dirs 统一清理 */ });
   const dataDir = join(root, 'data');
@@ -48,19 +83,14 @@ test('install-profile 首启：office 安装包、deskhand 安装并挂一条 di
   assert.equal(calls[0]!.exe, python);
   assert.deepEqual(calls[0]!.args.slice(0, 5), ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input']);
   assert.deepEqual(calls[1]!.args.slice(0, 2), ['-c', 'import docx, openpyxl, reportlab, PIL, lxml, pdfplumber, pikepdf, pypdfium2']);
-  assert.equal(calls[2]!.args.at(-1), 'httpx', 'deskhand 必须补上游漏掉的 httpx');
+  assert.deepEqual(calls[2]!.args.slice(5), ['Pillow', 'pywin32', 'uiautomation']);
   assert.deepEqual(calls[2]!.args.slice(0, 5), ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input']);
-  assert.deepEqual(calls[3]!.args, ['-c', 'import deskhand_mcp.server; import httpx']);
+  assert.deepEqual(calls[3]!.args, ['-c', 'import PIL, win32api, uiautomation']);
 
   const saved = JSON.parse(readFileSync(configPath, 'utf8'));
-  assert.deepEqual(saved.mcp.servers, [{
-    name: 'deskhand',
-    command: python,
-    args: ['-m', 'deskhand_mcp.server'],
-    env: { DESKHAND_DATA_DIR: join(dataDir, 'mcp', 'deskhand') },
-    disabled: true,
-  }]);
-  assert.equal(saved.mcp.servers[0].disabled, true, '首启只挂声明，不自动启用');
+  assert.deepEqual(saved.mcp.servers, []);
+  assert.equal(saved.tools.computer.enabled, false);
+  assert.equal(saved.tools.computer.pythonPath, python);
   const profile = JSON.parse(readFileSync(profilePath, 'utf8'));
   assert.notEqual(profile.appliedAt, null);
   assert.equal(profile.bootstrap.office, 'ready');

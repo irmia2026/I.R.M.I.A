@@ -279,7 +279,7 @@ class _MarkdownTableGrid extends StatelessWidget {
   final TextStyle? base;
 
   /// 格子内边距：竖线没了之后，格子之间靠这个留出呼吸（也给表头那条横线留高度）。
-  static const EdgeInsets _cellPadding = EdgeInsets.symmetric(horizontal: 10, vertical: 4);
+  static const EdgeInsets _cellPadding = EdgeInsets.symmetric(horizontal: 12, vertical: 6);
 
   @override
   Widget build(BuildContext context) {
@@ -297,15 +297,22 @@ class _MarkdownTableGrid extends StatelessWidget {
       children: [
         for (final row in block.rows)
           TableRow(
-            // 表头下面那一条横线。用 TableRow.decoration 而不是 TableBorder.horizontalInside：
-            // 后者会在**每一对**相邻行之间都画一条。
+            // 表头：淡底 + 下面一条横线；数据行之间只留一条极淡的分隔线。
             decoration: row.header
                 ? BoxDecoration(
+                    color: scheme.surfaceContainerLow,
                     border: Border(
                       bottom: BorderSide(color: scheme.outlineVariant, width: 1),
                     ),
                   )
-                : null,
+                : BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: scheme.outlineVariant.withValues(alpha: .45),
+                        width: 1,
+                      ),
+                    ),
+                  ),
             children: [
               for (var c = 0; c < row.cells.length; c++)
                 Padding(
@@ -515,10 +522,13 @@ bool _isLinkPart(_Role role) => role == _Role.link || role == _Role.linkUrl;
 
 /// 行内/块级的叠加修饰（粗 / 斜 / 链接 / 字号缩放）。**只影响画出来的样子。**
 class _Decoration {
-  const _Decoration({this.bold = false, this.italic = false, this.link = false, this.scale = 1});
+  const _Decoration({this.bold = false, this.italic = false, this.link = false, this.quote = false, this.scale = 1});
 
   final bool bold;
   final bool italic;
+
+  /// 引用里的段落：颜色比正文淡一档，和斜体一起区分引用层。
+  final bool quote;
 
   /// 是不是链接标签内部（颜色与下划线从链接那一档来）。
   final bool link;
@@ -526,11 +536,14 @@ class _Decoration {
   /// 字号缩放（标题、表头用它把"放大"传给它内部的行内强调）。
   final double scale;
 
-  _Decoration withBold() => _Decoration(bold: true, italic: italic, link: link, scale: scale);
-  _Decoration withItalic() => _Decoration(bold: bold, italic: true, link: link, scale: scale);
-  _Decoration withLink() => _Decoration(bold: bold, italic: italic, link: true, scale: scale);
+  _Decoration withBold() =>
+      _Decoration(bold: true, italic: italic, link: link, quote: quote, scale: scale);
+  _Decoration withItalic() =>
+      _Decoration(bold: bold, italic: true, link: link, quote: quote, scale: scale);
+  _Decoration withLink() =>
+      _Decoration(bold: bold, italic: italic, link: true, quote: quote, scale: scale);
   _Decoration withScale(double value) =>
-      _Decoration(bold: bold, italic: italic, link: link, scale: value);
+      _Decoration(bold: bold, italic: italic, link: link, quote: quote, scale: value);
 }
 
 // ──────────────────────────────── 词法（块级 + 行内） ────────────────────────────────
@@ -820,7 +833,7 @@ class _Lexer {
     _lines = inner.split('\n');
     _quoteDepth += 1;
     // 引用块整体斜体（版面上看得出"这是引的一段"）：嵌套一层仍然只有这一档（不叠成两倍）
-    _quoteDecoration = const _Decoration(italic: true);
+    _quoteDecoration = const _Decoration(italic: true, quote: true);
     _blocks(out);
     _quoteDecoration = savedDecoration;
     _quoteDepth -= 1;
@@ -1299,6 +1312,14 @@ class _ThemeStyle implements _Style {
   ColorScheme get _scheme => Theme.of(context).colorScheme;
   TextStyle get _text => base ?? const TextStyle();
 
+  /// 等宽字体（monospace）不含中文；表格/代码里的中文必须回落到界面字体，
+  /// 否则宽字符会变成方框。字体族本身仍报 monospace（测试与复制口径不变）。
+  List<String> get _fallback {
+    final family =
+        _text.fontFamily ?? Theme.of(context).textTheme.bodyMedium?.fontFamily;
+    return family == null ? const <String>[] : <String>[family];
+  }
+
   @override
   TextStyle? of(_Run run) {
     // 记号一律字号 0（纪律 ①：在文本里活着、在版面上不占位）
@@ -1308,10 +1329,11 @@ class _ThemeStyle implements _Style {
     var style = switch (run.role) {
       _Role.code => _text.copyWith(
           fontFamily: 'monospace',
+          fontFamilyFallback: _fallback,
           fontSize: (_text.fontSize ?? 14) - 1,
           height: 1.45,
           color: _scheme.onSurface,
-          backgroundColor: _scheme.surfaceContainerHighest,
+          backgroundColor: _scheme.surfaceContainerHigh,
         ),
       _Role.listMarker => _text.copyWith(
           color: _scheme.onSurfaceVariant,
@@ -1321,14 +1343,19 @@ class _ThemeStyle implements _Style {
       // switch 穷尽与"文本那条路"万一以后要上屏时不会拿不到样式。
       _Role.tablePipe => _text.copyWith(
           fontFamily: 'monospace',
+          fontFamilyFallback: _fallback,
           height: 1.5,
           color: _scheme.onSurfaceVariant,
         ),
-      // 格子里的字：等宽 + 行高 1.5（网格里一行挨一行，1.65 那种正文行高太散）。
-      // 字体/配色与上一版**逐字相同**：这一批只动结构（换成真网格），不顺手改观感。
-      _Role.tableCell => _text.copyWith(fontFamily: 'monospace', height: 1.5),
+      // 格子里的字：等宽 + 行高 1.5；中文回落界面字体，避免方框。
+      _Role.tableCell => _text.copyWith(
+          fontFamily: 'monospace',
+          fontFamilyFallback: _fallback,
+          height: 1.5,
+        ),
       _Role.tableHeader => _text.copyWith(
           fontFamily: 'monospace',
+          fontFamilyFallback: _fallback,
           height: 1.5,
           fontWeight: FontWeight.w700,
           fontSize: (_text.fontSize ?? 14) * decoration.scale,
@@ -1341,8 +1368,8 @@ class _ThemeStyle implements _Style {
       // 地址：比标签淡一档（它是"指向哪儿"的提示，不是句子的内容）；
       // 悬停时靠 [MarkdownText] 下方那一行完整的 URL 看清
       _Role.linkUrl => _text.copyWith(
-          color: _scheme.primary.withValues(alpha: 0.75),
-          fontSize: (_text.fontSize ?? 14) - 1,
+          color: _scheme.primary.withValues(alpha: 0.6),
+          fontSize: (_text.fontSize ?? 14) - 1.5,
         ),
       _Role.heading => _text.copyWith(
           fontSize: (_text.fontSize ?? 14) * decoration.scale,
@@ -1363,6 +1390,7 @@ class _ThemeStyle implements _Style {
     }
     if (decoration.bold) style = style.copyWith(fontWeight: FontWeight.w700);
     if (decoration.italic) style = style.copyWith(fontStyle: FontStyle.italic);
+    if (decoration.quote) style = style.copyWith(color: _scheme.onSurfaceVariant);
     if (decoration.link && run.role != _Role.link && run.role != _Role.linkUrl) {
       // 链接标签里的强调：颜色/下划线从链接那一档来，粗细/斜体从强调来
       style = style.copyWith(

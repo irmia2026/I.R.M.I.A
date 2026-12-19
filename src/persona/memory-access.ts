@@ -26,11 +26,13 @@
  * 每一条都报"指针漂了"。
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { entryShapeAt, type MemoryEntryShape } from './memory-injection.ts';
 import { MEMORY_DIR_NAME } from './memory-maintain.ts';
+import { readMemoryDocument, MEMORY_SOURCE_MAX_BYTES } from './memory-source.ts';
+import type { MemoryReference } from './memory-references.ts';
 
 /**
  * 单次能取的行数上限。
@@ -41,6 +43,7 @@ import { MEMORY_DIR_NAME } from './memory-maintain.ts';
  * 的整篇读"。`facts.md` 现在 13KB / 约 200 行，40 行是它的五分之一。
  */
 export const MEMORY_READ_MAX_LINES = 40;
+export const MEMORY_READ_MAX_CHARS = 16_000;
 
 /** 一次读取的默认行数：**只取那一行**。要看子项就显式给 `lines` */
 export const MEMORY_READ_DEFAULT_LINES = 1;
@@ -85,6 +88,7 @@ export interface MemoryReadOk {
    * 让"我是不是读全了"由她自己看一眼决定，而不是由我猜。
    */
   nextLine: number | null;
+  truncated?: boolean;
 }
 
 export interface MemoryReadProblem {
@@ -132,11 +136,7 @@ export function isMemoryPath(path: string): boolean {
   if (normalized.startsWith('/') || /^[A-Za-z]:/u.test(normalized)) return false;
   const parts = normalized.split('/').filter((p) => p !== '' && p !== '.');
   if (parts.includes('..')) return false;
-  return parts.length >= 2 && parts[0] === MEMORY_DIR_NAME;
-}
-
-function splitLines(text: string): string[] {
-  return text.split(/\r?\n/u);
+  return parts.length >= 2 && (parts[0] === MEMORY_DIR_NAME || parts[0] === 'diary');
 }
 
 /**
@@ -155,6 +155,7 @@ export function readMemoryEntry(
   relPath: string,
   line: number,
   lines: number,
+  options: { expected?: Pick<MemoryReference, 'fileHash'>; root?: string; allowBodyLine?: boolean } = {},
 ): MemoryReadResult {
   if (!existsSync(absPath)) {
     return {
@@ -167,20 +168,17 @@ export function readMemoryEntry(
     };
   }
 
-  let raw: string;
-  try {
-    raw = readFileSync(absPath, 'utf8');
-  } catch (err) {
+  const document = readMemoryDocument(absPath, options.root);
+  if (!document) {
     return {
       ok: false,
       status: 'missing',
       path: relPath,
       line,
-      message: `${relPath} 读不出来：${err instanceof Error ? err.message : String(err)}`,
+      message: `${relPath} 读不出来、不是文本、超过 ${MEMORY_SOURCE_MAX_BYTES} 字节或链接超出记忆目录。可用 safe_read 检查文件。`,
     };
   }
-
-  const all = splitLines(raw);
+  const all = document.lines;
   // 末尾换行会 split 出一个空串，那不算"一行"（与 safe_read / splitLines 的同一口径）
   const totalLines = all.length > 0 && all[all.length - 1] === '' ? all.length - 1 : all.length;
 
@@ -199,7 +197,12 @@ export function readMemoryEntry(
   }
 
   const targetLine = all[line - 1] ?? '';
-  const shape: MemoryEntryShape | null = entryShapeAt(relPath, targetLine);
+  if (options.expected && document.hash !== options.expected.fileHash) {
+    return { ok: false, status: 'drift', path: relPath, line,
+      message: `${relPath} 在索引生成后已修改，旧指针可能指向另一条记忆。请重新 query 获取 id 后读取。` };
+  }
+  const shape: MemoryEntryShape | null = entryShapeAt(relPath, targetLine)
+    ?? (options.expected && options.allowBodyLine ? { summary: targetLine.trim().slice(0, 40), pinned: false } : null);
   if (shape === null) {
     // 那一行还在，但它不是一条索引条目了：说明文件被改过（这一行被并进上一条、
     // 或整段被换成别的内容）。**绝不给正文**——给了她就拿到一条不属于那个摘要的记忆。
@@ -219,7 +222,8 @@ export function readMemoryEntry(
 
   const requested = Math.max(1, lines);
   const end = Math.min(line + requested - 1, totalLines);
-  const text = all.slice(line - 1, end).join('\n');
+  const full = all.slice(line - 1, end).join('\n');
+  const text = full.slice(0, MEMORY_READ_MAX_CHARS);
 
   return {
     ok: true,
@@ -231,6 +235,7 @@ export function readMemoryEntry(
     pinned: shape.pinned,
     summary: shape.summary,
     nextLine: end < totalLines ? end + 1 : null,
+    ...(full.length > text.length ? { truncated: true } : {}),
   };
 }
 

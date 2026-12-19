@@ -25,7 +25,7 @@ import type { WakeChannel, MemoryRead } from '../log/types.js';
 import { defaultVisibility } from '../log/types.ts';
 import type { DepsManager } from '../deps/manager.js';
 import type { DsClient, DsResponse } from '../model/ds-client.js';
-import type { MediaPoster, AdminEventEmitter, AttachmentResolver, ChannelNameResolver, ChannelNoticeReader, ChannelReader, ChannelSelfActionReader, ChannelSessionRow, ChannelSpokenReader, InputNotifyPoster, Notifier, PersonaUpdatedPayload, ReplyPoster } from './admin.js';
+import type { MediaPoster, AdminEventEmitter, AttachmentResolver, ChannelNameResolver, ChannelNoticeReader, ChannelReader, ChannelSelfActionReader, ChannelSessionRow, ChannelSpokenReader, DeliveryFailureInfo, InputNotifyPoster, Notifier, PersonaUpdatedPayload, ReplyPoster } from './admin.js';
 import type { ToolDefinition } from './types.js';
 import type { ListForModelOptions, ToolModelSpec } from './registry.js';
 import type { IsolationConfig, ToolPlanGate } from './executor.js';
@@ -51,6 +51,7 @@ import { defaultDepFs } from '../deps/manager.ts';
 import { buildFsTools, DEFAULT_READ_ONLY_PREFIXES } from './fs/index.ts';
 import { createVisionTools } from './vision.ts';
 import { createMemoryReadTool } from './memory-tools.ts';
+import { createPtcRuntime } from './ptc.ts';
 import { createMcpEntryTool, type McpEntryClient } from './mcp-entry.ts';
 import { DEFAULT_MCP_TOOL_TIMEOUT_MS } from '../mcp/client.ts';
 // 「我做过」的判据（认不认这个动作 / 怎么渲染）**只有那一处**：这里只把回执交给它
@@ -63,23 +64,14 @@ import { TimerStore as TimerStoreClass } from '../wake/timer-store.ts';
 // ──────────────────────────────── 只读区 ────────────────────────────────
 
 /**
- * 人格资产在**工作根口径**下的路径（相对 `ctx.workspaceRoot` = 仓库根）。
- *
- * 为什么是字面量而不是从 `dataDir` 拼：`readOnlyPrefixOf` 比的是 `guarded.relPath`
- * （相对工作根），而 personaRoot 是 `<dataDir>/persona`。两者只有在 dataDir 恰好是
- * `<仓库根>/data` 时才重合——那是本仓库的约定（`config.ts` 的默认值就是它），
- * 而且 `write_persona` 的落点与它必须一致才有意义。改这两处之一时，另一处要一起看。
+ * 兼容旧的 data/persona 写法及拒绝提示键。真实人格根由 readOnlyRoots
+ * 从生效 dataDir 传入，不再依赖相对目录恰好重合。
  */
 export const PERSONA_READ_ONLY_PREFIX = 'data/persona';
 
 /**
- * 技能资产在**工作根口径**下的第二种写法（`<工作根>/data/skills`）。v79 技能搬进数据目录
- * 之后才有这一条，判据与上一条**逐字同形**（只在默认布局下与 `<dataDir>/skills` 重合）。
- *
- * 为什么非有它不可：别名表把 `skills/` 接到 `<dataDir>/skills`，**但别名不接管
- * `data/skills/…` 这种写法**（首段是 `data`）——别名+只读区只堵住了模型实际会写的那一个
- * 前缀，而"数据目录里的技能"现在是真资产；少了这一条，`safe_write data/skills/<name>/SKILL.md`
- * 就成了唯一一条**改得动技能目录**的路（design §4.19 要求的是"可读、不可改"）。
+ * 兼容旧的 data/skills 写法；实际技能根同样由 readOnlyRoots 保护，
+ * 包括绝对路径、../ 及符号链接指向的真实目录。
  */
 export const SKILLS_DATA_READ_ONLY_PREFIX = 'data/skills';
 
@@ -96,6 +88,8 @@ export interface ToolCatalogOptions {
   visionClient?: VisionModelClient;
   /** persona 写入后的副作用钩子（刷新人格缓存、重算 personaHash） */
   onPersonaUpdated?: (payload: PersonaUpdatedPayload) => void;
+  /** 投递失败原始原因的宿主日志口（不改变回执，也不写事件） */
+  onDeliveryFailure?: (info: DeliveryFailureInfo) => void;
   /**
    * pwsh 的破坏性命令开关。**调用方不传时 false**（安全兜底，与 design.md §4.10 第三级门一致）；
    * 生产装配传的是 `config.tools.destructiveEnabled`，它的出厂默认是 `true`（2026-10-21 用户裁决）。
@@ -116,6 +110,12 @@ export interface ToolCatalogOptions {
    * （子代理独立上下文、预算从父扣、默认不能再下派）。
    */
   taskEnabled?: boolean;
+  /**
+   * PTC（2026-12-16 v1.1）注册表取值器：给了它，pwsh 工具会在每次前台调用时起
+   * 只读工具桥；没有它（离线重建/测试台）时 pwsh 行为与以前逐字相同。
+   * 惰性是因为 catalog 装配在 registry 创建之前；调用发生在 turn 内。
+   */
+  ptcRegistry?: (() => ToolRegistry | null) | undefined;
   /**
    * `task` 的运行期依赖（装配期给**取值器**，调用期才解析）。
    *
@@ -279,6 +279,7 @@ export interface ToolCatalogOptions {
    * 不传时 read_channel 照常可用，只是读不到自己的发言。
    */
   channelSpokenReader?: ChannelSpokenReader;
+  qqGroupRecall?: boolean;
   /**
    * 这个会话里**发生过的事**（`channel/notice`：管理动作/入群退群/撤回……）——`read_channel` 用。
    *
@@ -411,11 +412,13 @@ export function unwiredVisionClient(): VisionModelClient {
 export async function buildToolCatalog(options: ToolCatalogOptions): Promise<ToolDefinition[]> {
   const visionClient = options.visionClient ?? unwiredVisionClient();
   const adminKit = createAdminTools({
+    dataDir: options.dataDir,
     timers: options.timers,
     emit: options.emit,
     personaRoot: join(options.dataDir, 'persona'),
     ...(options.notifier !== undefined ? { notifier: options.notifier } : {}),
     ...(options.onPersonaUpdated !== undefined ? { onPersonaUpdated: options.onPersonaUpdated } : {}),
+    ...(options.onDeliveryFailure === undefined ? {} : { onDeliveryFailure: options.onDeliveryFailure }),
     // 回投接线（M9）：有 IM 通道时 speak 的第三路才有地址；没有就如实跳过
     ...(options.currentWakeChannel === undefined ? {} : { currentWakeChannel: options.currentWakeChannel }),
     ...(options.replyPoster === undefined ? {} : { replyPoster: options.replyPoster }),
@@ -434,6 +437,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
     // 她自己在这个会话里说过的话（2026-10-04）：同一个来源（日志里的投递回执），
     // 只是读法不同——它不参与未读与话题，只让 read_channel 能摆出"我已经回过什么"。
     ...(options.channelSpokenReader === undefined ? {} : { channelSpokenReader: options.channelSpokenReader }),
+    qqGroupRecall: options.qqGroupRecall === true,
     // 群里发生过的事（2026-10-11）：同一个来源（日志），只是**另一种事件**——
     // 她读一个群时，那一行 `[阿岚 开启了全员禁言]` 就走这个口进来
     ...(options.channelNoticeReader === undefined ? {} : { channelNoticeReader: options.channelNoticeReader }),
@@ -485,6 +489,11 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       // 前缀 `data/skills`——任务（1）写在 `SKILLS_DATA_READ_ONLY_PREFIX` 的注释里：
       // 别名表接的是 `skills/`，`data/skills/…` 这种写法别名不管，只读区必须自己覆盖。
       readOnlyPrefixes: [...DEFAULT_READ_ONLY_PREFIXES, PERSONA_READ_ONLY_PREFIX, SKILLS_DATA_READ_ONLY_PREFIX],
+      readOnlyRoots: {
+        [PERSONA_READ_ONLY_PREFIX]: join(options.dataDir, 'persona'),
+        [SKILLS_DATA_READ_ONLY_PREFIX]: join(options.dataDir, 'skills'),
+        '.agents/skills': join(options.dataDir, '.agents', 'skills'),
+      },
       readOnlyHints: {
         [PERSONA_READ_ONLY_PREFIX]:
           '人格资产请用 write_persona 改（给 content 整体替换，或给 old/new 只换那一段）——'
@@ -501,7 +510,10 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       // 两个开关都要拨：以前这里只传了 enablePost，于是 http_download 无论配置怎么写都不存在
       // ——而她是会收到图片的（QQ 富媒体给的是**临时直链**），手里没有下载工具时她只能
       // 自己拼 pwsh 的 Invoke-WebRequest，或者干脆回一句"图加载不出来"（实测两次都是后者）。
-      options.destructiveEnabled === true ? { enablePost: true, enableDownload: true } : {},
+      {
+        dataDir: options.dataDir,
+        ...(options.destructiveEnabled === true ? { enablePost: true, enableDownload: true } : {}),
+      },
     ),
     // 联网搜索（v52，用户裁决「web_search 要做就做好做强大」）。
     //
@@ -691,6 +703,9 @@ function buildShellTools(options: ToolCatalogOptions): ToolDefinition[] {
     destructiveEnabled,
     // 注入了管理器才提供回调与落盘目录；否则后台模式被明确拒绝（不静默降级成前台）
     ...(jobs !== null ? { jobs: jobs.callbacks, jobsDir: jobs.jobsDir } : {}),
+    ...(options.ptcRegistry === undefined
+      ? {}
+      : { ptc: createPtcRuntime({ registry: options.ptcRegistry, emit: options.emit, dataDir: options.dataDir }) }),
     // v30：默认 shell 是**探测到的 pwsh 7**（可能是 PATH、自装目录或用户指定的完整路径）。
     // 探测结论来自依赖管理器的那份缓存——启动路径上不会再为 pwsh 单独起一次进程。
     ...(options.deps === undefined

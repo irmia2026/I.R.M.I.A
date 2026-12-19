@@ -5,13 +5,14 @@ import { spawn } from 'node:child_process';
 import type { AppConfig } from '../config/config.ts';
 import type { DepsManager } from '../deps/manager.ts';
 import { PIP_MIRROR_INDEX_URL, PIP_OFFICIAL_INDEX_URL } from '../deps/pip.ts';
+import { DEFAULT_COMPUTER_CONFIG } from '../computer/config.ts';
 
 /**
  * 安装器只负责把文件铺好；真正需要 Python 包的组件，由后端首次启动时消费
  * `install-profile.json`：
  *
  *   office   → 确保托管 Python，安装 profile 里列出的包，并做一次 import 检查
- *   deskhand → 安装安装器指定的 GitHub 归档，写入一条默认 disabled 的 MCP 声明
+ *   deskhand → 安装内嵌桌面引擎的 Python 组件，写入默认关闭的官方拓展配置
  *
  * 这不是模型工具，也不自动下载附件。它只把安装器勾选的能力真正落地；
  * 失败会写回 profile 的状态，下一次启动可重试。
@@ -51,10 +52,13 @@ export interface ApplyInstallProfileResult {
 }
 
 const OFFICE_IMPORTS = ['docx', 'openpyxl', 'reportlab', 'PIL', 'lxml', 'pdfplumber', 'pikepdf', 'pypdfium2'];
-const DESKHAND_FALLBACK =
-  'deskhand-mcp[all] @ https://github.com/irmia2026/deskhand-mcp/archive/a7c24ae.zip';
-/** 上游 pyproject 漏了 httpx；deskhand_mcp.engine.vl 会直接 import 它。 */
-const DESKHAND_EXTRA_REQUIREMENTS = ['httpx'];
+export function computerPythonRequirements(platform: NodeJS.Platform = process.platform): { packages: string[]; imports: string[] } {
+  if (platform === 'win32') return { packages: ['Pillow', 'pywin32', 'uiautomation'], imports: ['PIL', 'win32api', 'uiautomation'] };
+  if (platform === 'darwin') return { packages: ['Pillow', 'pynput>=1.8.2,<2', 'pyobjc-framework-Quartz', 'pyobjc-framework-Cocoa'], imports: ['PIL', 'pynput', 'Quartz', 'AppKit'] };
+  if (platform === 'linux') return { packages: ['Pillow', 'pynput>=1.8.2,<2'], imports: ['PIL', 'pynput'] };
+  throw new Error(`Unsupported computer platform: ${platform}`);
+}
+export const COMPUTER_PYTHON_PACKAGES = computerPythonRequirements().packages;
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
@@ -121,6 +125,7 @@ export async function applyInstallProfile(
   const office = record(doc['office']);
   const deps = record(doc['deps']);
   const mcpPresets = record(doc['mcpPresets']);
+  const officialComputer = record(record(doc['officialExtensions'])['computer']);
   // 已完成的 profile 不每次启动都重跑 pip；安装器覆盖 profile 时会把 appliedAt 写回 null。
   if (typeof doc['appliedAt'] === 'string' && doc['appliedAt'] !== '') {
     return { found: true, applied: true, office: 'skipped', deskhand: 'skipped', errors: [] };
@@ -146,7 +151,7 @@ export async function applyInstallProfile(
   let officeState: ApplyInstallProfileResult['office'] = officeSelected ? 'failed' : 'skipped';
   let deskhandState: ApplyInstallProfileResult['deskhand'] = deskhandSelected ? 'failed' : 'skipped';
 
-  const managedPython = join(options.deps.managedDir('python'), 'python.exe');
+  const managedPython = join(options.deps.managedDir('python'), process.platform === 'win32' ? 'python.exe' : 'bin/python3');
   let python = '';
   // 用与 pwsh 相同的 Python 结论：PATH 上已有解释器时就把包装到那一份，
   // 否则才安装托管 Python。只装托管却不看工具实际用哪一份，会让 office 看似装好、实际 import 不到。
@@ -200,18 +205,9 @@ export async function applyInstallProfile(
   }
 
   if (python !== '' && deskhandSelected) {
-    const preset = record(mcpPresets['deskhand']);
-    const installArgs = strings(preset['installArgs']);
-    const requirement = typeof preset['installRequirement'] === 'string' && preset['installRequirement'].trim() !== ''
-      ? preset['installRequirement'].trim()
-      : DESKHAND_FALLBACK;
-    const args = installArgs.length > 0
-      ? installArgs
-      : ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', requirement];
-    for (const extra of DESKHAND_EXTRA_REQUIREMENTS) {
-      if (!args.includes(extra)) args.push(extra);
-    }
-    write('[安装配置] 安装 deskhand-mcp（含 httpx）');
+    const preset = Object.keys(officialComputer).length ? officialComputer : record(mcpPresets['deskhand']);
+    const args = ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', ...COMPUTER_PYTHON_PACKAGES];
+    write('[安装配置] 安装计算机操作的运行组件');
     const result = await run(python, args, {
       cwd: dirname(profilePath),
       env: pipEnv,
@@ -221,36 +217,28 @@ export async function applyInstallProfile(
       errors.push(`deskhand pip install 失败（exit ${result.code}）`);
       write(`[安装配置] ${errors.at(-1)}`);
     } else {
-      const check = await run(python, ['-c', 'import deskhand_mcp.server; import httpx'], {
+      const check = await run(python, ['-c', `import ${computerPythonRequirements().imports.join(', ')}`], {
         cwd: dirname(profilePath),
         env: pipEnv,
         timeoutMs: 60_000,
       });
       if (check.code !== 0) {
-        errors.push('deskhand 已安装但 import 检查失败（可能缺 httpx）');
+        errors.push('计算机操作的运行组件检查失败');
         write(`[安装配置] ${errors.at(-1)}`);
       } else {
         try {
           const configDoc = record(JSON.parse(readFileSync(options.configPath, 'utf8')));
-          const mcp = record(configDoc['mcp']);
-          const servers = Array.isArray(mcp['servers']) ? mcp['servers'] as Array<Record<string, unknown>> : [];
-          if (!servers.some((server) => server['name'] === 'deskhand')) {
-            servers.push({
-              name: 'deskhand',
-              command: python,
-              args: ['-m', 'deskhand_mcp.server'],
-              env: { DESKHAND_DATA_DIR: join(options.dataDir, 'mcp', 'deskhand') },
-              disabled: preset['enabledByDefault'] !== true,
-            });
-            mcp['servers'] = servers;
-            configDoc['mcp'] = mcp;
+          const toolConfig = record(configDoc['tools']);
+          if (!toolConfig['computer']) {
+            toolConfig['computer'] = { ...DEFAULT_COMPUTER_CONFIG, pythonPath: python, enabled: preset['enabledByDefault'] === true };
+            configDoc['tools'] = toolConfig;
             writeAtomic(options.configPath, configDoc);
-            options.config.mcp.servers = servers as unknown as AppConfig['mcp']['servers'];
+            options.config.tools.computer = toolConfig['computer'] as NonNullable<AppConfig['tools']['computer']>;
           }
           deskhandState = 'ready';
-          write('[安装配置] deskhand 已安装并通过 import 检查；MCP 声明已写入，默认 disabled，需在扩展页启用');
+          write('[安装配置] 计算机操作已就绪，可在官方拓展中开启');
         } catch (error) {
-          errors.push(`deskhand 已安装但写 MCP 配置失败：${error instanceof Error ? error.message : String(error)}`);
+          errors.push(`计算机操作配置写入失败：${error instanceof Error ? error.message : String(error)}`);
           write(`[安装配置] ${errors.at(-1)}`);
         }
       }

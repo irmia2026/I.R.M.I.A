@@ -21,6 +21,7 @@ import '../stall_watch.dart';
 import '../theme.dart';
 import '../theme/design_tokens.dart';
 import '../ui_kit.dart';
+import 'external_conversations_page.dart';
 import 'page_chrome.dart';
 
 /// 聊天页 —— 与 Web 端同一套气泡语义：
@@ -288,6 +289,11 @@ class _BubbleItem {
   final String text;
   final String? ts;
 
+  /// 这条她的气泡是否真的经 `speak`/`report` 投递出去。
+  /// 没有投递凭据的气泡是"她心里的旁白"，界面用虚线框 + 更淡的字，和说出口的话分开。
+  /// 由 [ChatPageState._consume] 按 speak 的入参/回执回填；默认未证实。
+  bool spoken = false;
+
   /// 注入预警卡里那几段**外人原话**（`injection/noted.quotes`）：与运行情况页同一形态
   /// ——左边一条竖线，一眼分得开"框架的结论"与"别人说了什么"。
   final List<String> quotes;
@@ -349,6 +355,10 @@ class _BubbleItem {
 class ChatPageState extends State<ChatPage> {
   final items = <_BubbleItem>[];
 
+  /// 已见到投递凭据、但还没在屏上找到对应气泡的发言文本（speak 入参 / speak/sent 回执）。
+  /// 事件顺序不保证"先气泡后凭据"，所以先记着，气泡到齐后再配对。
+  final _pendingSpeeches = <String>[];
+
   /// messageId → 判定结论（`injection/flagged` 折出来的）。**不上屏**，只给示警卡当回退：
   /// 早于 2026-10-02 的 `injection/noted` 事件里没有 `reason`/`quotes`，没有这张表，
   /// 那几条卡会整张消失（判过的事不该在界面上凭空不见）。
@@ -360,6 +370,12 @@ class ChatPageState extends State<ChatPage> {
   StreamSubscription<Map<String, dynamic>>? sub;
   Timer? _retry;
   bool loadingHistory = true;
+
+  /// 聊天页顶部的两个视图：本地对话流 / 外部会话。
+  ///
+  /// 2026-12-14 用户口径：外部会话不再单独占一个侧栏一级入口，收到聊天页里用同一颗
+  /// 分段控件切换——侧栏保持原来那七项的信息架构。
+  bool _externalView = false;
 
   /// 历史读失败的原因（null = 没失败）。
   ///
@@ -922,6 +938,53 @@ class ChatPageState extends State<ChatPage> {
 
   /// 事件 → 流里的一条（与 Web chat.js 同一张映射表；镜像与过程不上屏）。
   ///
+  /// 记一条"确实说出口"的文本；气泡到齐后把它标成 spoken。
+  /// 依据只有两处：speak/report 的入参文本与 `speak/sent` 的回执文本。
+  bool _rememberSpeech(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return false;
+    _pendingSpeeches.add(text);
+    if (_pendingSpeeches.length > 16) _pendingSpeeches.removeAt(0);
+    return _matchPendingSpeeches();
+  }
+
+  bool _speechEquals(String bubbleText, String speech) {
+    if (bubbleText == speech) return true;
+    // 有些消息在中间带了换行/空格，投递文本可能被压平；去掉空白再比一次。
+    final a = bubbleText.replaceAll(RegExp(r'\s+'), '');
+    final b = speech.replaceAll(RegExp(r'\s+'), '');
+    return a.isNotEmpty && a == b;
+  }
+
+  /// 把待配对的发言与屏上（或当前这一批里的）她的气泡做连续片段匹配。
+  /// 找不到就留着——非 speak 的旁白气泡本来就不该有投递凭据。
+  bool _matchPendingSpeeches() {
+    var changed = false;
+    for (final speech in List<String>.of(_pendingSpeeches)) {
+      final bubbles = _sink
+          .where((e) => e.kind == _ItemKind.text && e.side == 'her' && !e.spoken)
+          .toList();
+      var matched = false;
+      for (var end = bubbles.length; end > 0 && !matched; end--) {
+        var joined = '';
+        for (var start = end - 1; start >= 0; start--) {
+          joined = bubbles[start].text + joined;
+          if (joined.length > speech.length + 32) break;
+          if (_speechEquals(joined, speech)) {
+            for (var i = start; i < end; i++) {
+              bubbles[i].spoken = true;
+            }
+            matched = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (matched) _pendingSpeeches.remove(speech);
+    }
+    return changed;
+  }
+
   /// 区分新增条目与原地更新。新增条目可以跟随末尾，回执与补充说明留在原处。
   _EventChange _consume(Map<String, dynamic> event) {
     // 事件处理器里取文案：**不登记依赖**（read 而不是 of）。这些字是"发生过的事"
@@ -951,6 +1014,7 @@ class ChatPageState extends State<ChatPage> {
         final text = (data['text']?.toString() ?? '').trim();
         if (text.isEmpty) return _EventChange.unchanged;
         _sink.add(_BubbleItem.text(side: 'her', text: text, ts: ts));
+        _matchPendingSpeeches();
         return _EventChange.appended;
       case 'message/user':
         return _EventChange.unchanged; // 唤醒输入的渲染镜像，不上屏
@@ -1132,6 +1196,15 @@ class ChatPageState extends State<ChatPage> {
         // 她动了什么手：一个块，不是一行。call 与 result 是两条事件，人看到的是一件事。
         final name = (data['name']?.toString() ?? '').trim();
         if (name.isEmpty) return _EventChange.unchanged;
+        if (name == 'speak' || name == 'report') {
+          try {
+            final parsed = jsonDecode(data['arguments']?.toString() ?? '');
+            final speech = parsed is Map ? parsed['text'] : null;
+            if (speech is String) _rememberSpeech(speech);
+          } catch (_) {
+            // 参数不是合法 JSON：宁可不标，也不猜哪条气泡是说出口的。
+          }
+        }
         final callId = data['callId']?.toString();
         // 同一个 callId 只该有一个块。往上翻历史时会撞上"回执先到、调用后到"：
         // 孤立回执已经按下面的兜底立过一个块（名字只能是「tool」，回执里没有 name），
@@ -1153,6 +1226,13 @@ class ChatPageState extends State<ChatPage> {
           ts: ts,
         ));
         return _EventChange.appended;
+      }
+      case 'speak/sent': {
+        // 投递回执带完整正文（新日志才有）：这是"这句真的说出去了"的最后一道凭据。
+        final speech = data['text']?.toString() ?? '';
+        return _rememberSpeech(speech)
+            ? _EventChange.updated
+            : _EventChange.unchanged;
       }
       case 'tool/result': {
         // 回执**原地**更新那个块——不新起一行，否则工具一多就散成一堆碎行
@@ -1637,7 +1717,21 @@ class ChatPageState extends State<ChatPage> {
     final olderCount = _olderCount.clamp(0, items.length);
     return Column(
       children: [
-        PageHeader(title: s.chatTitle, subtitle: s.chatSubtitle),
+        PageHeader(
+          title: s.chatTitle,
+          subtitle: _externalView
+              ? s.externalBrowseAndManageConversationsFromConnectedAdapters
+              : s.chatSubtitle,
+          action: _chatViewSwitch(s),
+        ),
+        if (_externalView)
+          Expanded(
+            child: ExternalConversationsPage(
+              state: widget.state,
+              embedded: true,
+            ),
+          )
+        else ...[
         Expanded(
           child: loadingHistory
               ? const Center(child: CircularProgressIndicator())
@@ -1732,7 +1826,29 @@ class ChatPageState extends State<ChatPage> {
           ),
         ),
         _composer(scheme),
+        ],
       ],
+    );
+  }
+
+  /// 聊天页顶部那颗分段控件：本地对话流 / 外部会话。
+  ///
+  /// 尺寸走主题的 `segmentedButtonTheme`（圆角、按钮字号同全站），这里只把密度收紧到
+  /// 页头一行放得下的高度，不加第二套圆角/字号。
+  Widget _chatViewSwitch(AppStrings s) {
+    return SegmentedButton<bool>(
+      showSelectedIcon: false,
+      segments: [
+        ButtonSegment(value: false, label: Text(s.chatTabLocal)),
+        ButtonSegment(value: true, label: Text(s.navExternalConversations)),
+      ],
+      selected: {_externalView},
+      onSelectionChanged: (value) =>
+          setState(() => _externalView = value.first),
+      style: const ButtonStyle(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
     );
   }
 
@@ -2468,6 +2584,8 @@ class _BubbleRow extends StatelessWidget {
     }
 
     final isMe = item.side == 'me';
+    // 没有 speak/report 投递凭据的"她"的气泡是旁白：虚线框 + 更淡的字，和说出口的话分开。
+    final muted = item.side == 'her' && !item.spoken;
     final bubble = Container(
       constraints: const BoxConstraints(maxWidth: 460),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -2483,8 +2601,13 @@ class _BubbleRow extends StatelessWidget {
         ),
         // 她的气泡本来就有 outlineVariant 那一圈，**两模都不动**；只有用户那条在暗主题下
         // 多这一圈白（亮主题下 `bubbleHairline` 就是 `null`，与动手前逐字节相同）。
-        border: isMe ? scheme.bubbleHairline : Border.all(color: scheme.outlineVariant),
-        boxShadow: IrmiaTheme.hairline,
+        // 旁白不画实线边（虚线由外面那层 painter 画），也不投影。
+        border: muted
+            ? null
+            : isMe
+                ? scheme.bubbleHairline
+                : Border.all(color: scheme.outlineVariant),
+        boxShadow: isMe || muted ? null : IrmiaTheme.hairline,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2501,12 +2624,26 @@ class _BubbleRow extends StatelessWidget {
               fontSize: 14.5,
               height: 1.65,
               // 暗主题下气泡底是透明的，字走正常前景（主题的白）；亮主题＝原来的 onPrimary
-              color: isMe ? scheme.pairOn : scheme.onSurface,
+              color: isMe
+                  ? scheme.pairOn
+                  : muted
+                      ? scheme.onSurfaceVariant
+                      : scheme.onSurface,
             ),
           ),
         ],
       ),
     );
+    Widget bubbleWithBorder = bubble;
+    if (muted) {
+      bubbleWithBorder = CustomPaint(
+        key: const ValueKey('chat-bubble-muted'),
+        foregroundPainter: _DashedRoundedBorderPainter(
+          color: scheme.onSurfaceVariant.withValues(alpha: .55),
+        ),
+        child: bubble,
+      );
+    }
 
     return Padding(
       padding: EdgeInsets.only(top: continues ? 4 : 16),
@@ -2521,12 +2658,44 @@ class _BubbleRow extends StatelessWidget {
             const HerFace(size: 24),
             const SizedBox(width: 8),
           ],
-          Flexible(child: bubble),
+          Flexible(child: bubbleWithBorder),
           if (isMe) const SizedBox(width: 8),
         ],
       ),
     );
   }
+}
+
+/// 旁白气泡的虚线圆角边框（Flutter 没有内置 dashed border）。
+class _DashedRoundedBorderPainter extends CustomPainter {
+  const _DashedRoundedBorderPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    final rrect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(.5, .5, size.width - 1, size.height - 1),
+      const Radius.circular(16),
+    );
+    final path = Path()..addRRect(rrect);
+    for (final metric in path.computeMetrics()) {
+      var at = 0.0;
+      while (at < metric.length) {
+        final next = at + 5 > metric.length ? metric.length : at + 5;
+        canvas.drawPath(metric.extractPath(at, next), paint);
+        at += 9;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRoundedBorderPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 // ──────────────────────────────── 工具调用块 ────────────────────────────────

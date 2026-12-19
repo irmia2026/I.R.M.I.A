@@ -23,7 +23,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { describe, test, type TestContext } from 'node:test';
@@ -563,24 +563,13 @@ describe('OneBot 私聊与官 Bot 私聊走同一条行为（2026-10-08）', () 
     assert.ok((await tickAndRead(h)).includes(PRIVATE_TEXT));
   });
 
-  test('⑧ 配置面：真 `config.json` 的私聊键**认得出**（并且它不再是唤醒的必要条件）', () => {
-    // 这条只读真配置（纪律：不写它），把"用户现场那份表长什么样"钉成事实：
-    //   · `onebot:c2c:<数字 QQ>` 与 `qq:c2c:<openid>` **是两行**——同一个人的两个 id；
-    //   · 归一之后两条都进关注名单（`normalizeSid` 对 c2c 是恒等变换）。
-    // 需要它，是因为这次修的是"名单**不再**决定叫不叫她"：名单仍要能把人认出来。
-    const configPath = new URL('../config.json', import.meta.url);
-    let raw: { persona?: { contacts?: Record<string, string> } };
-    try {
-      raw = JSON.parse(readFileSync(configPath, 'utf8')) as typeof raw;
-    } catch {
-      return; // 没有那份配置（别的 checkout）：这条用例不适用，不编造
-    }
-    const contacts = raw.persona?.contacts ?? {};
+  test('⑧ 配置面：同一联系人在 OneBot、官机的私聊键归一后仍独立', () => {
+    const contacts = { 'onebot:c2c:12345':'A', 'qq:c2c:OPENID':'A', 'onebot:group-at:12345':'G' };
     const normalized = Object.keys(contacts).map((sid) => normalizeSid(sid));
     for (const sid of normalized) {
       assert.equal(normalizeSid(sid), sid, `归一之后必须稳定（不然名单比对会漂）：${sid}`);
     }
     const c2c = normalized.filter((sid) => sid.includes(':c2c:'));
-    assert.ok(c2c.length > 0, '现场那份配置里至少有一条私聊（否则这条用例失去意义）');
+    assert.deepEqual(c2c,['onebot:c2c:12345','qq:c2c:OPENID']);
   });
 });

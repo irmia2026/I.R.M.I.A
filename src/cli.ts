@@ -452,6 +452,7 @@ function describeTurnEnd(reason: TurnEndReason): string {
     case 'blocked': return `blocked(${reason.by})`;
     case 'aborted': return `aborted(${reason.cause})`;
     case 'interrupted': return 'interrupted';
+    case 'deferred': return 'deferred（让位给新消息）';
     case 'incomplete': {
       // 2026-10-18：`content_filter` 与"非首步部分收尾"共用这一档，`code` 只在前者之外出现
       // （它是客户端报的那只闸）——两种都必须一眼可辨，别合成一个词。

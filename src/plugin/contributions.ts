@@ -7,10 +7,10 @@ import type { PluginPackage } from './package-store.ts';
 
 export interface PluginSkillRoot { dir: string; rootName: string; packageHash: string }
 
-export function composePluginSkillRoots(packages: readonly PluginPackage[]): PluginSkillRoot[] {
+export function composePluginSkillRoots(packages: readonly PluginPackage[], workspaceRoot = process.cwd()): PluginSkillRoot[] {
   return packages.flatMap((pkg) => pkg.manifest.contributions.skills.map((path) => ({
     dir: join(pkg.rootDir, path),
-    rootName: relative(process.cwd(), join(pkg.rootDir, path)).split(sep).join('/'),
+    rootName: relative(workspaceRoot, join(pkg.rootDir, path)).split(sep).join('/'),
     packageHash: pkg.contentHash,
   })));
 }

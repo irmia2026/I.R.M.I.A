@@ -194,6 +194,33 @@ describe('read_channel · 她自己说过的话', () => {
       '她的行不在末尾堆着（与外部消息按时间交错）');
   });
 
+  test('单聊增量受 limit 限制，历史发言不会挤掉最近收到的消息', async () => {
+    const sid = 'qq:c2c:U1';
+    const at = (seq: number): string => new Date(Date.UTC(2026, 11, 11, 1, 0, seq)).toISOString();
+    const incoming = (seq: number, text: string): ChannelMessageView =>
+      message({ sid, chatId: 'U1', chatType: 'c2c', msgSeq: 1, seq, text, ts: at(seq) });
+    const outgoing = (seq: number, text: string): ChannelSpoken => spoken({ seq, text, ts: at(seq) });
+    const messages = [incoming(1, '私聊开场')];
+    const spokenByHer = Array.from({ length: 80 }, (_, i) => outgoing(i + 2, `旧发言 ${i + 1}`));
+    const tk = toolkit(async (_sid, limit) => messages.slice(-limit), recorder(), {
+      timezone: 'UTC', spoken: spokenByHer,
+    });
+    const tool = tk.byName('read_channel');
+    await tool.handler({ sid, limit: 3 }, CTX);
+
+    spokenByHer.push(outgoing(82, '这一屏放不下的发言'), outgoing(83, '刚发出的消息'));
+    messages.push(incoming(84, '刚收到的私聊'));
+    spokenByHer.push(outgoing(85, '最新的回复'));
+    const { content } = await tool.handler({ sid, limit: 3 }, CTX);
+
+    assert.match(content, /这一屏摆 3 条/u);
+    assert.doesNotMatch(content, /旧发言|这一屏放不下的发言/u);
+    assert.match(content, /刚发出的消息[\s\S]*刚收到的私聊[\s\S]*最新的回复/u);
+    assert.match(content, /另有 1 条新的这一屏没摆下/u);
+    const repeat = await tool.handler({ sid, limit: 3 }, CTX);
+    assert.equal(repeat.content, '你已读过此会话，截至现在没有新消息');
+  });
+
   test('窗口窄到只剩她的发言时：她的行挤不掉"更早的"外部消息（limit 是这一屏的总行数）', async () => {
     // 这条锁的是用户担心的那个反向失效：**她的发言不会把外部消息挤没**。
     // 判据不是"每屏都保证有外部消息"（她说得比谁都晚时，最近 N 件本来就都是她说的），
@@ -303,6 +330,8 @@ describe('speak · 投递回执里带上"她说了什么"', () => {
     assert.equal(receipt['sid'], 'qq:group:G1', 'sid = 发给哪个会话（read_channel 靠它归位）');
     assert.equal(receipt['text'], '长任务跑完了共 42 个文件', '整段文本；句末标点被切分摘掉了，这是发出去的原样');
     assert.equal(receipt['spokenParts'], posted.length, '气泡数要与真发出去的条数一致');
+    assert.equal(receipt['recordedBubbles'], true);
+    assert.deepEqual(rec.all('external/speak-bubble').map(bubble => bubble['text']), posted);
     assert.equal(receipt['callId'], 'call_read', 'callId = 哪一次工具调用（read_channel 按它把一次 speak 归成一行）');
     assert.equal(receipt['turn'], 3, 'turn 号：复盘用，也兜住旧事件没有 callId 的情形');
   });
@@ -357,6 +386,24 @@ describe('speak · 投递回执里带上"她说了什么"', () => {
     assert.equal(receipts.length, 1, '打断也要留下"说出去过什么"的凭据（那几条收不回来）');
     assert.equal(receipts[0]!['text'], posted.join(''), '只记送成的那些');
     assert.equal(receipts[0]!['spokenParts'], 2);
+    assert.deepEqual(rec.all('external/speak-bubble').map(bubble => bubble['text']), posted);
+  });
+
+  test('中途投递失败仍保留已经送达的气泡', async t => {
+    const rec = recorder();
+    setSleepForTest(async () => {});
+    t.after(() => setSleepForTest(null));
+    let posted = 0;
+    const tk = speakToolkit(rec, async () => ++posted === 1
+      ? { ok: true, messageId: 'first' }
+      : { ok: false, reason: 'HTTP 503' });
+    const result = await tk.byName('speak').handler({
+      to: 'qq:group:G1', text: '第一句在这里，第二句在这里，第三句在这里。',
+    }, CTX);
+    assert.match(result.content, /未投递/u);
+    assert.equal(posted, 2);
+    assert.deepEqual(rec.all('external/speak-bubble'), [{ sid: 'qq:group:G1', text: '第一句在这里', messageId: 'first' }]);
+    assert.equal(rec.all('speak/sent').find(data => data['channel'] === 'reply-url')?.['text'], '第一句在这里');
   });
 });
 

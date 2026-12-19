@@ -227,7 +227,7 @@ test('P4.5 角色权限（manager 端到端）：general/fork 无 pwsh；workspa
   const log = await EventLog.open(join(dir, 'events'));
   t.after(() => log.close());
   const registry = new ToolRegistry();
-  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'report', 'delegate', 'subagent', 'task', 'pwsh']) {
+  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'report', 'subagent', 'task', 'pwsh']) {
     registry.register(tool(name));
   }
   const config = defaultConfig(dir);

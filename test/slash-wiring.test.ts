@@ -30,7 +30,7 @@ import type { DsClient } from '../src/model/ds-client.js';
 import type { PersonaAssets } from '../src/persona/loader.ts';
 import { RealLoop } from '../src/runtime/real-loop.ts';
 import {
-  COMPACT_RECEIPT, HANDOFF_RECEIPT, unknownCommandReply,
+  COMPACT_HANDOFF_RECEIPT, COMPACT_RECEIPT, unknownCommandReply,
 } from '../src/runtime/slash-commands.ts';
 import { applyOne, fold } from '../src/state/fold.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
@@ -218,7 +218,7 @@ test('/compact：越过阈值判断，当场压一次（压缩产物真的落库
   const turnsBefore = ofType(await h.events(), 'turn/start').length;
 
   // 人按下指令
-  h.say('/compact 接下来要写很长，先把上下文收紧');
+  h.say('/compact');
   await h.loop.tickOnce();
 
   const events = await h.events();
@@ -227,7 +227,7 @@ test('/compact：越过阈值判断，当场压一次（压缩产物真的落库
   const trace = traces[0]!;
   assert.equal(trace.data.kind, 'compact');
   assert.equal(trace.data.name, 'compact');
-  assert.equal(trace.data.argument, '接下来要写很长，先把上下文收紧', '理由要逐字留在账上');
+  assert.equal(trace.data.argument, '', '不带内容 = 默认 compact');
   assert.equal(trace.data.outcome, 'compacted');
   assert.equal(trace.data.inputSeq, events.find(e => e.type === 'wake/manual' && e.data.note.startsWith('/compact'))?.seq);
 
@@ -256,34 +256,33 @@ test('/compact：越过阈值判断，当场压一次（压缩产物真的落库
   assert.equal(h.projection.pending.length, 0, '指令输入已摘出队列');
 });
 
-// ──────────────────────────────── ② /handoff ────────────────────────────────
+// ──────────────────────────────── ② /compact 带交接内容 ────────────────────────────────
 
-test('/handoff：写出交接笔记，且**下一个 turn 读得到**它', async (t) => {
+test('/compact [交接内容]：她写的交接内容成为摘要，且**下一个 turn 读得到**它', async (t) => {
   const h = await makeHarness(t);
   h.seedLongHistory();
   h.say('机器我要关了，报告还差结论那一节。');
   await h.loop.tickOnce();
 
-  h.say('/handoff 换班');
+  const handoff = '换班：明天从「把候选池排序改完」继续；不要重读旧日志，先看我写的文件。';
+  h.say('/compact ' + handoff);
   await h.loop.tickOnce();
 
   let events = await h.events();
   const trace = ofType(events, 'slash/handled')[0]!;
-  assert.equal(trace.data.kind, 'handoff');
-  assert.equal(trace.data.argument, '换班');
+  assert.equal(trace.data.kind, 'compact');
+  assert.equal(trace.data.argument, handoff);
   assert.equal(trace.data.outcome, 'compacted');
 
   const summary = ofType(events, 'compaction/summary')[0]!;
-  assert.match(summary.data.summary, /# 交接笔记/u);
-  assert.match(summary.data.summary, /报告还差结论/u, '笔记写给接手的那个我：上一句交代要进去');
+  assert.equal(summary.data.summary, handoff, '她写的交接内容原样作为摘要（不替她改写）');
 
-  // 收据三件事都要在（写下 / 会遮蔽 / 不可逆）
   const receipt = trace.data.receipt;
-  assert.equal(receipt, HANDOFF_RECEIPT);
+  assert.equal(receipt, COMPACT_HANDOFF_RECEIPT);
+  assert.match(receipt, /交接内容/u);
   assert.match(receipt, /下一个 turn/u);
-  assert.match(receipt, /遮蔽/u, '必须说清它会把历史遮蔽掉（与 /compact 同一套机制）');
   assert.match(receipt, /不可逆/u);
-  assert.match(alarmsOf(events)[0]!.title, /已执行 \/handoff/u, '同一句话也走告警出口送人');
+  assert.match(alarmsOf(events)[0]!.title, /已执行 \/compact/u, '同一句话也走告警出口送人');
 
   // **下一个 turn 真的读得到**：再来一句人话，检查她这一轮收到的请求
   h.say('接着干，先把结论写完。');
@@ -292,16 +291,34 @@ test('/handoff：写出交接笔记，且**下一个 turn 读得到**它', async
   assert.equal(h.model.requests.length, 2, '第二轮跑了一次模型');
   const second = requestText(h.model.requests[1]!);
   assert.match(second, /\[早期历史摘要 · 覆盖至 seq \d+\]/u, '遮蔽段渲染成摘要形态');
-  assert.match(second, /# 交接笔记/u, '下一个 turn 的上下文里真的有那份笔记');
+  assert.match(second, /把候选池排序改完/u, '下一个 turn 的上下文里真的有她写的交接内容');
 
-  // 遮蔽是**真**的：上一轮那些事件不再逐条出现，取而代之的是摘要
   events = await h.events();
-  const wakeSeq = events.find(e => e.type === 'wake/manual' && e.data.note.startsWith('/handoff'))!.seq;
+  const wakeSeq = events.find(e => e.type === 'wake/manual' && e.data.note.startsWith('/compact '))!.seq;
   assert.ok(summary.data.coveredUpToSeq >= wakeSeq, '指令自己也落在遮蔽段里（它不是对她说的话）');
-  // 指令原文不进她任何一轮的上下文（含这一条 /handoff 与上面那条）
   for (const request of h.model.requests) {
-    assert.equal(requestText(request).includes('/handoff'), false, '指令原文不该出现在她的请求里');
+    assert.equal(requestText(request).includes('/compact ' + handoff), false, '指令原文不该出现在她的请求里');
   }
+});
+
+test('/handoff 已并入 /compact：旧输入只回提示，不压缩、不唤醒 turn', async (t) => {
+  const h = await makeHarness(t);
+  h.seedLongHistory();
+  h.say('先聊一句。');
+  await h.loop.tickOnce();
+  const turnsBefore = ofType(await h.events(), 'turn/start').length;
+
+  h.say('/handoff 换班');
+  await h.loop.tickOnce();
+
+  const events = await h.events();
+  const trace = ofType(events, 'slash/handled')[0]!;
+  assert.equal(trace.data.kind, 'unknown');
+  assert.equal(trace.data.name, 'handoff');
+  assert.match(trace.data.receipt, /已并入.*compact/u);
+  assert.equal(ofType(events, 'compaction/summary').length, 0, '不再单独执行交接');
+  assert.equal(ofType(events, 'turn/start').length, turnsBefore, '不唤醒 turn');
+  assert.equal(h.projection.pending.length, 0);
 });
 
 // ──────────────────────────────── ③ 不认识的词 ────────────────────────────────
@@ -330,7 +347,8 @@ test('不认识的斜杠词：只回一句，且不落"她看见了这句话"的
   assert.equal(trace.data.receipt, unknownCommandReply('clear'));
   assert.match(trace.data.receipt, /没有这个指令 clear/u);
   assert.match(trace.data.receipt, /\/compact/u);
-  assert.match(trace.data.receipt, /\/handoff/u);
+  assert.match(trace.data.receipt, /\/stop/u);
+  assert.equal(trace.data.receipt.includes('/handoff'), false, '斜杠词回执不再列出已并入的 /handoff');
   assert.equal(trace.data.kind, 'unknown');
   assert.equal(trace.data.name, 'clear');
   assert.equal(trace.data.argument, '');
@@ -451,7 +469,7 @@ test('笔记渲染不出来时**落机械替代文本**：遮蔽一旦发生就�
   const cfg = h.loop['deps'].config as { persona: { handoffBudgetTokens: number } };
   cfg.persona.handoffBudgetTokens = 0;
 
-  h.say('/compact 预算被压到 0 也要有交代');
+  h.say('/compact');
   await h.loop.tickOnce();
 
   const events = await h.events();
@@ -462,4 +480,75 @@ test('笔记渲染不出来时**落机械替代文本**：遮蔽一旦发生就�
   assert.match(summaries[0]!.data.summary, /没生成出来/u, '说的就是"笔记这次没生成出来"');
   assert.match(summaries[0]!.data.summary, /不是"这段什么都没发生"/u,
     '必须点破那个误读：留白 ≠ 什么都没发生');
+});
+
+// ──────────────────────────────── 她通过统一命令触发的边界操作 ────────────────────────────────
+
+test('她主动 compact：本轮结束后按自定义交接内容写摘要，下个 turn 读得到', async (t) => {
+  const h = await makeHarness(t);
+  h.seedLongHistory();
+  h.say('先做一段活。');
+  await h.loop.tickOnce();
+  assert.equal(h.model.requests.length, 1);
+
+  const handoff = '她主动交接：下一步接着改候选池排序，不要重读旧日志。';
+  h.loop.enqueueAgentCompact({ handoff });
+  await h.loop.tickOnce();
+  let events = await h.events();
+  const summaries = ofType(events, 'compaction/summary');
+  assert.equal(summaries.length, 1, '安全边界执行了 compact');
+  assert.equal(summaries[0]!.data.summary, handoff, '自定义交接内容就是摘要');
+  assert.equal(ofType(events, 'turn/start').length, 1, '排队的 compact 自己不开 turn');
+
+  h.say('接着干。');
+  await h.loop.tickOnce();
+  assert.equal(h.model.requests.length, 2);
+  assert.match(requestText(h.model.requests[1]!), /她主动交接：下一步接着改候选池排序/u);
+  events = await h.events();
+  assert.equal(ofType(events, 'slash/handled').length, 0, '她自己调不冒充人类 slash 指令');
+});
+
+test('她主动 reset：本轮结束后清掉上下文，旧文本不再进下一轮请求', async (t) => {
+  const h = await makeHarness(t);
+  h.seedLongHistory();
+  const oldMarker = 'RESET-OLD-HISTORY-ONLY';
+  h.say(oldMarker);
+  await h.loop.tickOnce();
+  h.loop.enqueueAgentReset({ reason: '这一轮跑偏了' });
+  await h.loop.tickOnce();
+
+  const events = await h.events();
+  const summaries = ofType(events, 'compaction/summary');
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0]!.visibility, 'internal', 'reset 的摘要不进上下文，只遮蔽');
+  assert.ok(summaries[0]!.data.coveredUpToSeq > 0);
+
+  h.say('重新开始。');
+  await h.loop.tickOnce();
+  assert.equal(h.model.requests.length, 2);
+  assert.equal(requestText(h.model.requests[1]!).includes(oldMarker), false, '旧上下文已被遮掉');
+  assert.equal(requestText(h.model.requests[1]!).includes('这一轮跑偏了'), false);
+});
+
+test('她主动 dream：排一条 via=dream 的普通 turn，她真的会醒来整理', async (t) => {
+  const h = await makeHarness(t);
+  const queued = h.loop.enqueueAgentDream();
+  assert.equal(queued.queued, true);
+  await h.loop.tickOnce();
+  assert.equal(h.model.requests.length, 1, 'dream 是一个普通 turn');
+  assert.match(requestText(h.model.requests[0]!), /她主动触发/u);
+  assert.match(requestText(h.model.requests[0]!), /记忆/u);
+});
+
+test('她主动 restart 后新实例的重启通报：她看得到、知道接着做', async (t) => {
+  const h = await makeHarness(t);
+  h.loop.enqueueAgentRestartWake('配置改了需要重启才生效');
+  await h.loop.tickOnce();
+  assert.equal(h.model.requests.length, 1, '重启通报走真唤醒（普通 turn）');
+  const text = requestText(h.model.requests[0]!);
+  assert.match(text, /进程重启/u);
+  assert.match(text, /配置改了需要重启才生效/u);
+  assert.match(text, /接着做/u);
+  const wakes = ofType(await h.events(), 'wake/manual');
+  assert.equal(wakes[0]!.data.via, 'restart');
 });

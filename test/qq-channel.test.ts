@@ -82,7 +82,7 @@ interface FakeGateway {
  * "掩码位为 0"，而这条差别恰好是被测代码自己实现的（encodeFrame 恒掩码），
  * 所以服务端这边要手写一版不掩码的编码，才能真的测到"掩码位被正确解析"。
  */
-async function startFakeGateway(t: TestContext): Promise<FakeGateway> {
+async function startFakeGateway(t: TestContext, initialFrames = Buffer.alloc(0)): Promise<FakeGateway> {
   const gateway: Partial<FakeGateway> = {};
   const frames: RecordedFrame[] = [];
   const handshakes: Array<{ path: string; key: string; headers: Map<string, string> }> = [];
@@ -124,7 +124,7 @@ async function startFakeGateway(t: TestContext): Promise<FakeGateway> {
           '',
           '',
         ].join('\r\n');
-        socket.write(Buffer.from(response, 'utf8'));
+        socket.write(Buffer.concat([Buffer.from(response, 'utf8'), initialFrames]));
       }
       // ② 收帧：客户端帧必带掩码，解出来记录
       let sawClose = false;
@@ -241,6 +241,16 @@ function handshakeAccept(key: string): string {
 }
 
 // ──────────────────────────────── ① ws-client ────────────────────────────────
+
+test('ws-client：握手同包的两帧在回调就绪后按序交付，无需等待下一包', async t => {
+  const gateway = await startFakeGateway(t, Buffer.from([0x81, 1, 65, 0x81, 1, 66]));
+  const client = await wsConnect(gateway.url);
+  t.after(() => { client.close(); });
+  const received: string[] = [];
+  client.onMessage(m => received.push(m.text));
+  await waitFor(() => received.length >= 2, 1500, '握手同包帧');
+  assert.deepEqual(received, ['A','B']);
+});
 
 test('ws-client：握手（Key/Accept 校验）、文本与 JSON 收发', async (t) => {
   const gateway = await startFakeGateway(t);
@@ -557,6 +567,7 @@ async function waitForFrame(
 
 test('网关：Hello → Identify → Ready → 心跳 ACK → C2C 事件转 wake/channel', async (t) => {
   const gateway = await startFakeGateway(t);
+  const notices: string[] = [];
   const now = 1_700_000_000_000;
   const received: WakeChannel['data'][] = [];
   /** 网关日志：用来锁"每条分发都留一行"——那是"QQ 到底推没推"的唯一凭据 */
@@ -567,6 +578,7 @@ test('网关：Hello → Identify → Ready → 心跳 ACK → C2C 事件转 wak
   const gatewayClient = new QqGateway({
     token: () => Promise.resolve('ACCESS'),
     gatewayUrl: () => Promise.resolve(gateway.url),
+    onNotice: notice => notices.push(notice.noticeType),
     onWake: (data) => { received.push(data); },
     log: { info: (line) => { logs.push(line); }, warn: (line) => { logs.push(line); } },
     now: () => now,
@@ -576,7 +588,7 @@ test('网关：Hello → Identify → Ready → 心跳 ACK → C2C 事件转 wak
   t.after(() => { gatewayClient.stop(); });
 
   gatewayClient.start();
-  await waitFor(() => gateway.sockets.length === 1, 10_000, '客户端连上假网关');
+  await waitFor(() => gatewayClient.snapshot().hasClient, 10_000, '客户端连上假网关');
   gateway.sendJson({ op: QQ_OP.hello, d: { heartbeat_interval: 45_000 } });
 
   const identify = await waitForFrame(gateway, frame => frame['op'] === QQ_OP.identify, 'Identify 帧');
@@ -585,6 +597,11 @@ test('网关：Hello → Identify → Ready → 心跳 ACK → C2C 事件转 wak
   assert.equal(d['intents'], QQ_INTENTS_GROUP_AND_C2C);
   assert.equal(d['intents'], 33554432, '1<<25 = 33554432');
   assert.deepEqual(d['shard'], [0, 1]);
+  gateway.sendJson({ op: QQ_OP.dispatch, t:'GROUP_JOIN_REQUEST', d:{group_openid:'G',member_openid:'M'} });
+  gateway.sendJson({ op: QQ_OP.dispatch, t:'GROUP_BOT_RECV_SCOPE_CHANGE', d:{group_openid:'G',recv_msg_setting:'all'} });
+  await waitFor(() => notices.length===2);
+  assert.deepEqual(notices,['qq_group_update','qq_group_update']);
+  assert.equal(received.length,0);
   assert.equal(typeof d['properties'], 'object');
   assert.equal(heartbeatTicks.length, 0, 'READY 之前不该起心跳');
 
@@ -778,10 +795,6 @@ test('网关：断线后发 Op6 Resume，带 session_id 与最后 s；退避封�
       : (() => { const b = Buffer.alloc(4); b.writeUInt8(0x81, 0); b.writeUInt8(126, 1); b.writeUInt16BE(payload.length, 2); return b; })();
     for (const socket of sockets) socket.write(Buffer.concat([head, payload]));
   };
-  const waitSockets = async (count: number, label: string): Promise<void> => {
-    await waitFor(() => sockets.length === count, 10_000, label);
-  };
-
   const gatewayClient = new QqGateway({
     token: () => Promise.resolve('ACCESS'),
     gatewayUrl: () => Promise.resolve(url),
@@ -802,7 +815,8 @@ test('网关：断线后发 Op6 Resume，带 session_id 与最后 s；退避封�
   t.after(() => { gatewayClient.stop(); });
 
   gatewayClient.start();
-  await waitSockets(1, '第一次连上');
+  // TCP accept 早于 WebSocket 升级，等客户端装好处理器再发 Hello。
+  await waitFor(() => sockets.length === 1 && gatewayClient.snapshot().hasClient, 10_000, '第一次连上');
   sendJson({ op: QQ_OP.hello, d: { heartbeat_interval: 100_000 } });
   await waitFor(() => frames.some(frame => frame['op'] === QQ_OP.identify), 10_000, `首次 Identify（日志 ${JSON.stringify(logs)}）`);
   sendJson({ op: QQ_OP.dispatch, s: 42, t: 'READY', d: { session_id: 'SESSION-9' } });
@@ -811,9 +825,11 @@ test('网关：断线后发 Op6 Resume，带 session_id 与最后 s；退避封�
   await waitFor(() => gatewayClient.snapshot().lastSeq === 43, 10_000, '记到 s=43');
 
   // 拔线：重连后必须走 Resume（带 session_id 与最后 s），而不是重新 Identify
-  for (const socket of [...sockets]) socket.destroy();
-  await waitSockets(0, '旧连接已断开');
-  await waitSockets(1, '重连成功');
+  const first = sockets[0]!;
+  first.destroy();
+  // 重连很快，轮询可能完全错过 sockets 为空的瞬间。
+  await waitFor(() => sockets.length === 1 && sockets[0] !== first && gatewayClient.snapshot().hasClient,
+    10_000, '新连接握手完成');
   sendJson({ op: QQ_OP.hello, d: { heartbeat_interval: 100_000 } });
   await waitFor(
     () => frames.some(frame => frame['op'] === QQ_OP.resume),
@@ -1196,6 +1212,22 @@ test('富媒体：上传换 file_info → msg_type=7 发送（一条一个 media
   assert.equal(c2c.ok, true);
   assert.equal(http.requests[2]?.url, 'https://api.bot.qq.com/v2/users/USER-1/files');
   assert.equal((http.requests[2]?.jsonBody as Record<string, unknown>)['url'], 'https://example.invalid/a.png');
+});
+
+test('富媒体被动投递失败后遇到打断，跳过主动降级重发', async () => {
+  let canSend = true;
+  const http = makeFakeHttp(() => {
+    canSend = false;
+    return { status: 400, text: '', body: { code: 40034005, message: '被动回复窗口已过期' } };
+  });
+  const sender = new QqMessageSender({ token: () => Promise.resolve('ACCESS'), http: http.fn });
+  const result = await sender.sendMedia('c2c', 'U1', 'FILE-INFO-1', {
+    msgId: 'MSG-1', canSend: () => canSend,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(!result.ok && result.cancelled, true);
+  assert.equal(http.requests.length, 1);
+  assert.equal((http.requests[0]?.jsonBody as Record<string, unknown>)['msg_id'], 'MSG-1');
 });
 
 test('频道发媒体：v1 + multipart（file_image 带字节、无 msg_type）；网络地址如实拒', async () => {

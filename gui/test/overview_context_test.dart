@@ -112,7 +112,6 @@ Map<String, dynamic> _base({List<dynamic> hourly = const <dynamic>[]}) => {
           },
         ],
       },
-      '/api/sessions': {'sessions': <dynamic>[], 'contacts': <dynamic>{}, 'unreadTotal': 0},
       '/api/framework-notes': {'notes': <dynamic>[], 'count': 0, 'limit': 20},
     };
 
@@ -377,7 +376,6 @@ void main() {
     expect(find.byKey(const ValueKey('context-segment-track')), findsNothing,
         reason: '读不到时不画条（没有数就不给它一条假条）');
     // 一张卡读失败不拖累整页：状态卡与另外两张卡照常
-    expect(find.text('外部会话'), findsOneWidget);
     expect(find.text('框架提示'), findsOneWidget);
     expect(find.text('无法获取运行数据'), findsNothing);
     expect(find.text('今日用量'), findsOneWidget);
@@ -628,13 +626,13 @@ void main() {
 
   // ── ⑨ 读失败只灰这一块（三态互不牵连）──
 
-  testWidgets('⑨ 外部会话读失败时，上下文卡照常出数', (tester) async {
-    await _pump(tester, _api(fail: {'/api/sessions'}));
+  testWidgets('⑨ 框架提示读失败时，上下文卡照常出数', (tester) async {
+    await _pump(tester, _api(fail: {'/api/framework-notes'}));
 
-    expect(find.textContaining('外部会话读取失败'), findsOneWidget);
+    expect(find.textContaining('框架提示读取失败'), findsOneWidget);
     expect(find.byKey(const ValueKey('context-segment-track')), findsOneWidget);
     expect(find.text('当前上下文构成'), findsOneWidget);
-    expect(find.byType(StateBlock), findsOneWidget, reason: '只有外部会话那张卡在三态里');
+    expect(find.byType(StateBlock), findsOneWidget, reason: '只有框架提示那张卡在三态里');
   });
 
   // ── ⑩ 明细三行：连展开内容一起删干净（数据里给了 items 也不画）──

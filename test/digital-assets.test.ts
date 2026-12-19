@@ -362,21 +362,22 @@ test('④a 常驻规则只有一句：用资产先读说明、不许凭名字猜
   // v65（2026-10-15）：他**又删掉了**那句常驻规则（"做事前先看资产清单，再读那条资产的说明；
   // 不许凭名字猜参数或副作用。"）⇒ 这里按**新稿剩下什么**重锚（**不是放宽**：仍逐句锁 §7 的实际内容，
   // 并把"哪一句被删了"记成反向断言，免得它悄悄回来）。
-  assert.ok(SELF_BRIEF.includes('说明文件由你维护，需要时自己去读'), '说明文件的归属仍在');
-  assert.ok(!SELF_BRIEF.includes('不许凭名字猜参数或副作用'), 'v65 记录：那句常驻规则由用户删除');
+  // 2026-12-16：桌面新主稿 §8 精简为资产分类与清单位置（旧「说明文件由你维护 / 清单不是全集 /
+  // 框架提供资产位置」三句被用户删掉）⇒ 改锁新稿实际留下的内容，不是放宽。
   assert.ok(SELF_BRIEF.includes('skill、MCP、PATH 里的命令都算数字资产'), '一个概念三个分类要说清');
-  assert.ok(SELF_BRIEF.includes('框架提供资产位置、已配的 MCP 和 PATH 探测'), '事实层不要求她手抄');
-  assert.ok(SELF_BRIEF.includes('`MEMORIES/assets.md`'), '清单在哪要说清（她自己去看的那份）');
+  assert.ok(SELF_BRIEF.includes('清单在 `MEMORIES/assets.md`'), '清单在哪要说清（她自己去看的那份）');
+  assert.ok(SELF_BRIEF.includes('- `[skill]`：读说明照着做。'), 'skill 的读法');
+  assert.ok(SELF_BRIEF.includes('- `[mcp]`：走它的调用面。'), 'mcp 的用法');
+  assert.ok(SELF_BRIEF.includes('- `[path]`：用 `pwsh` 跑。'), 'path 的用法');
+  assert.ok(!SELF_BRIEF.includes('不许凭名字猜参数或副作用'), 'v65 记录：那句常驻规则由用户删除');
 
   // **v45 的核心断言**：那句假承诺必须消失，且换成与新行为一致的说法
   // （原来是"你在被叫去干活的时候，我会从这份清单里挑可能用得上的几条（最多三条）放在你的任务旁边"）。
   assert.ok(!SELF_BRIEF.includes('放在你的任务旁边'),
     '不再许诺"框架会挑几条放在任务旁边"——机制取消了，那是假承诺（评审点名过）');
   assert.ok(!SELF_BRIEF.includes('我会从这份清单里挑'), '同上：不许留半句');
-  assert.ok(SELF_BRIEF.includes('清单里没记的东西也不等于没有'),
-    '新稿的说法：清单不是全集（不进上下文、也没人替她挑这层意思由 §7 那两句承担）');
-  assert.ok(SELF_BRIEF.includes('说明文件由你维护，需要时自己去读'),
-    '给她一条她自己能走的路（v65：用户留下了这句，删掉的是"做事前先看资产清单…"那一句）');
+  assert.ok(!SELF_BRIEF.includes('说明文件由你维护，需要时自己去读'),
+    '2026-12-16：新主稿已删掉这句旧规则');
 });
 
 test('④b 清单不常驻：她的清单内容一个字都不进上下文', async (t) => {

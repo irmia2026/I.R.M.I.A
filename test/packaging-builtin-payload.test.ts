@@ -171,6 +171,19 @@ describe('便携包内置资源清单（packaging/builtin-payload.mjs）', {
     assert.match(duplicate.stdout + duplicate.stderr, /dist\/packs|dist\\packs/u);
   });
 
+  test('安装载荷校验拦截缺失的官方拓展文件与旧 Deskhand 目录', (t) => {
+    const pkg = temp(t);
+    assert.equal(run(['--copy', '--out', pkg]).code, 0);
+    mkdirSync(join(pkg, 'deskhand'));
+    const bad = run(['--check', '--require-official-extensions', '--pkg', pkg]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /dist\/browser\/extension\.js/u);
+    assert.match(bad.stderr, /dist\/computer\/python\/worker\.py/u);
+    assert.match(bad.stderr, /dist\/computer\/python\/LICENSE\.deskhand/u);
+    assert.match(bad.stderr, /旧版独立 Deskhand/u);
+    assert.equal(run(['--check', '--pkg', pkg]).code, 0, '源码归档校验不要求编译产物');
+  });
+
   test('⑤ fail-closed：Profile 引用了不存在的来源 ⇒ 清单 exit 非 0（不静默少带）', (t) => {
     const fakeRepo = temp(t);
     mkdirSync(join(fakeRepo, 'src', 'runtime'), { recursive: true });

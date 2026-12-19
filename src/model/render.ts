@@ -20,9 +20,8 @@ import { humanAskSourceOf, isImageAttachment, contextImageAdmission, contextImag
 import type { ContextImageChosen } from '../log/types.ts';
 import { noteForFlagged, ruleNoteFor, type InjectionWarnFacts } from '../channel/injection.ts';
 import type { WarnExemptJudge } from '../channel/warn-exempt.ts';
-import { MAINTENANCE_WINDOW_WORDS, SELF_BRIEF, renderAskNote, renderContactNote, renderContactParts, renderInjectionNote, renderMentionNote, type ContactFacts, type OpenAskFacts } from './self-brief.ts';
-import { formatDeepSeekBalance, type BalanceFacts } from './deepseek-balance.ts';
-import { DEFAULT_SOFT_RATIO } from '../runtime/budget-guard.ts';
+import { userInputSender } from '../channel/user-input.ts';
+import { SELF_BRIEF, renderAskNote, renderContactNote, renderInjectionNote, renderMentionNote, replyableContactSid, type ContactFacts, type OpenAskFacts } from './self-brief.ts';
 import { DEFAULT_STATE_BUDGET_BYTES } from '../config/config.ts';
 import type { RelationshipNote } from '../persona/relationship.ts';
 import {
@@ -30,6 +29,7 @@ import {
   type ContextBreakdown, type ContextSectionFact, type ContextSegment,
 } from './context-audit.ts';
 import { estimateTokens } from '../tools/registry.ts';
+import { orderToolBatchEvents } from './tool-batch-events.ts';
 
 /**
  * 渲染模板版本：任何模板变更必须递增并接受一次缓存全 miss。
@@ -2118,7 +2118,31 @@ import { estimateTokens } from '../tools/registry.ts';
  *
  * v2：`instructions` 尾部（人格三层之后、任务卡之前）插入装置自述（self-brief.ts 的 SELF_BRIEF）。
  */
-export const RENDER_VERSION = '88';
+// v91: a fresh official computer snapshot supersedes the previous desktop image.
+// v92: computer control primitives, guarded input ownership, workflows and clearer edit semantics.
+// v93: tool paths use the advertised data workspace; blob pointers use a stable named root.
+// v94: browser observations use stable references, bounded deltas and explicit full checkpoints.
+// v95: promote same-conversation additional input at the tail; track actual delivered wakes.
+// v96: keep each tool batch intact when new input, images or speech interleave in its log events.
+// v97: snapshot fresh user inputs per request, including pending messages older than turn/start.
+// v98: freeze turn input; render one claimed batch as a single user utterance.
+// v99: render desktop pixels at the request tail and retire them with the observation.
+// v100: label temporary context and keep external event boundaries intact when clipping.
+// v101: drop machine, usage, balance and maintenance-window fields from the now layer.
+// v102: remove the contact section from the turn block.
+// v103: compact the now layer during tool continuations.
+// v104: merge delegate→subagent.create, computer_control→computer_act, vision_query→vision_read; update SELF_BRIEF/tool schemas.
+// v105: unified framework commands (`command` tool) + compact carries optional handoff content; SELF_BRIEF adds command guidance.
+// v106: file-based relationship books (single/group cards, identities/sessions, SELF_BRIEF maintenance guidance).
+// v107: urgent-notice balance alert visible to her (`notice/visible` system note; no wake).
+// v108: desktop SELF_BRIEF + WORK_STANDARD master replaced (new §5 advanced tool guide; prompt text changed).
+// v109: desktop SELF_BRIEF/WORK_STANDARD master v2 — removed computer/browser guide; §5 now only command + irmia-ptc.
+// v110: images are one-shot — only images produced after the latest step/start (i.e. for the next request) are injected; old step images drop out.
+// v111: now-layer session list adds recent (24h) active group/private chats, alongside 1h mentions and top-3 reply frequency.
+// v112: now-layer session list gets per-type quotas — at most 3 private + 3 group chats; frequency top-3 is per type.
+// v113: file relationship-book cards accumulate and freeze inside the context window (no current-scope filtering); legacy event-book cards keep old scope filter.
+// v114: desktop SELF_BRIEF master 2026-12-16 14:58 — §7 rewritten (facts auto-maintained; episodes append-only; STATE editable from context; relationship updates only in idle/compaction windows).
+export const RENDER_VERSION = '114';
 
 // ──────────────── MCP 常驻索引那一段：唯一来源是日志里的快照（v46） ────────────────
 
@@ -2281,6 +2305,7 @@ export const LAYER_RULES = {
   memory: layerRule('长期记忆'),
   turnBlock: layerRule('本轮固定块'),
   now: layerRule('此刻'),
+  hint: layerRule('临时提示'),
 } as const;
 
 // ──────────────────────────────── 此刻层：段头与字段 ────────────────────────────────
@@ -2299,7 +2324,7 @@ export const LAYER_RULES = {
  * 下面那行说明仍是原话、一个字节没动。旧那句"51 字符"的逐字断言随之作废（见测试）。
  */
 export const NOW_LAYER_BANNER = [
-  layerRule('此刻'),
+  LAYER_RULES.now,
   '（身为本机Agent应当自己领会，但并不与用户、话题、任务直接相关，非必要时也不需要特别与用户提及的信息）',
 ].join('\n');
 
@@ -2317,16 +2342,13 @@ export const NOW_LAYER_BANNER = [
  */
 const NOW_LABEL = {
   clock: '时刻',
-  machine: '本机',
-  usage: '用度',
-  balance: 'DeepSeek API 余额',
   warn: '预警',
   channel: '通道',
   sessions: '会话',
   asks: '在等你答复',
   mention: '点名',
   task: '当前任务',
-  maintenance: '维护窗口',
+  plans: '未完成计划',
   budget: '预算提醒',
   intimacy: '亲密',
   affect: '情绪',
@@ -2340,43 +2362,6 @@ const NOW_LABEL = {
  * ——两份必然漂移，而这份是**拼与拆共用的唯一真源**。
  */
 export const NOW_LAYER_FIELD_LABELS: readonly string[] = Object.values(NOW_LABEL);
-
-/**
- * 此刻层里**每一步都发**的字段（v70 加的显式清单）：逐字段增量（v66）对它们不生效。
- *
- * ## 为什么要有这份清单（P1-01 的病灶）
- *
- * v66 起的增量按"与上一步**逐字节相同** ⇒ 这一次不发"一视同仁，于是同一个 turn 第 2 步起
- * `通道：` / `会话：` / `在等你答复：` 从请求里消失。它们与 `时刻：` / `本机：` 不是一类：
- *
- *   · 此刻层**不是事件**——它每一步现渲染、不进历史。第 1 步那一条根本不在第 2 步的请求里；
- *   · 而**本轮固定块第 2 步起整块摘掉**（v31，`render` 的 ④ 与 `firstStep`），原本也带着
- *     `通道：`（`renderTurnBlock` 的联络那一段）的那一份同样不在了。
- *
- * ⇒ 省掉之后，这几件**跨轮事实**在这一步的上下文里**一个字都没有，历史也补不回来**：
- *   · `在等你答复：` —— 她问出去、还没人答的那件事与"等了多久"（跨轮，只有这一层会说）；
- *   · `会话：` —— 谁在等她、未读多少（`read_channel` 能查到，但那要她先想到去查）；
- *   · `通道：` —— 门后是谁、哪些通道开着（联络方式与告警出口）。
- *
- * 代价如实记（不是省钱的那一侧）：这三样每步重发，实测 **+134 token/步**（6 步一轮合计 +670；
- * 同一份夹具里 `维护窗口：` 那一行省下 −570，两笔相抵净 +104——读数见本文件头 v70 那一篇）。
- * 买的是"她动手期间眼前一直有这几件事实"。
- *
- * ## 为什么写成显式清单，而不是一条能从形状推出来的判据
- *
- * 这是**产品决定**（哪几件"必须看见"），不是"名字里带等字"之类的性质——所以它必须是一份
- * 人写的、带理由的清单。新增字段时：属于"这一步必须看见"的，在这里加一格并写清为什么；
- * 不在清单里的一律照增量走（默认省）。
- *
- * 用例（`test/render.test.ts` 的「此刻层 · 必须看见的字段」那一组）：正面钉"第 2/3 步这些
- * 字段仍在"，反面钉"不在清单里的不变字段照旧不发"（别把这份清单读成"增量作废"）。
- */
-export const NOW_MUST_KEEP_LABELS: readonly string[] = Object.freeze([
-  NOW_LABEL.asks, NOW_LABEL.sessions, NOW_LABEL.channel, NOW_LABEL.intimacy, NOW_LABEL.affect,
-]);
-
-/** {@link NOW_MUST_KEEP_LABELS} 的查表形态（`renderNowLayer` 的判据；清单是唯一真源） */
-const NOW_MUST_KEEP: ReadonlySet<string> = new Set(NOW_MUST_KEEP_LABELS);
 
 /**
  * 「本轮固定块」的段头（B2，2026-10-04）。
@@ -2395,56 +2380,9 @@ const NOW_MUST_KEEP: ReadonlySet<string> = new Set(NOW_MUST_KEEP_LABELS);
  * **2026-10-12 v56**：第一行同样换成统一分割线 `────【本轮固定块】────`（说明那行原样）。
  */
 export const TURN_BLOCK_BANNER = [
-  layerRule('本轮固定块'),
+  LAYER_RULES.turnBlock,
   '（这一轮里不会再变的状态与记忆：装置给的，不是谁在跟你说话；变化要等下一轮）',
 ].join('\n');
-
-/**
- * 本机事实（此刻层 `本机：` 一行的素材）：**全部由调用方算好**。
- *
- * 为什么不在这里读 `os` / `fs`：渲染是纯函数（缓存铁律 1）——它读一次环境值，同一份日志在
- * 不同机器、不同时刻就会渲染出不同字节，重放与诊断立刻失去意义。与 `now` / `timezone` 同一条
- * 纪律：真值在宿主，渲染层只格式化结论。
- *
- * 每一项都可缺省（进程与磁盘是会失败的系统调用）：缺了就少写一项，整组都没有就写"未知"，
- * **绝不抛、绝不写 NaN**。
- */
-export interface MachineFacts {
-  /** 系统平台显示名（宿主从 `os.platform()` / `os.release()` 映射成"Windows 10.0.26200"这种） */
-  platform?: string | null;
-  /** 本进程已运行毫秒（`process.uptime()*1000`）——她据此知道自己重启过没有 */
-  uptimeMs?: number | null;
-  /** 工作根（`<dataDir>/workspace`）：她读写文件、写记忆的落脚点 */
-  workspaceRoot?: string | null;
-  /** 工作根所在卷的剩余空间；读不到就是 null（磁盘读不到时**不许**假设磁盘没事） */
-  disk?: { path: string; freeBytes: number; totalBytes: number } | null;
-}
-
-/**
- * 用度事实（此刻层 `用度：` 一行的素材）：**投影的折叠结论 + 生效上限**，同样由调用方算好。
- *
- * 三件事都是"她要不要收着点"的依据：今日花了多少（还有多少额度）、常驻前缀有没有在命中、
- * 模型侧是不是连着坏（连续失败到上限就会暂停唤醒——她得知道那不是自己坏了）。
- *
- * ⚠️ **`tokensToday` 与 `dailyLimit` 是同一个口径**（2026-10-05 起 = **非缓存 token**：
- * `(input − cacheHit) + output`，唯一一处定义在 `state/fold.ts` 的 `budgetTokensOf`）。
- * 比例 `tokensToday / dailyLimit` 因此是有意义的；两个数**不许**一个换口径一个不换——
- * 那会算出"今天用了 4%"这种自相矛盾的百分比。
- */
-export interface UsageFacts {
-  /** 今日累计 **非缓存** token（投影 `budget.tokensToday`，按 config.timezone 的"今日"切分） */
-  tokensToday: number;
-  /** 生效日上限（含人工加注；`BudgetGuard.limitOf('daily')` 的结论）；null = 不知道，只报用量 */
-  dailyLimit?: number | null;
-  cacheHitTokens: number;
-  cacheMissTokens: number;
-  /** 连续模型失败数（投影 `failStreak`） */
-  failStreak: number;
-  /** 连续失败上限（到它就暂停唤醒）；null = 不知道 */
-  failStreakMax?: number | null;
-}
-
-/** DeepSeek 余额快照（宿主服务只读传入；渲染层不自己请求）。 */
 
 /**
  * 任务卡标题的字符上限。任务卡进 `instructions`（最大公共前缀的一部分），标题过长等于
@@ -2454,11 +2392,12 @@ export interface UsageFacts {
 export const TASK_TITLE_CHARS = 80;
 
 /**
- * 默认最多把几张图片放进上下文。
+ * 单次模型请求里默认最多带几张图片。
  *
- * 图片比文字贵得多：它每轮请求都要重新发一遍（不像工具结果那样读一次就完了），而一张图
- * 的 base64 动辄几百 KB 到几 MB。取 2 是"够用又不失控"的数——她真正要"亲眼看"的通常是
- * 刚收到的那张（表情包、截图），再往前的图有 `vision_read` 的转述与本地文件兜底。
+ * 图片比文字贵得多：v110 起每张图只进入产生它之后的下一次请求（见 `pickImages`），不再每轮
+ * 重发旧图；一次请求里若同时到多张，仍用这个上限兜底。取 2 是"够用又不失控"的数——她真正
+ * 要"亲眼看"的通常是刚收到的那张（表情包、截图），再往前的图有 `vision_read` 的转述与
+ * 本地文件兜底。
  */
 export const IMAGE_INJECT_MAX = 2;
 
@@ -2623,6 +2562,14 @@ export interface PinnedWake {
 }
 
 export interface RenderInput {
+  relationshipScope?: string | null;
+  /**
+   * **不进入本份请求**的用户输入 seq（v98：开轮后到达、还没被认领的消息）。
+   *
+   * 它们留在队列里等下一轮；渲染层把它们从历史里摘掉，保证模型看不到"一半的批次"。
+   * 缺省 = 不冻结（子代理、诊断、渲染单测与旧调用点保持原字节）。
+   */
+  frozenUserWakeSeqs?: readonly number[];
   /** Engine-derived, already receipted string; NEVER read current state during replay. */
   affectLine?: string | null;
   /** Independent private intimacy layer; host gates it to enabled + owner 1:1 only. */
@@ -2671,22 +2618,6 @@ export interface RenderInput {
     assets?: string;
   } | null;
   /**
-   * **维护窗口那条信号**（2026-10-11，此刻层 `维护窗口：` 那一行）。
-   *
-   * 由**宿主**在轮首装配 deps 时算一次（`real-loop` 的 `maintenanceWindowFor` 调
-   * {@link maintenanceWindowOf}，材料是"最后一条 `compaction/decision` 的 historyTokens /
-   * thresholdTokens" + "本机小时" + "投影里的空拍数" + "上一次窗口落在哪一刻"）——
-   * 与 `machine` / `usage` 同一条纪律：渲染层不读时钟、不读事件、不自己记状态。
-   *
-   * **一轮之内逐字节不变**（它是 deps 上的一格，每个 step 原样转手）⇒ 不破坏此刻层之前的
-   * 前缀，也和 v32 的 STATE 提醒同一条路数。
-   *
-   * 缺省 / `null` = 这一轮**不是**维护窗口（或者宿主没算）⇒ 那一行**整行不出现**，
-   * 与引入它之前**逐字节相同**（子代理、重放、诊断、以及绝大多数轮次都是这一支）；
-   * 传进来但 `text` 为空串时同样不出现（空串不是"一条空的窗口"）。
-   */
-  maintenanceWindow?: MaintenanceWindowNote | null;
-  /**
    * `persona/STATE.md` 的**字节数**（v32 的预算提醒素材）。
    *
    * 由调用方量（`Buffer.byteLength(persona.state)`，与 `write_persona` 的字节口径同源）：
@@ -2716,20 +2647,6 @@ export interface RenderInput {
   /** 当前时刻 ISO（调用方给；渲染层不读时钟） */
   now: string;
   timezone: string;
-  /**
-   * 本机事实（此刻层 `本机：`，见 MachineFacts）：宿主一 turn 算一次。
-   *
-   * 缺省（子代理 / 重放 / 诊断场景）= 该行写"未知"。**不读环境值那条铁律管的就是这里**：
-   * 磁盘余量、进程跑了多久都随运行变化，渲染层自己去读就等于把不确定性引进了上下文。
-   */
-  machine?: MachineFacts | null;
-  /** 用度事实（此刻层 `用度：`，见 UsageFacts）：投影 + 生效上限，同样由调用方算。缺省 = "未知" */
-  usage?: UsageFacts | null;
-  /**
-   * DeepSeek 余额事实（此刻层 `余额：`）：只由宿主余额服务传入快照。
-   * 非 DeepSeek 端点或尚未取到时为 null/缺省，整行不出现。
-   */
-  balance?: BalanceFacts | null;
   model: string;
   lane: ModelLane;
   /**
@@ -2782,12 +2699,8 @@ export interface RenderInput {
    */
   turnBlock?: TurnBlockFacts | null;
   /**
-   * 此刻的联络事实（状态层素材，见 self-brief.ts）：启用了哪些通道、告警出口在不在、
-   * 本轮能不能把话发回唤醒来源。null/缺省表示不渲染这一段（重放与诊断场景）。
-   *
-   * **v66 起它也进本轮固定块**（见 `renderTurnBlock`）：那段里"一轮之内不变"的几件
-   * （每扇门后面是谁、告警出口）挪去了固定块，此刻层只留逐 step 会变的那几件。
-   * 素材来源与纪律一个字没变（宿主算好递进来，渲染层不读配置）。
+   * 此刻层的联络事实，由宿主提供通道开关、回投来源和会话清单。
+   * null 或缺省时省略相应字段。
    */
   contact?: ContactFacts | null;
   /**
@@ -3068,12 +2981,24 @@ export function historyAppendCheckOf(
 // ── 主入口 ──
 
 export function render(input: RenderInput): RenderedRequest {
-  const { events, persona, wakeEvent, taskCard, now, timezone } = input;
+  const { persona, wakeEvent, taskCard, now, timezone } = input;
+  // v98：冻结的用户输入**整条**不参与这份请求——历史、图片窗口、窗口改写读数、通道备注
+  // 都按同一份事件集算；否则它们虽不显示，却仍可能占图片名额或影响归因。
+  const frozenUserWake = new Set(input.frozenUserWakeSeqs ?? []);
+  for (const event of input.events) {
+    if (event.type !== 'input/claimed' || event.data.reason !== 'conversation-blocked') continue;
+    for (const seq of event.data.wakeSeqs) frozenUserWake.add(seq);
+  }
+  const events = frozenUserWake.size === 0
+    ? input.events
+    : input.events.filter(event => !frozenUserWake.has(event.seq));
 
   // 遮蔽点：取 coveredUpToSeq 最大的 compaction/summary
   let coveredUpToSeq = 0;
   let latestSummary: string | null = null;
+  let relationshipCycle = 0;
   for (const e of events) {
+    if (e.type === 'compaction/summary') relationshipCycle = Math.max(relationshipCycle, e.seq);
     if (e.type === 'compaction/summary' && e.data.coveredUpToSeq > coveredUpToSeq) {
       coveredUpToSeq = e.data.coveredUpToSeq;
       latestSummary = e.data.summary;
@@ -3167,10 +3092,22 @@ export function render(input: RenderInput): RenderedRequest {
   // （v73：先按上限整组丢，再逐组核对"条目带没带思维链"，缺了补回/补不回整组丢）。
   // v74：`renderEvents` 还负责 ① 组内 canonical 顺序（reasoning → 正文 → function_call）、
   // ② 孤儿正文整条不发、③ 把本轮新输入钉在这一轮开头的位置。
+  // v113：文件化关系本卡按用户设计在**当前上下文窗口内冻结累积**——A 首次说话注入 A 卡，
+  // B 首次说话追加 B 卡；之后切换回 A 时，A/B 卡都留在原位，不再按当前 scope 隐藏/重现。
+  // 旧事件本（无 source 或 source:'legacy'）保留 v103 的 scope 过滤，旧日志回放字节不变。
   const rendered = renderEvents(
-    events, coveredUpToSeq, requeued, images, input.channelRender ?? undefined, channelNotes,
+    events.filter(event => {
+      if (event.type !== 'external/relationship-context') return true;
+      if (event.data.cycle !== relationshipCycle) return false;
+      // 兼容升级现场：v113 之前刚注入、还没带 source 的新文件卡（标题 `【关系本 · …】`）；
+      // 旧事件本的标题是 `【关系本】` / `【关系档案 · …】`，继续走旧 scope 过滤。
+      if (event.data.source === 'file'
+        || (event.data.source === undefined && event.data.text.startsWith('【关系本 · '))) return true;
+      return event.data.scope === input.relationshipScope;
+    }),
+    coveredUpToSeq, requeued, images, input.channelRender ?? undefined, channelNotes,
     input.mentionNotice ?? null, input.warnExempt ?? null, reasoningEcho, pinnedWake,
-    reasoningRegionStartSeq,
+    reasoningRegionStartSeq, input.relationshipScope,
   );
   const enforced = enforceReasoningEchoIntegrity(rendered.items, rendered.groups, rendered.plan);
   // ② 的读数并进同一份 repair：孤儿正文是 `renderEvents` 丢的，其余是 enforce 丢的/补的。
@@ -3248,35 +3185,22 @@ export function render(input: RenderInput): RenderedRequest {
   //    **代价（用户明确接受，不是我们忘了）**：她动手（tool call）期间看不到"当前状态 / 关系档案 /
   //    记忆索引"——那几样只在轮首那一次请求里。取舍归用户；要改回去，把这个条件去掉即可。
   //
-  //    **不在这份代价里的是此刻层那几样**（时刻 / 本机 / 用度 / 预警 / 联络 / 会话 / 在等你答复 /
-  //    点名 / 任务卡）：它们每步都发（见 ⑤）。任务卡尤其重要——待办清单就挂在它身上
-  //    （2026-10-04 起载体是 STATE 的两节，见 persona/todo-state.ts），她动手期间必须看得见。
   const turnBlockStart = items.length;
   const turnBlock = firstStep
-    ? renderTurnBlock(input.turnBlock ?? null, input.memoryIndex ?? null, input.contact ?? null, timezone, now)
+    ? renderTurnBlock(input.turnBlock ?? null, input.memoryIndex ?? null)
     : '';
   if (turnBlock !== '') items.push({ type: 'message', role: 'developer', content: turnBlock });
   const turnBlockSegment = segmentOfItems(items.slice(turnBlockStart));
 
-  // ⑤ 此刻层（尾部，**每步都发**）：时刻、本机、用度、预警、通道、会话、她问出去的事、点名、
-  //    任务卡（带「已 M 步」）。它**不跟着固定块一起摘**——摘掉它，她动手期间就不知道现在几点、
-  //    自己走到第几步、有没有人在等她答复了（v26 那次"她拿 UTC 当本地时间"的教训说明这几行
-  //    她真的在用）；而它只有 ~600 token/步，比固定块小一个数量级。放尾部是为了让前面全部
-  //    成为可命中的前缀——它逐 step 变，前缀断在它这一格是设计内的。
-  //    她的状态与关系档案**不在这里**（B2 起在固定块），记忆索引也不在这里（v30 起在固定块）。
+  // ⑤ 此刻层在请求尾部，逐步更新。适用的字段与上一步完整此刻层逐项比较。
   const nowStart = items.length;
   const nowLayer = renderNowLayer(
     now, timezone,
     input.contact ?? null,
     taskCard, input.asks ?? [],
-    input.machine ?? null, input.usage ?? null,
-    input.balance ?? null,
     input.injection ?? [],
     // 提及那一轮：通知已经在她这一轮的输入里了，此刻层不再重复写「点名：」
     input.mentionNotice ?? null,
-    // 维护窗口（2026-10-11）：宿主轮首算好的那一条（三个窗口 + 一道闸，见 `maintenanceWindowOf`）。
-    // 缺省 = 不是窗口 ⇒ 整行不出现（这条路径给的是 `RenderInput` 的老调用点：子代理、诊断、重放）。
-    input.maintenanceWindow ?? null,
     // STATE 预算提醒（v32）：素材是"她的 STATE 有多少字节"与"预算多少"两个数，
     // 由调用方给（`deriveRequest` 在装配点上量一次）。没量到就整行不出现。
     input.stateBytes ?? null,
@@ -3287,6 +3211,10 @@ export function render(input: RenderInput): RenderedRequest {
     input.previousNowLayer ?? null,
     input.intimacyLine ?? null,
     input.affectLine ?? null,
+    {
+      canReadChannels: input.tools.some(tool => tool.name === 'read_channel'),
+      canReadPlans: input.tools.some(tool => tool.name === 'todo'),
+    },
   );
   // 整层都被省掉（每个字段都与上一步逐字节相同）时**不推这条 item**：不写空壳、不留一行
   // 只有一个段头的 developer 消息（她读到的会是"框架又说了句没用的话"）。
@@ -3299,7 +3227,11 @@ export function render(input: RenderInput): RenderedRequest {
   //    只追加，绝不改动已渲染历史（否则摧毁 KV 前缀）。
   const hintStart = items.length;
   const hint = input.softHint ?? null;
-  if (hint !== null && hint !== '') items.push({ type: 'message', role: 'developer', content: hint });
+  if (hint !== null && hint !== '') {
+    items.push({ type: 'message', role: 'developer', content: `${LAYER_RULES.hint}\n\n${hint}` });
+  }
+  const desktopObservation = images.desktopObservation();
+  if (desktopObservation !== null) items.push(desktopObservation);
   const hintSegment = segmentOfItems(items.slice(hintStart));
 
   const historySegment = segmentOfItems(historyItems);
@@ -3521,9 +3453,6 @@ function renderRelationshipIndex(note: RelationshipNote): string {
 function renderTurnBlock(
   facts: TurnBlockFacts | null,
   memoryIndex: string | null,
-  contact: ContactFacts | null,
-  timezone: string | undefined,
-  now: string,
 ): string {
   const sections: string[] = [];
   // v56：块内三节之间用**同一种无标签横线**（`SECTION_RULE`）分开——用户点名的
@@ -3547,86 +3476,14 @@ function renderTurnBlock(
   // 放在最后：理由见函数头"为什么索引排最后"。
   const index = (memoryIndex ?? '').trim();
   if (index !== '') sections.push(index);
-  // 联络方式里**一轮之内不变的那几件**（v66）：每扇门后面是谁那几行 bullet + 告警出口那一句。
-  // 它们原先逐 step 重发（此刻层那段），而它们一个字都不会在一轮之内变——挪进来之后
-  // 只在第 1 步出现，与状态/关系档案/记忆索引同一个位置、同一条取舍。
-  // 排在最前：先回答"你能联络到哪儿"（她据此决定这一轮做什么），再是"你是谁、能查什么"。
-  if (contact !== null) {
-    const turnParts = renderContactParts(contact, contactOptionsOf(timezone, now));
-    const doors = turnParts.doors.length === 0 ? '' : `\n${turnParts.doors.join('\n')}`;
-    const note = `${turnParts.banner}${turnParts.channels}${doors}${turnParts.exit}`.trim();
-    if (note !== '') sections.unshift(note);
-  }
   if (sections.length === 0) return '';
   // 分割线只插在**节与节之间**（不在段头与第一节之间：那会与段头那条线叠成两根）
   return [TURN_BLOCK_BANNER, sections.join(`\n\n${SECTION_RULE}\n\n`)].join('\n\n');
 }
 
 /**
- * 此刻层（尾部，**逐 step** 变化）：**声明式字段**，一项一行 `标签：值`。
- *
- * 段头（`NOW_LAYER_BANNER`）→ 时刻 → 本机 → 用度\* → 预警\* → 通道 → 会话 → 在等你答复 → 点名
- * → 任务卡 → 维护窗口\* → STATE 预算提醒\*。（\* `用度：` 与 `预警：` 默认不出现：前者只在告警时
- * 出现，后者只在最近 24 小时真被示过警时出现——见 `usageAlert` 与 `renderInjectionNote`；
- * 维护窗口只在三个窗口之一成立、**且**距上次窗口满 6 小时时出现（见 `maintenanceWindowOf`）；
- * 预算提醒只在 `STATE.md` 超出配置的字节预算时出现，见 `stateBudgetReminder`）
- *
- * **B2 起这里只剩真正逐 step 变的东西**：她的状态与关系档案挪去了固定块
- * （`renderTurnBlock`）——它们一轮之内不变，留在这里等于每步重发（实测整份 `STATE.md`
- * 约 3845 token/步）。任务卡留在这里：它带 `已 M 步`，本来就是逐步变的。
- * v32 的 STATE 预算提醒也在这里：那一刻她正在动手，而这一层就是她看得见的那一层
- * （固定块 v31 起第 2 步就摘了）；她改小了 STATE 之后它本来就该消失。
- *
- * **v66 的逐字段增量对它生效（2026-10-17 起）**：这一行带 `预算提醒：` 行首标签，与
- * `维护窗口：` 同形 ⇒ 同一 turn 的第 2 步起它与上一步逐字节相同、**不再发**（一轮的第 1 步
- * 发一次）。在此之前它是裸的一行 `[STATE.md] …`（v32 贴用户给的形状），"行首标签"的比对
- * 认不出它 ⇒ **每步都发**（271 字节 / 60 token × 5.65 次/轮 ≈ ¥2.70/月）。标签是这条增量
- * 生效的**唯一**前提：谁把它删掉，它就退回"每步都发"——用例钉着这一条。
- * ⚠ 它只是"最后一个字段"，所以"第 2 步省掉"成立；第 3 步会再发一次（基线是上一步**发出去的**
- * 那一层），要做到"整轮一次"得改运行期基线口径——代价与边界见 `stateBudgetReminder` 那一篇。
- *
- * 为什么改成字段而不是接着写散文：这几样是**事实**，不是叙述。她（以及事后读日志、读重放的人）
- * 要能一眼扫到"现在几点、磁盘还剩多少、今天花了多少、外面有没有人等她答话"，而不是从几段话里
- * 找。标签因此必须**稳定**（测试按标签断言，不按整句散文）。
- *
- * 为什么全放尾部：它们的每一行都可能每步变（时刻、已运行多久、今日用量、缓存命中率、等待时长、
- * turn/step），放头部等于让整个 input 从第一条就失配（v4 的教训），放尾部则前面全部是可命中的
- * 前缀。**相对时间只允许出现在这一层**（"进程已运行 2 天""已经过去 12 分钟"）——它每步重算，
- * 进了冻结前缀、记忆层或固定块就是每步打掉一次缓存。
- *
- * 值的纪律：`machine` / `usage` / `contact` / `asks` 全部由调用方算好递进来，这里只格式化。
- * 缺省路径一律按"不知道就说不知道"处理（写"未知"或整项省略），不抛、不写 NaN。
- *
- * **逐字段增量（v66；v69 修正基线与切分）**：`previousNowLayer` 给的是**同一 turn 上一步
- * 完整的那一层**（不是"上一步真发出去的那几行"，见 {@link RenderedRequest.nowLayerFull}）。
- * 判据是**逐字节**：
- *   · 某个字段与上一步的那一个**逐字节相同** ⇒ 这一次不发它（`时刻：` 除外，见下）；
- *   · 变了、或上一步没有它 ⇒ 发它（包括"上一次没出现、这一次出现"）；
- *   · 整层每个字段都被省掉 ⇒ `text` 是空串，调用方**连这条 item 都不推**（不写空壳、
- *     不留空段）；但 `full` 照旧给，所以下一步的基线不为空。
- *
- * 为什么基线必须是"上一步完整的那一层"（v69）：用"上一步**真发出去**的那几行"当基线，
- * 被省掉的字段下一步在基线里根本不存在 ⇒ 判据落到"上一步没有它 ⇒ 发它" ⇒ 同一行在整轮里
- * **隔一步重发一次**（实测第 1/3/5 步发）。基线改成完整的那一层之后，"没变"就是整轮没变。
- * 拆的时候只认 {@link NOW_LAYER_FIELD_LABELS} 那 11 个标签、并剥掉值尾随的分隔换行
- * （v66 的通用正则把正文里的 `…：` 当标签、又把分隔符算进前一个字段 ⇒ 那几项**从来没被省过**，
- * 见 `nowFieldsOf` 的注释）。
- *
- * 为什么要做到"逐字段"而不是只挑会话清单与提问小结：那两样是**最常不变**的（她的提问小结
- * 一挂几小时、会话清单在一轮之内几乎不动），"哪些字段不变"本身是**数据**、不是我们能预先
- * 列全的清单；按同一个判据一视同仁，才不会出现"某天多出一个字段、它又在每步重复"那种回归。
- *
- * **`时刻：` 永远发**（唯一一个例外）：它是这一层的锚点——她把"现在几点"当作判断依据用过
- * （v26 那次"拿 UTC 当本地时间"的教训），省掉它就让她数不清这一步离上一步过了多久。
- *
- * **v70 起还有第二组例外：`通道：` / `会话：` / `在等你答复：` 每一步都发**
- * （{@link NOW_MUST_KEEP_LABELS}，理由写在那份清单的注释里：它们被省掉之后**历史补不回来**
- * ——此刻层不是事件，而带同样内容的固定块第 2 步起已摘）。这一组**不受**下面的逐字节判据管；
- * 其余字段照旧"没变就不发"。
- *
- * ⚠ **第一条永远发**：`previousNowLayer` 为 null（本轮第 1 步、重放、子代理、诊断）时
- * 没有参照物 ⇒ 每个字段都发——与引入这一版之前**逐字节相同**。这也是"增量"这个东西的
- * 固有形状：没有基线就没有 diff（那正是固定块 v31 的做法：第 1 步全给，之后才省）。
+ * Keep routing and immediate decisions visible. Compare full field values across steps
+ * before deciding whether to send detail or its compact form.
  */
 function renderNowLayer(
   now: string,
@@ -3634,146 +3491,113 @@ function renderNowLayer(
   contact: ContactFacts | null,
   taskCard: RenderInput['taskCard'],
   asks: readonly OpenAskFacts[],
-  machine: MachineFacts | null,
-  usage: UsageFacts | null,
-  balance: BalanceFacts | null,
   injection: readonly InjectionWarnFacts[],
-  mentionNotice: { messageId: string; text: string } | null,
-  maintenanceWindow: MaintenanceWindowNote | null,
+  mentionNotice: RenderInput['mentionNotice'],
   stateBytes: number | null,
-  stateBudgetBytes: number | null,
+  stateBudgetBytes: number,
   previousNowLayer: string | null,
   intimacyLine: string | null,
   affectLine: string | null,
+  lookup: { canReadChannels: boolean; canReadPlans: boolean },
 ): { text: string; full: string } {
-  /** 一个字段：`label` 是它的稳定标签（比对与诊断用），`text` 是**含前导分隔**的正文 */
-  interface NowField { label: string; text: string }
-  const fields: NowField[] = [];
-  const push = (label: string, text: string): void => {
-    fields.push({ label, text: fields.length === 0 ? text : `\n${text}` });
+  const previous = previousNowLayer === null ? new Map<string, string>() : nowFieldsOf(previousNowLayer);
+  const continuation = previous.size > 0;
+  const full = [NOW_LAYER_BANNER];
+  const sent = [NOW_LAYER_BANNER];
+  const hasChanged = (label: string, text: string): boolean => previous.get(label) !== `\n${text}`;
+  const push = (label: string, text: string, unchanged = '', detail = text): void => {
+    full.push(text);
+    const visible = hasChanged(label, text) ? detail : unchanged;
+    if (visible !== '') sent.push(visible);
   };
-  // ── 字段区：段头 + 每项一行。值本身可以多行（通道那一整段清单、她的提问小结）──────
-  push('banner', NOW_LAYER_BANNER);
-  push(NOW_LABEL.clock, `时刻：${clockLine(now, timezone)}`);
-  // 本机（2026-10-16）：**拿不到真值就整行不写**，不写 `本机：未知`。
-  //
-  // 判据：运行期那条路（`real-loop.machineFacts()` → `agent-loop` 的 `deps.machine`）**总是**
-  // 给全值，所以这一行在她的上下文里原本不该出现"未知"；真正会走到未知的只有"没人接上本机事实"
-  // 的那些装配（子代理、单测、诊断）。而那些场合里，「本机：未知」既不提供事实、又要每次调用
-  // 付费——与 `用度：`（v24 起默认整行不出现，不写"未知"）同一条口径：**不知道就整项省略**。
-  // `machineLine` 仍然对"有事实但某一项读不到"照实写"未知"（磁盘读不到那一项）——那是**部分
-  // 缺省**，与"整项都没有"是两件事，别合并。
-  const machineText = machineLine(machine);
-  if (machineText !== '') push(NOW_LABEL.machine, `本机：${machineText}`);
 
-  // 用度：**默认整行不出现**，只在告警时出现（用户 2026-10-02："这个默认不出现，
-  // 在作为告警信息时出现"）。不写"0%"、不写"未知"——那些都是"出现"，而他要的是"不出现"。
-  const alert = usageAlert(usage);
-  if (alert !== null) push(NOW_LABEL.usage, `用度：⚠ ${alert.parts.join(' · ')}`);
-  const balanceText = formatDeepSeekBalance(balance);
-  if (balanceText !== null) push(NOW_LABEL.balance, balanceText);
+  const clock = `时刻：${clockLine(now, timezone, continuation)}`;
+  push(NOW_LABEL.clock, clock, clock);
 
-  // 预警（v25）：最近 24 小时谁被示过警。**有示警才出现**（没有就整段不出现，不写"0 次"）。
-  // 它在说一件跨多轮的事：那些"想指挥你"的话不只是一次打扰，而是有人在试——她该能看见这件事
-  // 持续存在，而不是靠回忆。语气与消息旁边那句框架提示同源（判断还给她，见 renderInjectionNote）。
-  //
-  // 名字真源（v47）：人那一格走 `contact.personNameOf`（宿主注入的那**一个**判据，与 read_channel
-  // 每行那个"谁"、点名那句是同一个函数）——否则群里那一行会写成裸 QQ 号/openid，而她刚在同一份
-  // 上下文里从消息行读到过那个人的名字（见 v47 那一篇）。
-  const warnText = renderInjectionNote(injection, Date.parse(now), contact?.personNameOf ?? null).trim();
-  if (warnText !== '') push(NOW_LABEL.warn, `预警：\n${warnText}`);
+  const warning = renderInjectionNote(injection, Date.parse(now), contact?.personNameOf ?? null).trim();
+  if (warning !== '') push(NOW_LABEL.warn, `预警：\n${warning}`);
 
   if (contact !== null) {
-    // 通道：这一段里**只留逐 step 会变的那几件**（v66）——门后是谁与告警出口那几句已经进了
-    // 本轮固定块（`renderTurnBlock`），`withTurnParts:false` 把它们摘掉；@ 提示那一句也摘出来
-    // 单独成「点名：」字段（否则同一句话会在这一层出现两次）。
-    const channelText = renderContactNote(contact, {
-      withMention: false, withTurnParts: false, ...contactOptionsOf(timezone, now),
-    }).trim();
-    if (channelText !== '') push(NOW_LABEL.channel, `通道：\n${channelText}`);
-    push(NOW_LABEL.sessions, `会话：${sessionDigest(contact.sessions ?? [])}`);
+    const sid = replyableContactSid(contact.wakeChannel);
+    if (continuation && lookup.canReadChannels) {
+      const routing = sid === null
+        ? '通道：本轮无可回投。外部会话的 sid 用 read_channel 查。'
+        : `通道：本轮可回投 ${sid}。其他会话用 read_channel 查 sid。`;
+      push(NOW_LABEL.channel, routing, routing);
+    } else {
+      const channel = renderContactNote(contact, {
+        withMention: false, withTurnParts: false, ...contactOptionsOf(timezone, now),
+      }).trim();
+      if (channel !== '') {
+        const roster = `通道：\n${channel}`;
+        push(NOW_LABEL.channel, roster, roster);
+      }
+      if (!continuation) push(NOW_LABEL.sessions, `会话：${sessionDigest(contact.sessions ?? [])}`);
+    }
   }
 
-  // 她问出去的事（design §6）：有状态的跨轮事实，放此刻层；"等了多久"用本层的时刻算，
-  // 所以同一份事件 + 同一个 now（replay 取 step/start.ts）渲染出同一串字节。
-  // 标签是字段名，正文照 `renderAskNote` **逐字**给出：那几句（未批准、未拒绝、人可能不在、
-  // 要不要换个方式找人由她定）是 design §6.1 的口径，改一个字就是改设计。
-  const askText = renderAskNote(asks, Date.parse(now)).trim();
-  if (askText !== '') push(NOW_LABEL.asks, `在等你答复：\n${askText}`);
+  if (asks.length > 0) {
+    const short = `在等你答复：${asks.length} 条`;
+    const expired = asks.filter(ask => ask.expiredAt !== null).length;
+    const status = expired === 0 ? `${short}。` : `${short}，${expired} 条超时（未批准、未拒绝）。`;
+    // Waiting time is presentation, not a change to the question or its status.
+    const key = `在等你答复：\n${renderAskNote(asks, null)}`;
+    const detail = hasChanged(NOW_LABEL.asks, key)
+      ? `在等你答复：\n${renderAskNote(asks, Date.parse(now))}`
+      : key;
+    push(NOW_LABEL.asks, key, status, detail);
+  } else if (previous.has(NOW_LABEL.asks)) {
+    sent.push('在等你答复：暂无待答复。');
+  }
 
   if (contact !== null && mentionNotice === null) {
-    // 点名：谁在哪个群里点了她（`renderMentionNote` 的原文，一字不改）。没有 @ 的轮次整项不出现。
-    //
-    // 提及那一轮（`mentionNotice !== null`）整项**不出现**：那句话已经作为本轮输入摆在她面前了
-    // ——被叫的那一次她要先知道"有人在叫我"，同一句通知不在这里再说一遍。
     const mention = (renderMentionNote(contact) ?? '').trim();
     if (mention !== '') push(NOW_LABEL.mention, `点名：${mention}`);
   }
 
-  // 任务卡：`已 M 步` 逐步变，所以它留在这一层（B2 唯一一件"长"的、且确实逐 step 变的东西）。
-  // 它与上面那串字段之间留一个空行：字段表是"一眼扫的事实"，任务卡是"要读的一段"。
-  if (taskCard) {
-    // 本任务相关资产（v34）：**排在未完成计划之前**，与任务标题同属"这一轮要做什么"那一组。
-    // **v45 起这一段是"旧日志重建"用的**：运行期不再给值（`taskCard.assets` 恒为 undefined ⇒
-    // `assetsLine` 恒为空串 ⇒ 那一行不出现）；只有重放/界面预览从 `memory/selected.assets`
-    // 取回**当时那一行**时，才会再渲染一次。渲染层这一处**一个字都没改**——改它就会把历史
-    // 的字节改掉（那正是"逐字节重建"要防的事）。
-    //
-    // 当年为什么在这一层、且在任务卡里：① 它跟着**任务**走——任务完，任务卡消失，这一行自然
-    // 消失（不进历史、不受压缩影响：它每次都由任务卡现渲染）；② 一轮之内它逐字节不变（light
-    // 只在轮首选一次，deps 每步原样转手），所以同一轮后续 step 照旧命中前缀。
-    // 空串 = 整行不出现（不写"暂无"、不写"0 条"）。
+  if (taskCard !== null && taskCard !== undefined) {
+    const title = `当前任务：${taskCard.title}`;
     const assets = (taskCard.assets ?? '').trim();
-    const assetsLine = assets === '' ? '' : `\n${assets}`;
-    const todo = taskCard.todoOpen.length > 0
-      ? `\n未完成计划：\n${taskCard.todoOpen.map(t => `- ${t}`).join('\n')}`
-      : '';
-    push(NOW_LABEL.task, `\n当前任务：${taskCard.title}（turn ${taskCard.turn}，已 ${taskCard.step} 步）${assetsLine}${todo}`);
+    push(NOW_LABEL.task, assets === '' ? title : `${title}\n${assets}`, title);
+
+    const items = taskCard.todoOpen;
+    if (items.length > 0) {
+      const remaining = items[0] === taskCard.title ? items.slice(1) : items;
+      const summary = `未完成计划：共 ${items.length} 项。`;
+      const detail = remaining.length === 0
+        ? summary
+        : `${summary}\n${remaining.map(item => `- ${item}`).join('\n')}`;
+      const compact = remaining.length === 0 ? ''
+        : lookup.canReadPlans ? `${summary}完整清单可用 todo 查询。` : detail;
+      push(NOW_LABEL.plans, detail, compact);
+    } else if (previous.has(NOW_LABEL.plans)) {
+      sent.push('未完成计划：已清空。');
+    }
   }
-  // 维护窗口（2026-10-11）：**排在 STATE 预算提醒之前**——预算提醒是"该动手了"的旧那一类，
-  // 而这一条是"现在适合动手"（两者一起出现时，先读到的该是本轮那句时机提示）。
-  // 整行不出现是默认形态（`maintenanceWindowOf` 为 null）：绝大多数轮次都没有这一行，
-  // 于是"没有窗口的日子"请求字节与引入它之前**逐字节相同**（测试正面钉着这条不变量）。
-  const maintenance = maintenanceWindow?.text.trim() ?? '';
-  if (maintenance !== '') push(NOW_LABEL.maintenance, maintenance);
-  // STATE 预算提醒（v32；措辞与标签 2026-10-17 换成用户的新规）：**排在最后**——它是这张
-  // 字段表里最后一件"框架此刻要她知道的事"，而且放在尾部时，她压回预算内之前的那几行前缀
-  // 一个字节都不受影响。超预算才出现（`stateBytes > stateBudgetBytes`，严格大于；没超就整行
-  // 不出现，不写"正常"、不写百分比）。它是**单行**（不含换行）、**带 `预算提醒：` 行首标签**：
-  // v66 的逐字段增量按标签切分 ⇒ 同一轮第 2 步起不再重发（每步 → 每轮的第 1 步）。
-  // 标签就是这件事的全部开关（边界见 `stateBudgetReminder` 与 `nowFieldsOf` 的注释）。
+
   const reminder = stateBudgetReminder(stateBytes, stateBudgetBytes);
   if (reminder !== null) push(NOW_LABEL.budget, reminder);
-  // Intimacy sits immediately before affect; both stay at the suffix so a change is suffix-local.
-  if (intimacyLine !== null && intimacyLine !== '') push(NOW_LABEL.intimacy, intimacyLine);
-  if (affectLine !== null && affectLine !== '') push(NOW_LABEL.affect, affectLine);
 
-  // **完整的那一层**（v69）：这一步"本来该说什么"的全文——**未经增量裁剪**。它是下一步的
-  // 比对基线（`RenderedRequest.nowLayerFull`）：基线必须是"上一步完整的这一层"，不能是
-  // "上一步真发出去的那几行"——后者会让被省掉的字段在下一步的基线里消失，判据落到
-  // "上一步没有它 ⇒ 发它"，于是同一行隔步重发（v66 的老病，实测第 1/3/5 步发）。
-  const full = fields.map(field => field.text).join('');
+  if (intimacyLine) {
+    const line = intimacyLine.startsWith('发情中｜亲密：')
+      ? intimacyLine.replace(/^发情中｜亲密：/u, '亲密：发情中｜')
+      : intimacyLine;
+    push(NOW_LABEL.intimacy, line, compactNowCue(NOW_LABEL.intimacy, line));
+  }
+  if (affectLine) push(NOW_LABEL.affect, affectLine, compactNowCue(NOW_LABEL.affect, affectLine));
 
-  // ── 增量：与上一步逐字段比对，不变的不发（见函数头"逐字段增量"）──────────────────
-  const kept = fields.filter((field, index) => {
-    if (index === 0) return true; // 段头永远在（下面若整层被省掉就整个返回空串）
-    if (field.label === NOW_LABEL.clock) return true; // 唯一一个"永远发"的字段：它是这一层的锚点
-    // **每一步都必须看见的那几件**（v70）：显式清单 + 理由见 {@link NOW_MUST_KEEP_LABELS}。
-    // 这一行是那份清单唯一的执行点——删掉它，P1-01 就回来了（用例正面钉着第 2/3 步它们仍在）。
-    if (NOW_MUST_KEEP.has(field.label)) return true;
-    const previous = previousNowLayer === null ? null : nowFieldsOf(previousNowLayer).get(field.label);
-    return previous !== field.text;
-  });
-  // 只剩段头 ⇒ 这一步没有任何新事实 ⇒ 整层不发（调用方连 item 都不推）。⚠ 但 `full` 照旧给：
-  // 下一步的基线不能因为"这一次整层没发"就丢掉，否则它下一步会把所有字段重发一遍。
-  if (kept.length <= 1) return { text: '', full };
-  // 一行一项（`\n`）：B2 之前这里就是单换行（状态/关系/任务卡各占一节时才用空行分隔），
-  // 现在长段落都搬走了，剩下的是一张紧凑的字段表。每个字段自带前导分隔，首项（段头）没有。
-  return { text: kept.map(field => field.text).join(''), full };
+  return { text: sent.join('\n'), full: full.join('\n') };
 }
 
-/** 段头两行的原样前缀（借用它判"这一段确实是此刻层"，见 [nowFieldsOf]） */
-const NOW_LAYER_HEAD = `${NOW_LAYER_BANNER}\n`;
+/** Keep the behavioral guidance for the next action, even when the labels are unchanged. */
+function compactNowCue(label: string, line: string): string {
+  const arrow = line.indexOf('→');
+  if (arrow < 0) return line;
+  const cue = line.slice(arrow + 1).trim();
+  if (cue === '') return line;
+  const marker = line.startsWith('亲密：发情中｜') ? '发情中｜' : '';
+  return `${label}：${marker}${cue}`;
+}
 
 /**
  * 把一段此刻层文本拆回 `标签 → 该字段正文`（**只为增量比对用**，不参与任何渲染）。
@@ -3838,7 +3662,7 @@ function contactOptionsOf(timezone: string | undefined, now: string): { timezone
   };
 }
 
-// ──────────────── 维护窗口（2026-10-11）：三个信号 + 一道闸 + 一行字 ────────────────
+// ──────────────── 维护窗口（2026-10-11）：三个触发条件与时间间隔 ────────────────
 //
 // 用户这一场的原话（判据照它落，措辞也照它）：
 //
@@ -3846,12 +3670,7 @@ function contactOptionsOf(timezone: string | undefined, now: string): { timezone
 // >  也很没必要**……**理想的情况是什么呢**。她得知 **compact 即将发生（已达 compact 线的 80%）**、
 // >  **凌晨**、**长时间心跳空拍后**。才去改。**只有需要改、无事可做的时候，才有限地去改一次**。」
 //
-// 这一节只产出一件事：**此刻层那一行信号**（{@link maintenanceWindowOf}）。
-// 常驻那一半（"文档只有你在维护……只在维护窗口或有明确变化时改一次"）在 `self-brief.ts` 的
-// `MAINTENANCE_RULE_TEXT` 里，两半**共用** {@link MAINTENANCE_WINDOW_WORDS} 这份词表
-// ——同步的理由写在那个文件那一块注释里（两处措辞一分岔，她读到的就是两条互不认识的规矩）。
-//
-// **这一节不替她改任何文档**（用户的红线：框架只给信号）。它连"她改没改过"都不看。
+// 供 compaction/decision 留存维护窗口的判定结果。
 
 /**
  * **压缩临近**的阈值：可见历史估算达到压缩线的这个比例就给一次窗口。
@@ -3932,10 +3751,8 @@ export interface MaintenanceSignals {
   lastWindowAtMs: number | null;
 }
 
-/** 一条维护窗口信号：**要说的那句话**（此刻层的正文）与**它是在哪一刻给的**（上面那道闸要的数） */
+/** 维护窗口的结构化判定，供内部观测。 */
 export interface MaintenanceWindowNote {
-  /** 此刻层那一整行（原样进上下文，别处不许再拼一次） */
-  text: string;
   /** 触发它的是哪一条（诊断/留痕用；三个里先到先得，见下） */
   reason: MaintenanceReason;
   /** 这一条作答的时刻（毫秒）：调用方据此更新 {@link MaintenanceSignals.lastWindowAtMs} */
@@ -3950,40 +3767,8 @@ export interface MaintenanceWindowNote {
 }
 
 /**
- * 三个窗口 + 一道闸：**该不该在此刻给她一条维护窗口信号**（纯函数，可单测）。
- *
- * ## 三个窗口（先到先得，同一轮**只出一条**）
- *
- *   ① `compaction-soon` —— 可见历史估算 ≥ 压缩线的 {@link MAINTENANCE_COMPACTION_RATIO}（80%）；
- *   ② `late-night`      —— 本机时间落在 {@link MAINTENANCE_LATE_NIGHT_FROM_HOUR}–
- *      {@link MAINTENANCE_LATE_NIGHT_TO_HOUR}（01:00–06:00）；**每夜最多一次**由那道闸保证；
- *   ③ `heartbeat-idle`  —— 连续空拍 ≥ {@link MAINTENANCE_IDLE_TICKS}（6 拍 ≈ 3 小时没人找）。
- *
- * 为什么这个顺序：压缩临近排第一——它是**唯一有截止线**的那一个（再不动手，那段历史就要被
- * 折成一篇笔记）；凌晨与空拍只是"她正好闲着"。同一轮只出一条是硬口径：三条一起来时写三行
- * 等于把一条许可变成一串催促，而她要的恰好相反（"有限地改一次"）。
- *
- * ## 一道闸（三者共用）
- *
- * `nowMs − lastWindowAtMs < MAINTENANCE_MIN_GAP_HOURS` ⇒ **一个字节都不加**（连"窗口还没到"
- * 这类占位也不写——不写才是这一层的默认形态，见此刻层那一段"默认不出现"的纪律）。
- * 三个窗口共用同一道闸的理由写在那个常量的注释里。
- *
- * ## 阈值以下、闸没过、数缺了：一律 `null`
- *
- * 这一条是**这条改动最要紧的不变量**（测试正面钉着它）：**没有窗口的那些轮次，请求字节与
- * 引入本函数之前逐字节相同**——`render` 只在 `null` 时什么都不往此刻层加。所以：
- *   · `historyTokens` / `thresholdTokens` 缺任何一个，或阈值 ≤ 0 ⇒ 压缩那一条**不判**（不猜）；
- *   · `localHour` 缺 / 非有限 / 越界 ⇒ 凌晨那一条不判（宁可少一条，也不拿 UTC 当本机时间：
- *     v26 那次"她拿 UTC 当本地时间"的教训就是时辰换算错了没人发现）；
- *   · `idleTicks` 缺 / 非有限 / 为负 ⇒ 空拍那一条不判；
- *   · `lastWindowAtMs` 缺（从没给过）**不算拦**——第一次该给就给；
- *     给了但非法（NaN / 负数）按"没给"处理，与 `stateBudgetReminder` 同一条纪律：
- *     渲染层宁可少一行，也不把这一层搞脏。
- *
- * 返回的 `atMs` 取三条命中时刻里的**最小值**（都等于 `nowMs` 时就是它）：它表示"这条许可
- * 最早是什么时候成立的"。取最小而不是取 now，是因为压缩临近那一条会**连着很多拍都成立**——
- * 若拿每一次的 now 去刷新闸，那道闸就永远打不开了（每个 step 都在把它往后推）。
+ * 按压缩临近、凌晨、长时间空拍的顺序判定维护窗口，三个条件共用六小时间隔。
+ * 缺少有效输入时跳过相关条件，结果仅用于内部观测。
  */
 export function maintenanceWindowOf(signals: MaintenanceSignals, nowMs: number): MaintenanceWindowNote | null {
   const at = finiteMs(nowMs);
@@ -4022,7 +3807,6 @@ export function maintenanceWindowOf(signals: MaintenanceSignals, nowMs: number):
   const hit = hits[0]!; // 顺序即优先级：压缩临近 > 凌晨 > 空拍（见上）
   const day = signals.localDay ?? null;
   return {
-    text: maintenanceWindowLine(hit.reason, day),
     reason: hit.reason,
     atMs: Math.min(...hits.map(item => item.fromMs)),
     day: day === null || day === '' ? null : day,
@@ -4096,70 +3880,6 @@ export function lastCompactionReading(
   }
   return found;
 }
-
-/**
- * 「自主时段」那一档的正文（v53，2026-10-12 用户裁决的**逐字草稿**）。
- *
- * 它替换的不是判据，只是**文案**：夜里（凌晨）或长时间空拍命中时，此刻层那一行从
- * 「维护窗口：……现在适合整理你自己的那些文档」换成这一段。判据、阈值、那道 6 小时闸、
- * "同一轮只出一条"**一个字都没动**（`maintenanceWindowOf` 只换 `maintenanceWindowLine`
- * 的返回值），所以这是"同一行两档"，**不是两条信号**。
- *
- * 为什么夜里/空拍那一档要换口径（用户这一场的两条原话）：
- *   · 「夜间空拍**不必太过在意消耗**……只要她认为该做、有必要，那么就去利用手头的资源做」
- *     ⇒ 旧文案把这一档说成"整理你自己的那些文档"（一件事），而她要的是"这一段时间归你"；
- *   · 「**主动联系不设频次**。只取决于模型认为有没有必要」＋「**不要加什么阀门**」
- *     ⇒ 这一段里**不许出现任何配额、频次、时段禁令**，也不写"先存草稿、非紧急不发"
- *     （那等于替她定策略）。"没有新东西就到此为止"那一句留着的理由：它防的是**反刍**，
- *     不是拦她开口。
- * 「压缩临近」那一档**保持原文案**：那一档是唯一有截止线的（再不动手，那段历史就要被折成
- * 一篇笔记），说的本来就是"该动文档了"，不该被换成"这是你自己的时间"。
- *
- * **v70 只加了第一行前面的五个字 `维护窗口：`**（P1-04），正文一个字没动、一行都没重排：
- * 这一档原先**没有行首标签**（开头是 `[自主时段]`），而 `nowFieldsOf` 只认登记过的标签 ⇒
- * 逐字段增量认不出这一项 ⇒ 夜里/空拍档**每一步都重发 ≈115 token**，还把这段正文按在
- * `通道：` / `会话：` 那一段的**值里**（切分口径被污染，前一个字段因此永远比不上旧值）。
- * 标签是"第 2 步起不发"的**唯一开关**（与 `预算提醒：` 同形，见 `stateBudgetReminder`），
- * 所以它必须长在**行首**：`\n维护窗口：[自主时段] ……`。
- * ⚠ 别把这读成 v53 的回退：v53 说的是这一档的**正文**不再讲"去整理你的文档"（那份正文原样
- * 保留在下面，只多了一格字段名）；`维护窗口：` 在这里是**字段标签**，不是那句话的一部分。
- * 不变量的正面锁在 `test/render.test.ts`：「此刻层每一个字段都以行首 `标签：` 开头」。
- */
-const AUTONOMOUS_WINDOW_TEXT = [
-  '维护窗口：[自主时段] 现在没人打扰你，这是你自己的时间。可以考虑做些事，包括但不限于：',
-  '复盘今天（发生了什么事、他今天怎么样、你应过什么）· 想更远的事（你和他要一起做成什么、',
-  '有什么建议值得给他）· 只是想说句话——不必等到有事。',
-  '资源不用省，你觉得该做就做；但要有产出：写进你自己的文件，或者说给他听。',
-  '没有新东西、没有实际进展，就到此为止——不必为了显得忙而继续。',
-].join('\n');
-
-/**
- * 那条信号的正文（**唯一一处措辞**）：一行，说清"现在适合做什么"、以及**不必每轮都做**。
- *
- * **两档**（v53）：压缩临近 ⇒ 照旧是"整理你自己的那些文档"；夜里 / 长时间空拍 ⇒
- * {@link AUTONOMOUS_WINDOW_TEXT}（"这是你自己的时间"）。两档共用**同一行**、同一道 6 小时闸、
- * 同一条"同一轮只出一条"的口径——只有 `reason` 决定说哪一档。
- */
-function maintenanceWindowLine(reason: MaintenanceReason, day: string | null): string {
-  // 夜里（凌晨）与长时间空拍：**这一段时间归她自己**（v53 那一档）。
-  // 判据没动，换的只是这一档说的话——理由见 AUTONOMOUS_WINDOW_TEXT 上面那一段。
-  if (reason !== 'compaction-soon') return AUTONOMOUS_WINDOW_TEXT;
-  // 压缩临近：照旧那一档。理由那一格用中性的词（`当前：…`）：她读到的是"现在正处在哪个窗口"，
-  // 不是"框架在催哪一件事"。日子只在可读时带上（`（2026-10-12）`）——它是观测用的，缺了也不
-  // 影响这句话成不成立。
-  const when = day === null || day === '' ? '' : `（${day}）`;
-  const reasonWord = MAINTENANCE_WINDOW_WORDS.split(' / ')[REASON_INDEX[reason]] ?? reason;
-  return `维护窗口：${reasonWord}${when}`
-    + '——现在适合整理你自己的那些文档（过时的流水账并进事实 / 资产清单增删 / STATE 超预算的清理）；'
-    + '**不必每轮都做**，没有要改的就别动它。';
-}
-
-/** 三个理由在词表里的下标（**唯一一处映射**：`self-brief.ts` 那份词表是顺序契约） */
-const REASON_INDEX: Record<MaintenanceReason, number> = {
-  'compaction-soon': 0,
-  'late-night': 1,
-  'heartbeat-idle': 2,
-};
 
 /** 有限数（`null`/`undefined`/NaN/Infinity 一律算"没给"） */
 function finiteNumber(value: unknown): number | null {
@@ -4272,12 +3992,13 @@ export function stateBudgetReminder(
  * 渲染层绝不抛异常，宁可少给一项也不把这一行搞没。
  * 用 `Intl` 的合法性同 `weekdayOf`：它是 (now, timezone) 的纯函数，输出逐字节可复现。
  */
-function clockLine(now: string, timezone: string): string {
+function clockLine(now: string, timezone: string, compact: boolean): string {
   const week = weekdayOf(now, timezone);
   const local = localClockOf(now, timezone);
   if (local === null) {
     return `${now}（${timezone}${week === null ? '' : `，${week}`}）`;
   }
+  if (compact) return `${local.wall}（${timezone} · ${local.offset}）`;
   const head = `${local.wall}（${week === null ? '' : `${week} · `}${timezone} · ${local.offset}）`;
   return `${head}｜UTC ${now}`;
 }
@@ -4330,162 +4051,6 @@ function weekdayOf(now: string, timezone: string): string | null {
 }
 
 /**
- * `本机：` 的值：系统平台 · 进程已运行多久 · 工作根 · 磁盘剩余。
- *
- * 每一项**独立缺省**：进程信息与磁盘都是会失败的系统调用（卷被卸载、权限不够），缺了就说缺了
- * ——尤其磁盘那一项，读不到时**不许**让这一行看起来像"磁盘没事"（"未知"就是未知）。
- *
- * **整项都没有时返回空串**（2026-10-16）：调用方据此**整行不写**——与 `用度：` 同一条口径。
- * 返回 `'未知'` 的旧形态会让此刻层每步都多一行"本机：未知"：它不提供事实、却要每次调用付费，
- * 与 `machineLine` 内部"某一项读不到就写未知"（那是**部分**缺省，仍要如实说出来）是两件事。
- */
-function machineLine(facts: MachineFacts | null): string {
-  if (facts === null) return '';
-  const parts: string[] = [];
-
-  const platform = (facts.platform ?? '').trim();
-  if (platform !== '') parts.push(platform);
-
-  const uptime = facts.uptimeMs;
-  if (typeof uptime === 'number' && Number.isFinite(uptime) && uptime >= 0) {
-    parts.push(`进程已运行 ${relativeSpan(uptime)}`);
-  }
-
-  const root = (facts.workspaceRoot ?? '').trim();
-  if (root !== '') parts.push(`工作根 ${root}`);
-
-  const disk = facts.disk ?? null;
-  if (disk !== null
-    && Number.isFinite(disk.freeBytes) && Number.isFinite(disk.totalBytes)
-    && disk.totalBytes > 0 && disk.freeBytes >= 0) {
-    const percent = (disk.freeBytes / disk.totalBytes) * 100;
-    parts.push(`磁盘剩余 ${humanBytes(disk.freeBytes)}（可用 ${percent.toFixed(1)}%）`);
-  }
-
-  return parts.length === 0 ? '' : parts.join(' · ');
-}
-
-/**
- * `用度：` 的值：今日**非缓存**用量（+ 占日预算的比例）· 缓存命中率 · 连续失败数。
- *
- * 三个数各有各的用处：**今日非缓存用量**是"还能说多久"（非缓存日额度烧完就拒绝唤醒；
- * 它数的是"真花钱的那部分"，口径唯一一处定义在 `state/fold.ts` 的 `budgetTokensOf`）；
- * **缓存命中率**是
- * 常驻前缀有没有在命中（掉下来意味着每轮都在为整段上下文付全价）；**连续失败数**是模型侧
- * 是不是在坏（到上限就暂停唤醒——她得知晓那不是自己坏了）。
- * 没有样本时写"无样本"而不是 0%（0% 会被读成"缓存全 miss"），不知道上限就只报用量。
- *
- * **为什么把"非缓存"三个字写进这一行（v33）**：口径换了而词没换，同一串数字会被读成
- * "全部 token"（换口径前它确实就是全部 token）——同一个词指向两个数，比不写更糟。
- * 设置页「预算 · 每日 token 上限」那一档的说明、软提示里那句"非缓存额度"，用的是同一个词。
- *
- * **它只在告警时被调用**（见 `usageAlert`）：默认那一行整个不出现。
- */
-function usageLine(facts: UsageFacts | null): string {
-  if (facts === null) return '未知';
-  const parts: string[] = [];
-
-  const limit = Number.isFinite(facts.dailyLimit ?? NaN) && (facts.dailyLimit ?? 0) > 0
-    ? (facts.dailyLimit as number)
-    : null;
-  if (Number.isFinite(facts.tokensToday)) {
-    const tokens = Math.max(0, Math.round(facts.tokensToday));
-    parts.push(limit === null
-      ? `今日非缓存 ${groupDigits(tokens)} tok`
-      : `今日非缓存 ${groupDigits(tokens)} tok（占每日预算 ${groupDigits(limit)} 的 ${((tokens / limit) * 100).toFixed(1)}%）`);
-  }
-
-  const hit = Number.isFinite(facts.cacheHitTokens) ? Math.max(0, facts.cacheHitTokens) : 0;
-  const miss = Number.isFinite(facts.cacheMissTokens) ? Math.max(0, facts.cacheMissTokens) : 0;
-  parts.push(hit + miss > 0 ? `缓存命中 ${((hit / (hit + miss)) * 100).toFixed(1)}%` : '缓存命中 无样本');
-
-  const fails = Number.isFinite(facts.failStreak) ? Math.max(0, Math.round(facts.failStreak)) : 0;
-  const failMax = Number.isFinite(facts.failStreakMax ?? NaN) && (facts.failStreakMax ?? 0) > 0
-    ? (facts.failStreakMax as number)
-    : null;
-  parts.push(failMax === null ? `连续失败 ${fails} 次` : `连续失败 ${fails}/${failMax} 次`);
-
-  return parts.join(' · ');
-}
-
-/**
- * 缓存命中率"异常低"的判据——**与 GUI 建议区同一个口径**（`web/server.ts` 的
- * `CACHE_HIT_LOW` / `CACHE_SAMPLE_MIN` 与 `docs/frontend.md` §建议区"命中率<60% 且调用>20"）。
- *
- * 为什么复用而不是另定一套：同一个指标在两个面上给两个阈值，人（和她）就得自己对齐。
- * 60% 是设计文档里写的"稳态命中率异常下跌"的分界（design.md §4.13）；20 是样本下限——
- * 一两次调用算出来的比例不算数。
- */
-export const CACHE_HIT_LOW = 0.6;
-export const CACHE_SAMPLE_MIN = 20;
-
-/** 缓存命中率是否异常低（样本不足时一律不算——"无样本 ≠ 命中率低"） */
-function cacheHitIsLow(facts: UsageFacts): boolean {
-  const hit = Number.isFinite(facts.cacheHitTokens) ? Math.max(0, facts.cacheHitTokens) : 0;
-  const miss = Number.isFinite(facts.cacheMissTokens) ? Math.max(0, facts.cacheMissTokens) : 0;
-  const calls = hit + miss;
-  if (calls <= CACHE_SAMPLE_MIN) return false;
-  return hit / calls < CACHE_HIT_LOW;
-}
-
-/**
- * `用度：` **什么时候才出现**——用户 2026-10-02 的口径：
- *
- *   > "这个默认不出现，在作为告警信息时出现。"
- *
- * 所以这一行不是"状态栏"，是**告警**。什么算告警由三个条件定义，阈值全部取自项目里**既有**
- * 的那几个数，一个都不新造（口径一致比数字本身更重要）：
- *
- *   ① **日预算用到软阈值**（`tokensToday / dailyLimit ≥ softRatio`）。
- *      `softRatio` 就是预算层真正用的那个刹车比例（`BudgetGuard`，配置默认 0.8、兜底
- *      `DEFAULT_SOFT_RATIO`，且配置非法时退兜底）。取它是因为**越过它就会有一条软提示、
- *      越过上限就拒绝唤醒**——她该在同一拍里知道"快到头了"。这里不写死数字，读配置给的值。
- *      两个数同口径（**非缓存 token**，`state/fold.ts` 的 `budgetTokensOf`）：换口径只换一边
- *      会算出"今天用了 4%"这种自相矛盾的百分比。
- *   ② **连续失败已达上限**（`failStreak ≥ failStreakMax`）。
- *      到上限就进入可恢复暂停（design §4.6 失败刹车）。这里**不在中途报**：第一次失败就报一次
- *      等于把正常的重试也变成告警；到了上限才是她真的动不了的那一刻。
- *      上限缺失（`null`）时不报——不知道阈值就不猜一个。
- *   ③ **缓存命中率异常低**（`cacheHitIsLow`）。
- *      它在说"常驻前缀被频繁改写"，也就是**渲染层出了 bug**（design §4.13：稳态命中率异常
- *      下跌意味着前缀抖动）。这一条与她的动作无关，但会让她每轮多付全价——正是"该有人看一眼"。
- *
- * 其余情况（含 `facts === null`、坏值、以及"一切正常"）返回 null：**整行省略**。
- * 不是写"0%"、不是写"未知"——用户要的是不出现。
- *
- * 为什么告警时仍把三个数一起给出（而不是只给触发的那一个）：那句话是她自己读的，数字摆齐了
- * 她才判断得出"要不要收着点"；只给一个百分比等于替她下了结论。
- * 三条同时成立时按 ①②③ 的顺序都列出来。
- */
-export function usageAlert(facts: UsageFacts | null): { parts: string[] } | null {
-  if (facts === null) return null;
-  const parts: string[] = [];
-
-  // ① 日预算到软阈值
-  const limit = Number.isFinite(facts.dailyLimit ?? NaN) && (facts.dailyLimit ?? 0) > 0
-    ? (facts.dailyLimit as number)
-    : null;
-  const tokens = Number.isFinite(facts.tokensToday) ? Math.max(0, facts.tokensToday) : null;
-  if (limit !== null && tokens !== null && tokens / limit >= DEFAULT_SOFT_RATIO) {
-    parts.push('日预算已到软阈值');
-  }
-
-  // ② 连续失败已达上限
-  const fails = Number.isFinite(facts.failStreak) ? Math.max(0, Math.round(facts.failStreak)) : 0;
-  const failMax = Number.isFinite(facts.failStreakMax ?? NaN) && (facts.failStreakMax ?? 0) > 0
-    ? (facts.failStreakMax as number)
-    : null;
-  if (failMax !== null && fails >= failMax) parts.push('连续失败已达上限');
-
-  // ③ 缓存命中率异常低
-  if (cacheHitIsLow(facts)) parts.push('缓存命中率异常低');
-
-  if (parts.length === 0) return null;
-  parts.push(usageLine(facts));
-  return { parts };
-}
-
-/**
  * `会话：` 的值：几个群聊、几个单聊、多少条没看。
  *
  * 逐条清单在「通道：」那一段里（每条带 sid、最后时刻与话题），这一行只给**一眼可见的总量**：
@@ -4511,27 +4076,6 @@ function sessionDigest(sessions: NonNullable<ContactFacts['sessions']>): string 
 }
 
 /**
- * 相对时长（"已运行 2 天 3 小时"）。
- *
- * 只格式化调用方给的一个数（已运行毫秒），不读时钟——这是"相对时间只在此刻层"那条纪律的落点：
- * 它每轮重算，所以不会进任何冻结前缀。
- */
-function relativeSpan(ms: number): string {
-  const seconds = Math.max(0, Math.round(ms / 1000));
-  if (seconds < 60) return `${seconds} 秒`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes} 分钟`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) {
-    const rest = minutes % 60;
-    return rest === 0 ? `${hours} 小时` : `${hours} 小时 ${rest} 分钟`;
-  }
-  const days = Math.floor(hours / 24);
-  const restHours = hours % 24;
-  return restHours === 0 ? `${days} 天` : `${days} 天 ${restHours} 小时`;
-}
-
-/**
  * 字节量的量级说法（1024 进制）。磁盘余量读的是量级，不必给到字节。
  *
  * 一位小数、整数不带 `.0`（v32）：同一条 STATE 提醒要同时报"16.6 KB"和"预算 8 KB"——
@@ -4552,26 +4096,19 @@ function humanBytes(bytes: number): string {
   return `${digits === 1 && Number(fixed) === Math.round(Number(fixed)) ? fixed.slice(0, -2) : fixed} ${units[unit]}`;
 }
 
-/**
- * 千分位。手写而不是 `toLocaleString`：后者读运行环境的区域设置，同一份输入在不同机器上会
- * 渲染出不同字节——那正是缓存铁律 1 禁止的东西。
- */
-function groupDigits(value: number): string {
-  const rounded = Math.round(value);
-  const sign = rounded < 0 ? '-' : '';
-  return sign + Math.abs(rounded).toString().replace(/\B(?=(\d{3})+(?!\d))/gu, ',');
-}
-
 // ── 事件流渲染 ──
 
 /**
  * 图片注入器：决定"哪些事件的图片进上下文"，并把引用换 data URL。
  *
- * 窗口只认**最近 IMAGE_INJECT_MAX 张**：图片每轮都要重发一遍，留太多等于每轮都在为旧图
- * 付费。它按"从后往前数"算，所以是确定的——同一批事件永远选出同一批图片，缓存前缀稳定。
+ * 图片是**一次性的**：只进入产生它之后的下一次模型请求（`step/start` 之前产生、上一次
+ * `step/start` 之后到达的那批）；下一条 `step/start` 一落，旧图不再进入请求，历史 item
+ * 退回纯文本占位。每次请求仍最多 IMAGE_INJECT_MAX 张。它按"从后往前数"算，所以是确定的——
+ * 同一批事件永远选出同一批图片，缓存前缀稳定。
  */
 interface ImageInjector {
   partsFor(e: AppEvent): InputImagePart[];
+  desktopObservation(): InputItem | null;
 }
 
 /**
@@ -4616,22 +4153,70 @@ function imagesOf(e: AppEvent): RenderImageRef[] {
 /**
  * "最近 `max` 张图"落在**哪些事件**上（**唯一实现**：注入器与 v70 的改写读数都用它）。
  *
- * 从后往前数、数满 `max` 就停 ⇒ 同一批事件永远选出同一批图片（缓存前缀稳定的前提）。
- * 判据（准入 + 可见性 + 遮蔽点）全在 `imagesOf` / `isModelVisible` 里，这里只数名额。
+ * 从后往前数、数满 `max` 就停；桌面截图只留一个当前画面，并在后续操作后失效。
+ * 其余准入、可见性与遮蔽点仍由 `imagesOf` / `isModelVisible` 判断。
  */
-function pickedImageSeqs(events: readonly AppEvent[], coveredUpToSeq: number, max: number): Set<number> {
+function isDesktopImage(event: AppEvent): event is AppEvent & { type: 'image/attached' } {
+  return event.type === 'image/attached' && event.data.key.startsWith('attachments/computer/');
+}
+
+function supersedesDesktopImage(event: AppEvent): event is AppEvent & { type: 'tool/call' } {
+  if (event.type !== 'tool/call') return false;
+  if (event.data.name === 'computer_act') return true;
+  if (event.data.name !== 'computer_read') return false;
+  try {
+    const args = JSON.parse(event.data.arguments) as { what?: unknown; image?: unknown; cursor?: unknown } | null;
+    return args?.what === 'look' && args.image === false && !args.cursor;
+  } catch {
+    return false;
+  }
+}
+
+export function pickedImageSeqs(events: readonly AppEvent[], coveredUpToSeq: number, max: number): Set<number> {
+  return pickImages(events, coveredUpToSeq, max).picked;
+}
+
+function pickImages(events: readonly AppEvent[], coveredUpToSeq: number, max: number) {
   const picked = new Set<number>();
-  if (max <= 0) return picked;
+  let desktopImage: (AppEvent & { type: 'image/attached' }) | null = null;
   let count = 0;
+  let desktopInvalidated = false;
+  let desktopBoundaryChecked = false;
+  let lastDesktopResult: { seq: number; callId: string } | null = null;
+  // v110：图片只留到"产生它的那一步"的下一次请求。当前请求是在本步 step/start 写入**之前**
+  // 渲染的，所以事件流里最新那条 step/start = 上一步；只选 seq 大于它的图片（即上一步开始后
+  // 新到/新产生的图）。下一步一写 step/start，这批图就自然退出请求，历史里只剩文字占位。
+  let lastStepStartSeq = 0;
+  for (const event of events) {
+    if (event.type === 'step/start' && event.seq > lastStepStartSeq) lastStepStartSeq = event.seq;
+  }
   for (let index = events.length - 1; index >= 0 && count < max; index -= 1) {
     const e = events[index]!;
-    if (e.seq <= coveredUpToSeq || !isModelVisible(e)) continue;
+    if (e.seq <= coveredUpToSeq || e.seq <= lastStepStartSeq) continue;
+    if (e.type === 'turn/end') desktopInvalidated = true;
+    if (!isModelVisible(e)) continue;
+    if (!desktopInvalidated && supersedesDesktopImage(e)) desktopInvalidated = true;
     const refs = imagesOf(e);
     if (refs.length === 0) continue;
+    // Desktop state is superseded by the next computer snapshot. Keep one current
+    // desktop image while preserving the normal quota for other user attachments.
+    const desktop = isDesktopImage(e);
+    if (desktop && (desktopImage !== null || desktopInvalidated)) continue;
+    if (desktop && !desktopBoundaryChecked) {
+      desktopBoundaryChecked = true;
+      const calls = new Set<number>();
+      for (const event of events) {
+        if (supersedesDesktopImage(event)) calls.add(event.seq);
+        if (event.type === 'tool/result' && calls.has(event.data.callSeq)) lastDesktopResult = { seq: event.seq, callId: event.data.callId };
+      }
+    }
+    if (desktop && lastDesktopResult && lastDesktopResult.seq > e.seq
+      && (e.type !== 'image/attached' || e.data.callId !== lastDesktopResult.callId)) continue;
+    if (desktop) desktopImage = e;
     picked.add(e.seq);
     count += refs.length;
   }
-  return picked;
+  return { picked, desktopImage };
 }
 
 function makeImageInjector(
@@ -4640,22 +4225,34 @@ function makeImageInjector(
   input: RenderInput,
 ): ImageInjector {
   const load = input.loadImage ?? null;
-  const max = input.maxContextImages ?? IMAGE_INJECT_MAX;
-  // 没有 loader ⇒ 一张都不进（名额集合不去算：算了也没人用它）
-  const picked = load === null ? new Set<number>() : pickedImageSeqs(events, coveredUpToSeq, max);
+  const { picked, desktopImage } = pickImages(
+    events, coveredUpToSeq, load === null ? 0 : (input.maxContextImages ?? IMAGE_INJECT_MAX),
+  );
+
+  function loadParts(e: AppEvent): InputImagePart[] {
+    if (load === null || !picked.has(e.seq)) return [];
+    const parts: InputImagePart[] = [];
+    for (const ref of imagesOf(e)) {
+      const chosen = load(ref);
+      if (chosen !== null && chosen !== undefined && typeof chosen.dataUrl === 'string' && chosen.dataUrl !== '') {
+        parts.push({ type: 'input_image', image_url: chosen.dataUrl });
+      }
+    }
+    return parts;
+  }
+
   return {
     partsFor(e) {
-      if (load === null || !picked.has(e.seq)) return [];
-      const parts: InputImagePart[] = [];
-      for (const ref of imagesOf(e)) {
-        const chosen = load(ref);
-        // loader 是最后一米：它给不出"白名单型别 + 与之逐字一致的 data URL"就不进。
-        // 这里不再自己拼 URL（过去正是这里让 `data:${ref.mime};base64,…` 跑进了请求体）。
-        if (chosen !== null && chosen !== undefined && typeof chosen.dataUrl === 'string' && chosen.dataUrl !== '') {
-          parts.push({ type: 'input_image', image_url: chosen.dataUrl });
-        }
-      }
-      return parts;
+      return isDesktopImage(e) ? [] : loadParts(e);
+    },
+    desktopObservation() {
+      if (desktopImage === null) return null;
+      const parts = loadParts(desktopImage);
+      if (parts.length === 0) return null;
+      return { type: 'message', role: 'user', content: [
+        { type: 'input_text', text: '[当前桌面截图 · 工具观察]' },
+        ...parts,
+      ] };
     },
   };
 }
@@ -4692,7 +4289,7 @@ function makeImageInjector(
  *
  *   · 官方"模型细节"：deepseek-flash 的**上下文长度 1M token**（输出最长 384K）⇒ 全量回传在容量上
  *     完全放得下，上限只用来兜"跑飞了"的那种历史；
- *   · 真正的边界是**压缩线**：`persona.compactionThresholdTokens = 200_000`（估算器读数），估算器
+ *   · 当时用的**压缩线**为 200,000（估算器读数），估算器
  *     约 **1.5 字/token** ⇒ 同一把尺下"一整段可见历史"≈ **300,000 字符**。思维链这一段的上限就
  *     对齐到同一把尺：它最多占满压缩线给历史的整份预算；再多就该由压缩（遮蔽点）去处理，
  *     不该在渲染层偷偷截掉某一条的思维链；
@@ -5209,10 +4806,13 @@ function windowRewritesOf(
   for (const entry of reasoningEchoOf(previousEvents, coveredUpToSeq, reasoningEcho, previousRegion)) {
     if (!echoedNow.has(entry.seq)) items.push({ kind: 'reasoning', seq: entry.seq, chars: entry.text.length });
   }
-  // ② 图片：上一步带图、这一步退回纯文本的那些事件
+  // ② 历史图片：桌面像素放在请求尾部，移除时没有改写历史。
   const pickedNow = pickedImageSeqs(currentEvents, coveredUpToSeq, imageMax);
-  for (const seq of pickedImageSeqs(previousEvents, coveredUpToSeq, imageMax)) {
-    if (!pickedNow.has(seq)) items.push({ kind: 'image', seq, chars: 0 });
+  const previousImages = pickImages(previousEvents, coveredUpToSeq, imageMax);
+  for (const seq of previousImages.picked) {
+    if (seq !== previousImages.desktopImage?.seq && !pickedNow.has(seq)) {
+      items.push({ kind: 'image', seq, chars: 0 });
+    }
   }
   items.sort((a, b) => a.seq - b.seq);
   return { items, unknown: false };
@@ -5719,6 +5319,7 @@ function renderEvents(
   pinnedWake: PinnedWake | null,
   /** 区边界（2026-10-21，见 {@link reasoningRegionStartOf}）：只在 `outOfRegion:'omit'` 时起作用 */
   reasoningRegionStartSeq: number,
+  relationshipScope: string | null | undefined,
 ): {
   items: InputItem[];
   groups: AssistantGroup[];
@@ -5812,9 +5413,20 @@ function renderEvents(
     return group;
   };
   // 先收集 model 可见、未被遮蔽的事件
-  const visible = events.filter(e =>
+  const visible = orderToolBatchEvents(events.filter(e =>
     e.seq > coveredUpToSeq && isModelVisible(e),
-  );
+  ));
+  // 兼容旧日志：已删除的 relationship_edit 仍可能出现在历史里；其参数/回执含协议正文，
+  // 继续按当时那一拍的 relationshipScope 遮蔽（只在范围不符时遮；没有 scope 也遮）。
+  const relationshipScopes = new Map<string, string>();
+  if (relationshipScope != null && visible.some(e => (e.type === 'tool/call' || e.type === 'tool/skipped')
+    && e.data.name === 'relationship_edit')) {
+    for (const e of events) {
+      if (e.type === 'step/start' && e.data.relationshipScope != null) {
+        relationshipScopes.set(`${e.data.turn}:${e.data.step}`, e.data.relationshipScope);
+      }
+    }
+  }
   // 这次要回传的思维链（唯一判据在 `reasoningEchoPlan`）：seq → 正文（v73 起恒为原文，不截断）
   const plan = reasoningEchoPlan(events, coveredUpToSeq, reasoningEcho, reasoningRegionStartSeq);
   const echoes = new Map(plan.kept.map(entry => [entry.seq, entry.text] as const));
@@ -5856,7 +5468,62 @@ function renderEvents(
   const contextFor = (e: AppEvent): RenderChannelContext | undefined =>
     pinnedWake !== null && e.seq === pinnedWake.event.seq ? wakeChannelContext : undefined;
 
-  const wakeItemOf = (e: AppEvent, requeuedForMark: ReadonlySet<number>): InputItem => {
+  /**
+   * **同一 `input/claimed` 批次 = 一段话**（v98）。
+   *
+   * 一个 turn 只吃开轮那一批输入；批次里的连续同会话消息在模型眼里必须是一条 user utterance，
+   * 不能渲染成 N 个独立回合（turn 7900 / 8108 的现场：模型逐条答）。分组只认日志里已有的
+   * `input/claimed`（开轮时写、已持久化），因此重放稳定，不需要新事件。
+   *
+   * 只合并**在 visible 里连续**的同会话成员：中间隔着 assistant / tool / 别的会话的批次不合并，
+   * 避免把两段真实的对话缝成一段。
+   */
+  const batchMembers = new Map<number, AppEvent[]>();
+  {
+    const bySeq = new Map(visible.map(e => [e.seq, e] as const));
+    // 钉住的那条被调用方从事件流里摘掉了；批次分组必须把它算进来，否则“批首 + 后续”永远合不上。
+    if (pinnedWake !== null) bySeq.set(pinnedWake.event.seq, pinnedWake.event);
+    const visibleIndex = new Map(visible.map((e, i) => [e.seq, i] as const));
+    const contiguous = (list: readonly AppEvent[]): boolean => {
+      const indices = list
+        .map(event => visibleIndex.get(event.seq))
+        .filter((index): index is number => index !== undefined);
+      if (indices.length !== list.length || indices.length === 0) return false;
+      indices.sort((a, b) => a - b);
+      return indices[indices.length - 1]! - indices[0]! + 1 === list.length;
+    };
+    for (const claimed of events) {
+      if (claimed.type !== 'input/claimed' || claimed.data.wakeSeqs.length < 2) continue;
+      const byPersonSession = new Map<string, AppEvent[]>();
+      for (const seq of claimed.data.wakeSeqs) {
+        const event = bySeq.get(seq);
+        if (event === undefined) continue;
+        // 群聊里同一个 session 会有不同的人：只把**同一个人**的连续消息并成一段。
+        const key = userInputSender(event);
+        if (key === null) continue;
+        const list = byPersonSession.get(key) ?? [];
+        list.push(event);
+        byPersonSession.set(key, list);
+      }
+      for (const list of byPersonSession.values()) {
+        if (list.length < 2) continue;
+        list.sort((a, b) => a.seq - b.seq);
+        const pinnedInList = pinnedWake !== null && list.some(event => event.seq === pinnedWake.event.seq);
+        // 钉住的那条不在 visible 里：只合并开轮前就到齐的成员（seq < turn/start），
+        // 后到的成员留给它们自己的事件位置，不把它拖到本轮钉住处。
+        const group = pinnedInList
+          ? list.filter(event => event.seq === pinnedWake!.event.seq || event.seq < pinnedWake!.beforeSeq)
+          : list;
+        if (group.length < 2) continue;
+        const rest = group.filter(event => pinnedWake === null || event.seq !== pinnedWake.event.seq);
+        if (rest.length === 0) continue;
+        if (!contiguous(rest)) continue;
+        for (const event of group) batchMembers.set(event.seq, group);
+      }
+    }
+  }
+
+  const wakeTextOf = (e: AppEvent, requeuedForMark: ReadonlySet<number>): { text: string; parts: InputImagePart[] } => {
     const note = channelNotes.get(messageIdOf(e));
     // 群里"有人提到了你"那一条：**换成框架通知**（她要知道的是"有人在那边叫你"，
     // 正文自己去 read_channel 取——用户的设计，见 RenderInput.mentionNotice）。
@@ -5866,15 +5533,47 @@ function renderEvents(
       && e.type === 'wake/channel'
       && messageIdOf(e) === mentionNotice.messageId
       && (note ?? '') === '';
-    const wakeText = useNotice
+    const text = useNotice
       ? mentionNotice.text
       : renderWake(e, timerPayloadsOf(events), requeuedForMark, contextFor(e), note, warnExempt);
     const parts = useNotice ? [] : images.partsFor(e);
-    return {
-      type: 'message', role: 'user',
-      content: parts.length === 0 ? wakeText : [{ type: 'input_text', text: wakeText }, ...parts],
-    };
+    return { text, parts };
   };
+
+  const wakeItemOf = (e: AppEvent, requeuedForMark: ReadonlySet<number>): InputItem => {
+    const group = batchMembers.get(e.seq);
+    if (group === undefined) {
+      const { text, parts } = wakeTextOf(e, requeuedForMark);
+      return {
+        type: 'message', role: 'user',
+        content: parts.length === 0 ? text : [{ type: 'input_text', text }, ...parts],
+      };
+    }
+    return burstItemOf(group, requeuedForMark);
+  };
+
+  /** 一个批次的合并 item；按批首 seq 缓存，同批的每条 wake 都指向它。 */
+  const burstItems = new Map<number, InputItem>();
+  function burstItemOf(group: readonly AppEvent[], requeuedForMark: ReadonlySet<number>): InputItem {
+    const key = group[0]!.seq;
+    const cached = burstItems.get(key);
+    if (cached !== undefined) return cached;
+    const blocks: string[] = [];
+    const parts: InputImagePart[] = [];
+    for (const event of group) {
+      const rendered = wakeTextOf(event, requeuedForMark);
+      blocks.push(rendered.text);
+      parts.push(...rendered.parts);
+    }
+    const header = `（同一会话连发 ${group.length} 条，按时间顺序；后一条可能是在补充或纠正前一条）`;
+    const text = `${header}\n\n${blocks.join('\n\n')}`;
+    const item: InputItem = {
+      type: 'message', role: 'user',
+      content: parts.length === 0 ? text : [{ type: 'input_text', text }, ...parts],
+    };
+    burstItems.set(key, item);
+    return item;
+  }
 
   /**
    * **本轮新输入钉在这里**（v74 的③）：插在第一条 `seq ≥ beforeSeq`（= 这一轮的 `turn/start`）
@@ -5887,10 +5586,13 @@ function renderEvents(
    */
   let wakeItem: InputItem | null = null;
   let wakeEmitted = false;
+  const emittedBurst = new Set<number>();
   const emitPinnedWake = (): void => {
     if (pinnedWake === null || wakeEmitted) return;
     wakeEmitted = true;
     close();
+    const group = batchMembers.get(pinnedWake.event.seq);
+    if (group !== undefined) for (const event of group) emittedBurst.add(event.seq);
     const item = wakeItemOf(pinnedWake.event, wakeRequeued);
     out.push(item);
     wakeItem = item;
@@ -5900,7 +5602,18 @@ function renderEvents(
     if (pinnedWake !== null && !wakeEmitted && e.seq >= pinnedWake.beforeSeq) emitPinnedWake();
     // 钉住的那条被调用方从事件流里摘掉了；万一没摘（老调用点），别渲染第二遍。
     if (pinnedWake !== null && e.seq === pinnedWake.event.seq) continue;
+    // 含钉住那条的批次整组等 `emitPinnedWake` 在钉住处一次发出；否则会在历史里先发一遍、
+    // 到了 beforeSeq 又发一遍（同一个 item 出现两次）。
+    const pendingGroup = batchMembers.get(e.seq);
+    if (pendingGroup !== undefined && pinnedWake !== null
+      && pendingGroup.some(event => event.seq === pinnedWake.event.seq)) continue;
+    // 同一批次的后续成员已经并进第一条；不要重复成第二条 user。
+    if (emittedBurst.has(e.seq)) continue;
     switch (e.type) {
+      case 'external/relationship-context':
+        close();
+        push({ type: 'message', role: 'developer', content: e.data.text }, null);
+        break;
       case 'message/user':
         close();
         push({ type: 'message', role: 'user', content: e.data.text }, null);
@@ -5948,14 +5661,16 @@ function renderEvents(
         if (text !== undefined) push({ type: 'reasoning', content: [{ type: 'reasoning_text', text }] }, group);
         break;
       }
-      case 'tool/call': {
+      case 'tool/call': case 'tool/skipped': {
         // v77：`openedByCall = true` 只在这一支兜底开组时可能发生（观测，不抛）
         const group = current ?? openGroup(null, true);
         // 正文在 function_call **之前**（canonical 顺序）；没有配对 reasoning 的那一组，正文在这里被丢。
         flushMessage(group);
+        const hideRelationship = e.data.name === 'relationship_edit' && (relationshipScope == null
+          || relationshipScopes.get(`${e.data.turn}:${e.data.step}`) !== relationshipScope);
         push({
           type: 'function_call',
-          call_id: e.data.callId, name: e.data.name, arguments: e.data.arguments,
+          call_id: e.data.callId, name: e.data.name, arguments: hideRelationship ? '{}' : e.data.arguments,
         }, group);
         const result = resultByCallId.get(e.data.callId);
         // **配对完整性是硬要求**（见文件头第 4 条）：只有 `function_call` 而没有
@@ -5971,7 +5686,8 @@ function renderEvents(
         // `fc1, out1, fc2, out2`，把区段里的 assistant 段切断（现场 turn 3174.2 / 3049.2）。
         (group.pendingOutputs ??= []).push({
           type: 'function_call_output', call_id: e.data.callId,
-          output: result ? renderToolOutput(result) : MISSING_TOOL_OUTPUT,
+          output: hideRelationship ? '关系本编辑记录（限对应会话）'
+            : e.type === 'tool/skipped' ? e.data.content : (result ? renderToolOutput(result) : MISSING_TOOL_OUTPUT),
         });
         break;
       }
@@ -5987,6 +5703,11 @@ function renderEvents(
           type: 'message', role: 'developer',
           content: `[工具清单变更] 新增：${e.data.added.join('、') || '无'}；移除：${e.data.removed.join('、') || '无'}`,
         }, null);
+        break;
+      case 'notice/visible':
+        // 余额不足类紧急通知的外部投递回显：只在下一轮作为系统通知出现，不唤醒她。
+        close();
+        push({ type: 'message', role: 'developer', content: `[系统通知] ${e.data.text}` }, null);
         break;
       case 'policy/denied':
         close();
@@ -6055,6 +5776,8 @@ function renderEvents(
       case 'wake/subagent': {
         close();
         // 历史里的唤醒：重投标记一律不带（v49 的判据：历史 item 的字节永不被后来的 requeue 改写）。
+        const group = batchMembers.get(e.seq);
+        if (group !== undefined) for (const event of group) emittedBurst.add(event.seq);
         push(wakeItemOf(e, NO_REQUEUED), null);
         break;
       }
@@ -6093,9 +5816,9 @@ function renderEvents(
 export function blobPointerText(ref: { blobId: string; bytes: number }): string {
   // v64：`read_blob` 删了 ⇒ 指针里必须给出**可读的路径 + 现成的读法**（`safe_read`）。
   // 原来那句指着一个不存在的工具（"用 read_blob 取（offset/limit 可翻页）"），她拿到指针也用不上；
-  // 而 `data/blobs/<sha256>` 就在仓库根之内、不在只读区 ⇒ `safe_read` 直接读得回来（我核过）。
+  // `blobs/` 由所有路径工具映射到生效数据目录，不假设工作根等于安装目录。
   // 去掉"可翻页"是对的：`safe_read` 是**行号**分页，`read_blob` 那种字节分页已经没有了。
-  return `[完整结果 ${ref.bytes} 字节，不在本次对话里：data/blobs/${ref.blobId}`
+  return `[完整结果 ${ref.bytes} 字节，不在本次对话里：blobs/${ref.blobId}`
     + '；要原文用 safe_read 读这个路径]';
 }
 
@@ -6219,7 +5942,7 @@ function renderAttachments(
         ? (a.fileId === undefined ? '' : `（file_id: ${a.fileId}）`)
         : isImageAttachment(a)
           ? '（临时地址，想看就现在下载）'
-          : '（临时地址；要内容就立即用 http_download 存到 workspace/downloads/ 再读）';
+          : '（临时地址；要内容就立即用 http_download 存到 downloads/ 再读）';
       const line = a.url === undefined ? `${head}${hint}` : `${head} ${a.url}${hint}`;
       // 语音的**平台转写**（官方 asr_refer_text，2026-10-03 接上）：她"听不听得见"是另一回事，
       // 但别人说了什么字平台已经给了——摆在同一行下面让她读得到。**标出来源**：那是平台的转写，
@@ -6333,9 +6056,12 @@ export function renderExternalEvent(
       ? data.attachments
       : (data.attachments ?? []).filter((attachment) => attachment !== face.image),
   );
-  const body = `${head}\n${clipWithNote(face?.text ?? data.text, EXTERNAL_TEXT_MAX_CHARS)}${attach ? `\n${attach}` : ''}\n${EXTERNAL_EVENT_CLOSE}`;
-  // 整块兜底：正文以外的部分（超长群名、附件清单）也可能把一块撑大
-  const block = clipWithNote(body, EXTERNAL_BLOCK_MAX_CHARS);
+  const body = `${clipWithNote(face?.text ?? data.text, EXTERNAL_TEXT_MAX_CHARS)}${attach ? `\n${attach}` : ''}`;
+  // 群名和附件也占预算。截断时保留框头的右括号和独立的结束标签。
+  const close = `\n${EXTERNAL_EVENT_CLOSE}`;
+  const maxHeadChars = EXTERNAL_BLOCK_MAX_CHARS - close.length - 1;
+  const boundedHead = head.length <= maxHeadChars ? head : `${head.slice(0, maxHeadChars - 2)}…]`;
+  const block = `${boundedHead}\n${clipWithNote(body, maxHeadChars - boundedHead.length)}${close}`;
   // 预警放在 `[/external_event]` **之后**（与用户给的接线口径一致）：框里是"别人说的话"，
   // 框外这句是框架说的话——两者的归属必须一眼分得开，否则预警自己就成了框里的一段外部内容。
   //
@@ -6564,7 +6290,7 @@ export function renderWake(
       const severity = e.data.severity === undefined ? '' : ` severity=${e.data.severity}`;
       const title = e.data.title === undefined ? '' : `${e.data.title}\n`;
       const text = e.data.message ?? e.data.body;
-      return `[external_event source=${source}${severity} path=${e.data.path}]\n${title}${text}\n[/external_event]`;
+      return `${EXTERNAL_EVENT_OPEN} source=${source}${severity} path=${e.data.path}]\n${title}${text}\n${EXTERNAL_EVENT_CLOSE}`;
     }
     case 'wake/file':
       return `[文件变化] ${e.data.kind}：${e.data.path}`;

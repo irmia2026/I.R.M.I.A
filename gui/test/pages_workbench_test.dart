@@ -203,43 +203,10 @@ void main() {
     'disabledCount': 0,
   };
 
-  /// 两个通道各一个会话：联系人卡必须**按通道**过滤（用户 ⑤ 指出 OneBot 页曾在列官 Bot 的联系人）
-  final sessions = <String, dynamic>{
-    'sessions': [
-      {
-        'sid': 'qq:c2c:OPENID-A',
-        'channel': 'qq-official',
-        'chatType': 'c2c',
-        'chatId': 'OPENID-A',
-        'person': 'OPENID-A',
-        'name': '用户',
-        'lastSeenAt': '2026-10-01T10:35:42.000Z',
-        'lastText': '在吗',
-        'messages': 3,
-        'unread': 0,
-        'readUpToSeq': 3,
-      },
-      {
-        'sid': 'onebot:group-at:90001',
-        'channel': 'onebot',
-        'chatType': 'group-at',
-        'chatId': '90001',
-        'person': '10001',
-        'name': null,
-        'lastSeenAt': '2026-10-01T09:00:00.000Z',
-        'lastText': '早',
-        'messages': 2,
-        'unread': 0,
-        'readUpToSeq': 2,
-      },
-    ],
-  };
-
   /// 渠道页与扩展页都只读 API：这份路由表覆盖它们会请求的端点
   Map<String, dynamic> routes() => {
     '/api/config': config,
     '/api/events': events,
-    '/api/sessions': sessions,
     '/api/keys': {
       'qqAppId': {'configured': false, 'mask': null},
       'qqClientSecret': {'configured': true, 'mask': 'DG5g…7x9Q'},
@@ -359,43 +326,26 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('渠道页：联系人表**只列本通道的会话**（两台手机互相独立），但摆在看得见的位置', (tester) async {
-    // 用户 2026-10-02："我在GUI里没看见联系人表？"（原来埋在通道详情里）→ 提到配置卡之后这一层；
-    // 随后又纠正："官bot和onebot相当于两个手机，互相独立，不需要往来"→ 卡片仍然只列**本通道**的会话。
+  testWidgets('渠道页：联系人卡已移除，群聊卡（群场景）仍在；告警那一项不摆群卡', (tester) async {
+    // 2026-12-14：用户要求「会话联系人」卡由新的统一管理页替代——会话行、可编辑的会话名、
+    // 单聊预警从本页移走；群成员 / 成员预警豁免 / 群聊场景仍留在消息适配器页。
     await pumpPage(tester, (state) => ChannelsPage(state: state));
 
-    expect(find.text('会话联系人'), findsOneWidget, reason: '看得见（不再要逐个通道翻）');
-    expect(
-      find.text('qq:c2c:OPENID-A'),
-      findsOneWidget,
-      reason: '官 Bot 那条在自己那一页',
-    );
-    expect(
-      find.text('onebot:group-at:90001'),
-      findsNothing,
-      reason: 'OneBot 的会话不许出现在官 Bot 这一页：两台手机互相独立',
-    );
+    expect(find.text('会话联系人'), findsNothing, reason: '会话改名与单聊预警已迁到统一管理页');
+    expect(find.text('这是谁（留空 = 不署名）'), findsNothing, reason: '会话行与那格会话名一起移走');
+    expect(find.text('群聊场景'), findsOneWidget, reason: '群聊卡还在（群成员与群场景）');
+    expect(find.text('软提醒：讲清风险，判断留给她'), findsOneWidget, reason: '群场景默认软提醒');
 
-    await tester.tap(find.text('OneBot 11'));
+    // Webhook 那条是告警出口 + 文件监听，根本不会有群：不摆这张卡
+    await tester.tap(find.text('事件与告警'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(
-      find.text('onebot:group-at:90001'),
-      findsOneWidget,
-      reason: '切过来才看得到它自己的',
-    );
-    expect(find.text('qq:c2c:OPENID-A'), findsNothing, reason: '反过来也一样');
+    expect(find.text('群聊场景'), findsNothing);
     expect(
       find.textContaining('还没有通道活动'),
       findsOneWidget,
       reason: '空态是卡内一行灰字，不再是一块占半张卡的 StateBlock（用户 ⑤）',
     );
-
-    // Webhook 那条是告警出口 + 文件监听，根本不会有会话：不摆这张卡
-    await tester.tap(find.text('事件与告警'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('会话联系人'), findsNothing);
   });
 
   testWidgets('渠道页：行尾「配置」就地聚焦配置区，不再跳设置页', (tester) async {

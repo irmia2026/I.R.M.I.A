@@ -24,7 +24,8 @@ import {
   readTargetFile,
   type WriteTarget,
 } from './edit-core.ts';
-import { insideAny, readOnlyPrefixOfWrite } from './path-guard.ts';
+import { insideAnyResolved, readOnlyPrefixOfWrite } from './path-guard.ts';
+import { memoryPathForAbsolute, recordMemoryChanges } from '../../persona/memory-history.ts';
 import { decodeText, encodeText, formatBytes, previewLine, type DetectedEncoding } from './text-codec.ts';
 import {
   ABORTED_RESULT,
@@ -339,7 +340,7 @@ export function createSafeWriteTool(env: FsEnv): ToolDefinition {
           + (env.readOnlyHints[roPrefixOfWrite] ?? '要改它请走它自己的写通道，不要用通用文件工具。'),
         );
       }
-      if (insideAny(env.protectedPaths, guarded.path)) {
+      if (await insideAnyResolved(env.protectedPaths, guarded.path)) {
         return fail(
           FS_ERROR_CODES.PATH_DENIED,
           `${guarded.relPath} 是受保护配置（对 agent 只读）：它定义的正是「谁能改我」，`
@@ -484,6 +485,10 @@ export function createSafeRollbackTool(env: FsEnv): ToolDefinition {
         );
       }
 
+      if (await insideAnyResolved(env.protectedPaths, guarded.path)) {
+        return fail(FS_ERROR_CODES.PATH_DENIED, `${guarded.relPath} 是受保护配置，不能通过回滚改写。`);
+      }
+
       if (all.length === 0) {
         return fail(
           FS_ERROR_CODES.NO_BACKUP,
@@ -534,14 +539,20 @@ export function createSafeRollbackTool(env: FsEnv): ToolDefinition {
       } catch (err) {
         return fail(FS_ERROR_CODES.ROLLBACK_FAILED, `回滚写入失败：${toErrorMessage(err)}`);
       }
-
+      let historyWarning = '';
+      const memoryPath = memoryPathForAbsolute(env.dataDir(ctx), guarded.path);
+      if (memoryPath) {
+        try { await recordMemoryChanges(env.dataDir(ctx), [{ path: memoryPath,
+          before: read.buffer === null ? null : decodeText(read.buffer).text, after: restored.text }], `rollback:${ctx.callId}`); }
+        catch (error) { historyWarning = `\n记忆版本记录失败：${toErrorMessage(error)}`; }
+      }
       return ok(
         [
           `${guarded.relPath} 已回滚到备份 ${chosen.name}`,
           `备份时间 ${chosen.mtime} · ${chosen.bytes} B`,
           `回滚前的当前状态已另存为快照：${snapshotName}（若回滚错了，再用 safe_rollback 指回它）`,
           `恢复内容按 ${restored.encoding} 解读。`,
-        ].join('\n'),
+        ].join('\n') + historyWarning,
       );
     },
   };

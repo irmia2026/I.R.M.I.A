@@ -70,7 +70,8 @@ test('active：主动选图、发送与事件；同一轮至多一张', async (t
   assert.equal(runtime.active(1, 'c2c', 'onebot', '开心'), null);
   const sent = events.find((event) => event.type === 'sticker/sent');
   assert.deepEqual(sent?.data, {
-    source: 'active', tag: '开心', stickerId: id, position: 'after', dice: 0, candidates: [id],
+    source: 'active', tag: '开心', stickerId: id, sid: 'onebot:c2c:owner', messageId: 'm1',
+    position: 'after', dice: 0, candidates: [id],
   });
 });
 
@@ -163,7 +164,7 @@ test('passive：高情绪且冷却满足才补图，事件带骰子、候选与�
   assert.equal(await passive(runtime), true);
   assert.equal(posts.length, 1);
   assert.deepEqual(events.find((event) => event.type === 'sticker/sent')?.data, {
-    source: 'passive', tag: '开心', stickerId: id, position: 'after', dice: 0,
+    source: 'passive', tag: '开心', stickerId: id, sid: 'onebot:c2c:owner', messageId: 'm1', position: 'after', dice: 0,
     affect: { dominant: 'joy', value: 0.8 }, candidates: [id],
   });
   assert.equal(await passive(runtime), false, '同一轮主动或被动已经发过，不能重复补图');

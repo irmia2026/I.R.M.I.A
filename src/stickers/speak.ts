@@ -1,6 +1,7 @@
 import { argsRecord, errorResult, okResult, TOOL_ERROR_CODES, type ToolDefinition, type ToolHandlerResult } from '../tools/types.ts';
-import { parseReplyUrlAny, replyUrlForWake } from '../tools/admin.ts';
+import { parseReplyUrlAny, replyUrlForWake, speakInterruptionLabel, SPEAK_TURN_DEFERRED } from '../tools/admin.ts';
 import type { ReplyTarget } from '../tools/admin.js';
+import type { NewUserInput } from '../channel/user-input.js';
 import type { WakeChannel } from '../log/types.js';
 import type { StickerRuntime } from './runtime.ts';
 import { STICKER_TAGS } from './types.ts';
@@ -44,6 +45,7 @@ export function withStickerSpeak(
       required: ['to'],
     },
     handler: async (rawArgs, ctx): Promise<ToolHandlerResult> => {
+      if (ctx.isTurnDeferred?.() === true) return okResult(SPEAK_TURN_DEFERRED);
       const args = argsRecord(rawArgs, 'speak');
       const rawTo = typeof args['to'] === 'string' ? args['to'].trim() : '';
       if (rawTo === '') {
@@ -56,6 +58,17 @@ export function withStickerSpeak(
       }
       const text = typeof args['text'] === 'string' ? args['text'] : '';
       const resolved = targetOf(rawTo, currentWakeChannel(), ctx.turn);
+      let input: NewUserInput | null = null;
+      const canSend = (): boolean => {
+        if (ctx.signal?.aborted || ctx.isTurnDeferred?.() === true) return false;
+        input = ctx.newUserInput?.(rawTo) ?? null;
+        if (input === null) return true;
+        ctx.deferTurn?.();
+        return false;
+      };
+      const interruption = (): ToolHandlerResult => okResult(input === null ? SPEAK_TURN_DEFERRED
+        : `${speakInterruptionLabel(input)} 文字和表情都未发送，留给下一轮处理。`);
+      if (resolved !== null && !canSend()) return interruption();
       const selection = runtime.active(
         ctx.turn,
         resolved?.chatType ?? 'c2c',
@@ -74,19 +87,24 @@ export function withStickerSpeak(
           turn: ctx.turn,
           position,
           target: resolved?.target ?? null,
-        });
+        }, canSend);
       };
 
       if (text.trim() === '') {
         const delivered = await send();
+        if (!delivered && (input !== null || ctx.signal?.aborted)) return interruption();
         return okResult(delivered ? '已投递' : '未投递');
       }
 
-      // 带文字：文字是唯一回执；表情成功/失败/跳过都不追加任何说明。
+      // 带文字时沿用文字回执，发言中断时补记已发出的置前表情。
       const before = position === 'before';
-      if (before) await send();
+      const stickerSent = before && await send();
+      if (before && !stickerSent && (input !== null || ctx.signal?.aborted)) return interruption();
       const result = await base.handler(rawArgs, ctx);
-      if (!before) await send();
+      if (ctx.isTurnDeferred?.() === true) {
+        return stickerSent ? { ...result, content: `${result.content}\n- 置前的表情已经发出。` } : result;
+      }
+      if (!before && selection !== null) await send();
       return result;
     },
   };

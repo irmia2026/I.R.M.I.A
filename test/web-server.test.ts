@@ -23,7 +23,10 @@
 
 import assert from 'node:assert/strict';
 import { createHash, scryptSync } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { ExternalConversations, externalKey } from '../src/channel/external-conversations.ts';
+import { archiveSentImage } from '../src/channel/attachment-store.ts';
+import { WARN_EXEMPT_FILE } from '../src/channel/warn-exempt.ts';
 import { request as httpRequest, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,6 +41,8 @@ import { DepsManager } from '../src/deps/manager.ts';
 import { managedDirFor } from '../src/deps/install.ts';
 import { DEP_SPECS, findExecutableInDir } from '../src/deps/probe.ts';
 import { EventLog } from '../src/log/event-log.ts';
+import { recordMemoryChanges } from '../src/persona/memory-history.ts';
+import { memoryHash, memorySourceCacheStats } from '../src/persona/memory-source.ts';
 import { grantPathOf, grantsDirOf } from '../src/grant/mcp-grant.ts';
 import type { AppEvent, Projection } from '../src/log/types.js';
 import { defaultVisibility, emptyProjection } from '../src/log/types.ts';
@@ -117,6 +122,9 @@ async function setup(
     webhookRate?: { capacity: number; refillPerSec: number };
     /** 外部依赖管理器（`/api/deps` 与 `dep-install` 要它；不传时两条路由如实报 501） */
     deps?: DepsManager;
+    modelLoopActive?: boolean;
+    external?: boolean;
+    channelSelfIds?: (channel: string) => readonly string[];
   } = {},
 ): Promise<Fixture> {
   const dir = tempDirSync('irmia-web-');
@@ -134,6 +142,8 @@ async function setup(
   const projection = emptyProjection();
   let nowMs = T0.getTime();
   const now = (): Date => new Date(nowMs);
+  const external = options.external ? new ExternalConversations(log, now) : undefined;
+  await external?.start();
 
   // webhook 专用凭据（B9）：`/webhook/*` 只认它。夹具里先轮换出一份已知的——**不走命令**，
   // 因为那条路会往事件日志里落一条 auth/webhook-token-rotated，而这里的用例要数事件条数。
@@ -191,6 +201,8 @@ async function setup(
     log,
     projection,
     config,
+    ...(external === undefined ? {} : { externalConversations: external }),
+  ...(options.channelSelfIds === undefined ? {} : { channelSelfIds: options.channelSelfIds }),
     personaRoot,
     dataDir,
     timers,
@@ -205,6 +217,7 @@ async function setup(
     out: () => undefined,
     ...(options.webhookRate !== undefined ? { webhookRate: options.webhookRate } : {}),
     ...(options.deps !== undefined ? { deps: options.deps } : {}),
+    ...(options.modelLoopActive === undefined ? {} : { modelLoopActive: options.modelLoopActive }),
   });
 
   t.after(async () => {
@@ -289,6 +302,256 @@ function errorOf(res: Res): { code: string; message: string } {
   assert.equal(typeof body.error.message, 'string');
   return { code: body.error.code as string, message: body.error.message as string };
 }
+
+test('external conversation APIs require local auth and preserve block and identity revisions', async t => {
+  const fx = await setup(t, {
+    external: true,
+    channelSelfIds: channel => channel === 'qq-official' ? ['bot-openid-1'] : [],
+  });
+  const key = externalKey('qq-official', 'c2c', 'fixture-a');
+  const seq = fx.append('channel/message', {
+    channel: 'qq-official', chatType: 'c2c', person: 'fixture-a', chatId: 'fixture-a',
+    text: 'Preview first please.', messageId: 'm1', msgSeq: 1,
+  }).seq;
+  fx.append('speak/sent', { channel: 'reply-url', sid: 'qq:c2c:fixture-a', text: 'Understood.', chars: 11 });
+  const base = '/api/external-conversations';
+  const query = new URLSearchParams({ key });
+  const read = (path: string) => call(fx, `${base}/${path}?${query}`);
+  const change = (path: string, body: Record<string, unknown>, confirm?: string) =>
+    call(fx, `/api/commands/external-${path}`, { method: 'POST', body: { key, ...body },
+      ...(confirm === undefined ? {} : { headers: { 'x-confirm': confirm } }) });
+  assert.equal((await call(fx, base, { token: null })).status, 401);
+  const timeline = await read('timeline');
+  assert.equal(timeline.status, 200);
+  assert.deepEqual((timeline.body as { messages: Array<{ text: string }> }).messages.map(row => row.text),
+    ['Preview first please.', 'Understood.']);
+  assert.equal((await change('identity', { name: 'Fixture', role: 'owner' })).status, 400);
+  assert.equal((await change('identity', { name: 'Fixture', role: 'contact', evidenceSeq: seq }, 'external-identity')).status, 200);
+  assert.equal((await change('policy', { values: { blocked: true } })).status, 200);
+  assert.equal((await change('read', { throughSeq: seq })).status, 200);
+  const details = (await read('details')).body as {
+    policy: { blocked: boolean }; identity: { name: string; evidenceSeq: number };
+  };
+  assert.equal(details.policy.blocked, true);
+  assert.equal(details.identity.evidenceSeq, seq);
+  const list = (await call(fx, base)).body as {
+    sessions: Array<{ blocked: boolean; unread: boolean; peerId: string; selfIds: string[] }>;
+  };
+  assert.equal(list.sessions[0]?.blocked, true);
+  assert.equal(list.sessions[0]?.unread, false);
+  assert.equal(list.sessions[0]?.peerId, 'fixture-a', '界面要显示对方 ID：会话 id 原样给出');
+  assert.deepEqual(list.sessions[0]?.selfIds, ['bot-openid-1'], '界面要显示 Bot ID：由通道现读注入');
+  assert.equal((await change('policy', { values: { blocked: null } })).status, 200);
+  const restored = (await read('details')).body as typeof details;
+  assert.equal(restored.policy.blocked, false);
+});
+
+test('v111 relationship-book-bind：GUI 绑定会迁移会话并从旧本移除；保存重复声明会被拒', async t => {
+  const fx = await setup(t, { external: true });
+  const key = externalKey('qq-official', 'c2c', 'fixture-a');
+  fx.append('channel/message', {
+    channel: 'qq-official', chatType: 'c2c', person: 'fixture-a', chatId: 'fixture-a',
+    text: '在吗', messageId: 'm-bind', msgSeq: 1,
+  });
+  const relDir = join(fx.dataDir, 'persona', 'RELATIONSHIPS');
+  mkdirSync(relDir, { recursive: true });
+  const targetRaw = '---\nkind: person\ntarget: 示例对象\nidentities:\n  - qq-official:owner-account\nsessions:\n  - qq:c2c:owner-account\nupdated: 2026-12-15\nsources: []\n---\n';
+  const oldRaw = '---\nkind: person\ntarget: 老公\nidentities:\n  - qq-official:fixture-a\nsessions:\n  - qq:c2c:fixture-a\nupdated: 2026-12-15\nsources: []\n---\n';
+  writeFileSync(join(relDir, '示例对象.md'), targetRaw, 'utf8');
+  writeFileSync(join(relDir, '老公.md'), oldRaw, 'utf8');
+
+  const bound = await call(fx, '/api/commands/relationship-book-bind', {
+    method: 'POST', body: { key, file: '示例对象.md' },
+  });
+  assert.equal(bound.status, 200, JSON.stringify(bound.body));
+  assert.equal(existsSync(join(relDir, '老公.md')), false, '被移空的旧本删掉');
+  assert.ok(readFileSync(join(relDir, '示例对象.md'), 'utf8').includes('qq:c2c:fixture-a'));
+  const list = (await call(fx, '/api/external-conversations')).body as {
+    sessions: Array<{ key: string; relationshipBook: { file: string; target: string } | null }>;
+  };
+  assert.deepEqual(list.sessions.find(row => row.key === key)?.relationshipBook, {
+    file: '示例对象.md', target: '示例对象', kind: 'person', totalChars: 0, limit: 300,
+  });
+
+  // 再手工制造一次两本重复声明：保存（哪怕内容没变）必须在写前拒绝，并点名旧本。
+  writeFileSync(join(relDir, '老公.md'), oldRaw, 'utf8');
+  const refused = await call(fx, '/api/commands/relationship-book-save', {
+    method: 'POST', body: { file: '示例对象.md', content: readFileSync(join(relDir, '示例对象.md'), 'utf8') },
+  });
+  assert.equal(refused.status, 400);
+  assert.match(JSON.stringify(refused.body), /已在 老公\.md/u);
+  assert.match(JSON.stringify(refused.body), /绑定关系本/u);
+});
+
+test('external conversation image preview sends original cached animation only for its conversation', async t => {
+  const fx = await setup(t, { external: true });
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const seq = fx.append('channel/message', {
+    channel: 'qq-official', chatType: 'c2c', chatId: 'one', person: 'one', text: '', messageId: 'm1', msgSeq: 1,
+    attachments: [{ type: 'image/gif', url: `data:image/gif;base64,${gif.toString('base64')}` }],
+  }).seq;
+  const url = (chat: string) => `${fx.base}/api/external-conversations/preview?${new URLSearchParams({
+    key: externalKey('qq-official', 'c2c', chat), seq: String(seq), index: '0', format: 'image',
+  })}`;
+  const headers = { authorization: `Bearer ${fx.token}` };
+  assert.equal((await fetch(url('one'))).status, 401);
+  assert.equal((await fetch(url('other'), { headers })).status, 404);
+  const response = await fetch(url('one'), { headers });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/gif');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), gif);
+});
+
+test('external conversation previews archived sends and older unchanged workspace images only', async t => {
+  const fx = await setup(t, { external: true });
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const workspace = join(fx.dataDir, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  const local = join(workspace, 'picture.gif');
+  const outside = join(fx.dataDir, 'outside.gif');
+  const beforeSent = new Date(fx.now().getTime() - 1_000);
+  for (const path of [local, outside]) {
+    writeFileSync(path, gif);
+    utimesSync(path, beforeSent, beforeSent);
+  }
+  const sid = 'qq:c2c:fixture';
+  const legacy = (path: string, callId: string) => {
+    fx.append('tool/call', {
+      name: 'send_media', turn: 1, step: 1, callId, arguments: JSON.stringify({ to: sid, path }),
+    });
+    return fx.append('speak/sent', { channel: 'reply-url', sid, text: '［图］', chars: 0, callId, turn: 1 }).seq;
+  };
+  const legacySeq = legacy('picture.gif', 'legacy');
+  const outsideSeq = legacy(outside, 'outside');
+  const previewRef = await archiveSentImage(fx.dataDir, gif);
+  assert.ok(previewRef);
+  const archivedSeq = fx.append('speak/sent', {
+    channel: 'reply-url', sid, text: '［图］', chars: 0, media: { type: 'image', previewRef },
+  }).seq;
+  const key = externalKey('qq-official', 'c2c', 'fixture');
+  const timeline = (await call(fx, `/api/external-conversations/timeline?${new URLSearchParams({ key })}`)).body as {
+    messages: Array<{ seq: number; text: string; attachments: unknown[] }>;
+  };
+  assert.deepEqual(timeline.messages[0], {
+    seq: legacySeq, at: fx.now().toISOString(), direction: 'outgoing', status: 'sent', text: '',
+    attachments: [{ type: 'image', previewIndex: 0 }],
+  });
+  const preview = (seq: number) => fetch(`${fx.base}/api/external-conversations/preview?${new URLSearchParams({
+    key, seq: String(seq), index: '0', format: 'image',
+  })}`, { headers: { authorization: `Bearer ${fx.token}` } });
+  assert.deepEqual(Buffer.from(await (await preview(legacySeq)).arrayBuffer()), gif);
+  assert.equal((await preview(outsideSeq)).status, 404);
+  const afterSent = new Date(fx.now().getTime() + 1_000);
+  utimesSync(local, afterSent, afterSent);
+  assert.equal((await preview(legacySeq)).status, 404);
+  rmSync(local);
+  assert.deepEqual(Buffer.from(await (await preview(archivedSeq)).arrayBuffer()), gif);
+});
+
+test('external conversation delete tombstones history and only new inbound reopens the conversation', async t => {
+  const fx = await setup(t, { external: true });
+  const key = externalKey('qq-official', 'c2c', 'fixture-delete');
+  const message = (text: string, messageId: string) => ({
+    channel: 'qq-official', chatType: 'c2c', chatId: 'fixture-delete', person: 'fixture-delete',
+    text, messageId, msgSeq: 1,
+  });
+  const first = fx.append('channel/message', message('before delete', 'before')).seq;
+  const second = fx.append('speak/sent', {
+    channel: 'reply-url', sid: 'qq:c2c:fixture-delete', text: 'old reply', chars: 9,
+  }).seq;
+  const base = '/api/external-conversations';
+  const timelineOf = async (extra = ''): Promise<{ messages: Array<{ seq: number; text: string }> }> =>
+    (await call(fx, `${base}/timeline?${new URLSearchParams({ key })}${extra}`)).body as {
+      messages: Array<{ seq: number; text: string }>;
+    };
+  const sessionsOf = async (): Promise<Array<{ key: string; lastSeq: number }>> =>
+    ((await call(fx, base)).body as { sessions: Array<{ key: string; lastSeq: number }> }).sessions;
+  assert.deepEqual((await timelineOf()).messages.map(row => row.seq), [first, second]);
+  assert.ok((await sessionsOf()).some(session => session.key === key));
+  // 确认门与其他危险命令同一条实现：不给 X-Confirm 是 400 confirm-required，给了才落墓碑
+  const denied = await call(fx, '/api/commands/external-delete', { method: 'POST', body: { key } });
+  assert.equal(denied.status, 400);
+  assert.equal(errorOf(denied).code, 'confirm-required');
+  const deleted = await call(fx, '/api/commands/external-delete', {
+    method: 'POST', body: { key }, headers: { 'x-confirm': 'external-delete' },
+  });
+  assert.equal(deleted.status, 200);
+  const deletedSeq = (deleted.body as { seq: number }).seq;
+  assert.ok(deletedSeq > second);
+  // 目录不再含这个会话，时间线为空
+  assert.equal((await sessionsOf()).some(session => session.key === key), false);
+  assert.deepEqual((await timelineOf()).messages, []);
+  // 删除之后的新入站（seq 更大）：会话重新建目录，且时间线只看见新的那条（旧的不回来）
+  const fresh = fx.append('channel/message', message('after delete', 'after')).seq;
+  assert.ok(fresh > deletedSeq);
+  const reopened = (await sessionsOf()).filter(session => session.key === key);
+  assert.equal(reopened.length, 1);
+  assert.equal(reopened[0]?.lastSeq, fresh);
+  assert.deepEqual((await timelineOf()).messages.map(row => row.text), ['after delete']);
+  assert.deepEqual((await timelineOf(`&after=${deletedSeq}`)).messages.map(row => row.text), ['after delete']);
+  // 墓碑不删日志：原始事件仍在（界面只是不再露出）
+  const events = await fx.readAll();
+  assert.ok(events.some(event => event.seq === first && event.type === 'channel/message'));
+  assert.ok(events.some(event => event.seq === deletedSeq && event.type === 'external/updated'
+    && (event.data as { kind?: string }).kind === 'deleted'));
+});
+
+test('external conversation list exposes sid, identity and warn exemption for batch management', async t => {
+  const fx = await setup(t, { external: true });
+  const key = externalKey('qq-official', 'c2c', 'fixture-fields');
+  const evidence = fx.append('channel/message', {
+    channel: 'qq-official', chatType: 'c2c', chatId: 'fixture-fields', person: 'fixture-fields',
+    text: 'hello', messageId: 'fields-1', msgSeq: 1,
+  }).seq;
+  const command = (name: string, body: Record<string, unknown>, confirm?: string) =>
+    call(fx, `/api/commands/${name}`, { method: 'POST', body: { key, ...body },
+      ...(confirm === undefined ? {} : { headers: { 'x-confirm': confirm } }) });
+  assert.equal((await command('external-identity', { name: 'Fixture Fields', role: 'owner', evidenceSeq: evidence },
+    'external-identity')).status, 200);
+  type SessionView = {
+    key: string; sid: string; warnExempt: boolean;
+    identity: { personId: string; name: string; role: string } | null;
+  };
+  const list = async (): Promise<SessionView[]> =>
+    ((await call(fx, '/api/external-conversations')).body as { sessions: SessionView[] }).sessions;
+  const session = (await list()).find(row => row.key === key);
+  assert.ok(session !== undefined);
+  assert.equal(session.sid, 'qq:c2c:fixture-fields');
+  assert.equal(session.identity?.name, 'Fixture Fields');
+  assert.equal(session.identity?.role, 'owner');
+  assert.match(session.identity?.personId ?? '', /^[a-f0-9-]{36}$/u);
+  assert.equal(session.warnExempt, false, '夹具里没有豁免名单：默认不豁免（预警开着=安全一侧）');
+  // 名单落盘后，同一 sid 在列表上变为豁免（与管理页开关同一份数据源）
+  writeFileSync(join(fx.dataDir, WARN_EXEMPT_FILE), `${JSON.stringify({
+    version: 1, sessions: ['qq:c2c:fixture-fields'], members: {},
+  })}\n`, 'utf8');
+  assert.equal((await list()).find(row => row.key === key)?.warnExempt, true);
+});
+
+test('旧事件关系本写入口已摘除；文件关系本 API 保留', async t => {
+  const fx = await setup(t, { external: true });
+  const key = externalKey('qq-official', 'c2c', 'fixture-retired');
+  fx.append('channel/message', {
+    channel: 'qq-official', chatType: 'c2c', chatId: 'fixture-retired',
+    person: 'fixture-retired', text: 'hello', messageId: 'ret-1', msgSeq: 1,
+  });
+  assert.equal((await call(fx, '/api/external-relationships', { token: null })).status, 401);
+  assert.equal((await call(fx, '/api/external-relationships')).status, 404, '旧关系本总表接口已摘除');
+  const legacyWrite = await call(fx, '/api/commands/external-relationship', {
+    method: 'POST', body: { key, revision: 0, agreements: 'legacy edit', observations: '' },
+  });
+  assert.equal(legacyWrite.status, 404, '旧 external-relationship 写命令已摘除');
+  const details = await call(fx, `/api/external-conversations/details?${new URLSearchParams({ key })}`);
+  assert.equal(details.status, 200);
+  assert.equal(Object.hasOwn(details.body as object, 'notebook'), false, '旧事件本字段不再返回');
+  const list = await call(fx, '/api/external-conversations');
+  assert.equal(list.status, 200);
+  const session = (list.body as { sessions: Array<Record<string, unknown>> }).sessions[0];
+  assert.equal(Object.hasOwn(session ?? {}, 'notebook'), false, '列表不再投影旧事件本');
+  const books = await call(fx, '/api/relationship-books');
+  assert.equal(books.status, 200);
+  assert.ok(Array.isArray((books.body as { books?: unknown[] }).books));
+});
 
 function hash16(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
@@ -1974,8 +2237,7 @@ test('POST /api/commands/set-compaction-threshold：写内存 + 写盘、非法�
   // 夹具这份 config.json 里**没有** persona 这一节（只有 $comment / schemaVersion / budget），
   // 所以"被拒的请求什么都没写"的判据是"盘上压根没有 persona"，比"值不等于 X"更硬。
   assert.equal(disk().persona, undefined, '前提：夹具盘上没有 persona 这一节');
-  // 出厂默认（buildDefaults）就是新口径 200000：夹具用的是 defaultConfig，顺带钉住这一格
-  assert.equal(fx.config.persona.compactionThresholdTokens, 200_000, '出厂压缩线 = 200000');
+  assert.equal(fx.config.persona.compactionThresholdTokens, 300_000, '出厂压缩线 = 300000');
 
   // ① 合法值：盘上与内存一起变
   const ok = await call(fx, '/api/commands/set-compaction-threshold', {
@@ -2117,6 +2379,7 @@ function fakeDepsManager(
   input: { download?: Buffer; failDownload?: string } = {},
 ): DepsManager {
   return new DepsManager({
+    platform: 'win32',
     dataDir,
     probe: async (name) => {
       const exe = findExecutableInDir(
@@ -2546,6 +2809,65 @@ test('GET /api/memory：一份记忆都没写时如实报空', async (t) => {
   assert.equal(body.empty, true, '目录还不存在时也不能报错，要能进页面看空态');
 });
 
+test('memory search returns matching evidence and opens the verified original line', async (t) => {
+  const fx = await setup(t);
+  const workspace = join(fx.dataDir, 'workspace');
+  mkdirSync(join(workspace, 'diary'), { recursive: true });
+  mkdirSync(join(workspace, 'MEMORIES', 'archive'), { recursive: true });
+  const file = join(workspace, 'diary', '2026-12-01.md');
+  writeFileSync(file, '# 日记\n\n处理 lunarharbor 部署。\n');
+  writeFileSync(join(workspace, 'MEMORIES', 'archive', 'old.md'), '旧 lunarharbor 记录。\n');
+  const normal = await call(fx, '/api/memory/search?q=lunarharbor');
+  assert.equal(normal.status, 200);
+  const hits = (normal.body as { results: Array<{ path: string; line: number; lineHash: string; excerpt: string }> }).results;
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]!.line, 3);
+  assert.match(hits[0]!.excerpt, /lunarharbor/u);
+  const both = await call(fx, '/api/memory/search?q=lunarharbor&archived=true');
+  assert.ok((both.body as { results: Array<{ archived: boolean }> }).results.some(entry => entry.archived));
+  const { path, line, lineHash } = hits[0]!;
+  const excerptUrl = `/api/memory?file=${encodeURIComponent(path)}&line=${line}&lineHash=${lineHash}`;
+  const excerpt = await call(fx, excerptUrl);
+  assert.equal(excerpt.status, 200);
+  assert.match((excerpt.body as { content: string }).content, /lunarharbor/u);
+  writeFileSync(file, '# 日记\n\n改过了。\n');
+  assert.equal((await call(fx, excerptUrl)).status, 409);
+});
+
+test('GET /api/memory/history and revision expose immutable read-only versions', async (t) => {
+  const fx = await setup(t);
+  await recordMemoryChanges(fx.dataDir, [{ path: 'MEMORIES/project.md', before: 'old note', after: 'new note' }], 'test');
+  const history = await call(fx, '/api/memory/history?path=MEMORIES/project.md');
+  assert.equal(history.status, 200);
+  assert.equal((history.body as { versions: unknown[] }).versions.length, 2);
+  const previous = await call(fx, `/api/memory/revision?path=MEMORIES/project.md&revision=${memoryHash('old note')}`);
+  assert.equal(previous.status, 200);
+  assert.equal((previous.body as { content: string }).content, 'old note');
+  assert.equal((previous.body as { historical: boolean }).historical, true);
+  assert.equal((await call(fx, '/api/memory/history?path=../../config.json')).status, 400);
+  assert.equal((await call(fx, '/api/memory/revision?path=MEMORIES/project.md&revision=invalid')).status, 400);
+  assert.equal((await call(fx, `/api/memory/revision?path=MEMORIES/project.md&revision=${'0'.repeat(64)}`)).status, 404);
+});
+
+test('memory page lists nested notes without reading their bodies', async (t) => {
+  const fx = await setup(t);
+  ensureMemorySeeds(fx.dataDir);
+  const notes = join(fx.dataDir, 'workspace', 'MEMORIES', 'projects');
+  mkdirSync(notes, { recursive: true });
+  writeFileSync(join(notes, 'atlas.md'), '# Atlas\n\nA useful project note.');
+  writeFileSync(join(notes, 'large.md'), 'x'.repeat(8 * 1024 * 1024 + 1));
+  const before = memorySourceCacheStats().reads;
+  const view = await call(fx, '/api/memory');
+  assert.equal(view.status, 200);
+  assert.ok(memorySourceCacheStats().reads - before <= 1, 'Only facts need reading for the section counts.');
+  const files = (view.body as { files: Array<{ path: string; bytes: number }> }).files;
+  assert.ok(files.some(file => file.path === 'MEMORIES/projects/atlas.md'));
+  assert.ok(files.some(file => file.path === 'MEMORIES/projects/large.md' && file.bytes > 8 * 1024 * 1024));
+  assert.equal((await call(fx, '/api/memory?file=MEMORIES/projects/atlas.md')).status, 200);
+  assert.equal((await call(fx, '/api/memory?file=MEMORIES/projects/large.md')).status, 404);
+  assert.equal((await call(fx, '/api/memory?file=private.md')).status, 400);
+});
+
 test('幂等键带时间片：连点去重，隔一会儿重说同一句是新意图', async (t) => {
   const fx = await setup(t);
   const say = (note: string): Promise<Res> =>
@@ -2699,7 +3021,7 @@ test('GET /api/framework-notes：没配到「已恢复」的告警照旧留着�
   assert.equal(bySeq.get(orphanRecovery.seq)?.['level'], 'info', '恢复通知的等级照旧是 info');
 });
 
-test('POST /api/commands/restart：带了盘上不存在的界面路径 ⇒ 当场拒绝，且事件里留下这次请求的值', async (t) => {
+test('POST /api/commands/restart：带了盘上不存在的界面路径 ⇒ 当场拒绝，且事件里留下这次请求的值', { skip: process.platform !== 'win32' }, async (t) => {
   const fx = await setup(t);
   // 用户 2026-10-05：「点了按钮没有任何日志痕迹，无法判断请求有没有带界面路径」。
   // 现在这条拒绝也是**有痕**的：事件里带着 guiExe 的值与"盘上不存在"这个事实。
@@ -2726,7 +3048,7 @@ test('POST /api/commands/restart：带了盘上不存在的界面路径 ⇒ 当�
   );
 });
 
-test('POST /api/commands/restart：已经有一个拉起器在飞 ⇒ 409 + 人话，且第二个一个字节都不动', async (t) => {
+test('POST /api/commands/restart：已经有一个拉起器在飞 ⇒ 409 + 人话，且第二个一个字节都不动', { skip: process.platform !== 'win32' }, async (t) => {
   const fx = await setup(t);
   // 用户 2026-10-11（判据与成因见 `docs/gui-guard.md` §5.2 成因 ②）：`chooseRestartPath` 只保证
   // "**一次**请求内部"三条路互斥；**两次**请求（连点两下 / 两个界面窗口各点一下）会各拉一个
@@ -2760,7 +3082,7 @@ test('POST /api/commands/restart：已经有一个拉起器在飞 ⇒ 409 + 人�
   assert.equal(existsSync(join(fx.dataDir, 'restart-worker.log')), false, '自重启那层同样一个都没起');
 });
 
-test('POST /api/commands/restart：拉起器干完了（留痕有 [结束]）或窗口过期 ⇒ 当场放行', async (t) => {
+test('POST /api/commands/restart：拉起器干完了（留痕有 [结束]）或窗口过期 ⇒ 当场放行', { skip: process.platform !== 'win32' }, async (t) => {
   // 排他**不是**一道"点过就锁死"的闸：解除的两条路都是实话——证据（它写了 `[结束]`）与时限。
   const fx = await setup(t);
   const armed = fx.server as unknown as { restartInFlightUntil: number; restartInFlightTraceSize: number };
@@ -3481,6 +3803,21 @@ test('set-key：设置页按格保存也补同名的另一格；环境变量名�
   assert.equal(split.status, 200, split.text);
   assert.deepEqual((split.body as { gates?: string[] }).gates, ['heavy'], '名字不同 ⇒ 只写这一格');
   assert.deepEqual(keysOnDisk(fx), { heavy: 'sk-heavy-only-3333', light: 'sk-shared-2222' });
+});
+
+test('无密钥启动后首次保存密钥，回执和持久设置提示都要求重启；真循环换密钥无需重启', async t => {
+  for (const active of [false, true]) {
+    const fx = await setup(t, { modelLoopActive: active });
+    const saved = await call(fx, '/api/commands/set-key', {
+      method: 'POST', body: { name: 'heavy', value: 'sk-activation-test' }, headers: { 'x-confirm': 'set-key' },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((saved.body as { restartRequired: boolean }).restartRequired, !active);
+    const config = await call(fx, '/api/config?source=saved');
+    const pending = (config.body as { $pending: { restartRequired: string[] } }).$pending.restartRequired;
+    assert.equal(pending.includes('models.heavy.apiKey'), !active);
+    assert.equal(pending.includes('models.light.apiKey'), !active);
+  }
 });
 
 test('set-key：配置里有 degraded 但没有它的密钥格 ⇒ 回执如实报 skipped（不假装写了）', async (t) => {

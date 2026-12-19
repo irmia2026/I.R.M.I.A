@@ -414,7 +414,12 @@ const BEFORE_MANUAL_TYPES = [
 // v85（2026-11-03，SELF_BRIEF 新增「情绪与欲望」并把动态行瘦身）：`1029fc0787f6526a` → **`54b07acda8d67af0`**。
 // 位移只来自 instructions；台子仍不装配贴纸运行期，事件类型序列与工具名集合均未变。
 // v88：三件发言工具均必填 to（SELF_BRIEF 同步换代）；当前代最终复测值为 802b9143d121d421。
-const BEFORE_MANUAL_FINGERPRINT = '802b9143d121d421';
+// v104（2026-12-15 工具缩编）：SELF_BRIEF 里 delegate 改成 subagent({action:'create'})；
+//   instructions 字节变 ⇒ 非心跳 802b9143d121d421 → df908d0874b44c2d，混批 f22835f9f2fcb2f5 → e71cf47450b844b0。
+// v109（2026-12-16 桌面主稿移除电脑/浏览器指南）：instructions 字节变 ⇒ 非心跳重取；判据不变。
+// v114（2026-12-16）：桌面 SELF_BRIEF §7 长期记忆/文件维护口径换代，instructions 随之变化 ⇒
+// 剥掉此刻层后的整拍指纹复量；input / 工具名 / 事件序列逐字不变。
+const BEFORE_MANUAL_FINGERPRINT = 'e93acc8577d4c357';
 
 /** 改动前：混批（心跳 + `wake/manual`）——按"非纯心跳"处理，与改动前一致 */
 const BEFORE_MIXED_TYPES = [
@@ -484,8 +489,9 @@ const BEFORE_MIXED_TYPES = [
 //   （这一拍也没有 `person`，固定块里的关系档案那一段一个字节都不出现；`instructions` 撤回那句
 //   之后回到 v76）⇒ 混批仍回到 `46b672ac9c9fb55f`。
 // v85 同批复量：`e34892f6b19987fa` → **`863e390fa16e4c91`**，仍是 16 位 SHA-256 精确比对。
-// v88 最终复测：f22835f9f2fcb2f5。
-const BEFORE_MIXED_FINGERPRINT = 'f22835f9f2fcb2f5';
+// v88 最终复测：f22835f9f2fcb2f5。v106 文件化关系本后：a877199880e63782（同上一条常量，SELF_BRIEF 字节变）。
+// v109（2026-12-16 桌面主稿移除电脑/浏览器指南）：同上，混批重取；判据不变。
+const BEFORE_MIXED_FINGERPRINT = '21ea9496a318561a';
 /** 改动前：纯心跳拍 —— 事件序列里**没有任何 step**（当年那个形态），请求数 1（v39 起真唤醒） */
 const BEFORE_HEARTBEAT_TYPES = [
   'wake/heartbeat', 'budget/rollover', 'snapshot/checkpoint', 'turn/start', 'input/claimed', 'turn/end',

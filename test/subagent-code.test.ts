@@ -376,7 +376,7 @@ async function makeManager(t: TestContext): Promise<ManagerFixture> {
   t.after(() => log.close());
   const registry = new ToolRegistry();
   for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'safe_write', 'vision_read',
-    'vision_query', 'report', 'delegate', 'subagent', 'task', 'pwsh']) {
+    'report', 'subagent', 'task', 'pwsh']) {
     registry.register(parentTool(name));
   }
   const config = defaultConfig(dataDir);
@@ -422,8 +422,7 @@ test('manager 接线：worker 有 projectRoot ⇒ 注入 code 且可调用；非
   const codeTool = workerDeps.registry.get('code');
   assert.notEqual(codeTool, null, 'worker + projectRoot 必须注入 code');
   assert.notEqual(workerDeps.registry.get('pwsh'), null, 'worker 仍有角色 pwsh');
-  assert.notEqual(workerDeps.registry.get('vision_read'), null, '合并后 worker 保留 vision_read');
-  assert.notEqual(workerDeps.registry.get('vision_query'), null);
+  assert.notEqual(workerDeps.registry.get('vision_read'), null, '合并后 worker 保留 vision_read（query 已并入）');
   const result = await codeTool!.handler({action: 'status'}, CTX);
   assert.equal(result.isError, undefined, result.content);
 

@@ -161,9 +161,10 @@ describe('① 全量回传：历史里有几条，请求里就有几条（v73 �
     assert.equal(b, a);
   });
 
-  test('RENDER_VERSION 递到 88（发言工具显式 to 与已投递/未投递回执）', () => {
-    assert.equal(RENDER_VERSION, '88');
-    assert.equal(render(baseInput(logOfSteps(['x']))).context.renderVersion, '88');
+  test('当前请求模板为 v100（临时提示的分割线与外部消息边界）', () => {
+    // v114：桌面 SELF_BRIEF §7 长期记忆/文件维护新口径（2026-12-16 14:58）。
+    assert.equal(RENDER_VERSION, '114');
+    assert.equal(render(baseInput(logOfSteps(['x']))).context.renderVersion, RENDER_VERSION);
   });
 
   test('缺省口径 = 不限字符 + 区外照旧全传；显式旧上限仍可用于回放', () => {

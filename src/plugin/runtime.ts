@@ -40,7 +40,7 @@ export function pluginCompositionRevision(packages: readonly PluginPackage[]): s
   return hash.digest('hex');
 }
 
-export function composePluginRuntime(manager: PluginManager, extraLaunchers?: readonly string[]): PluginRuntimeComposition {
+export function composePluginRuntime(manager: PluginManager, extraLaunchers?: readonly string[], workspaceRoot = process.cwd()): PluginRuntimeComposition {
   const packages = manager.active();
   const hooks = composePluginHooks(packages);
   const hookProbes = manager.hookProbes().flatMap((pkg) => {
@@ -54,7 +54,7 @@ export function composePluginRuntime(manager: PluginManager, extraLaunchers?: re
   return {
     packages,
     revision: pluginCompositionRevision(packages),
-    skillRoots: composePluginSkillRoots(packages),
+    skillRoots: composePluginSkillRoots(packages, workspaceRoot),
     hookEntries: [...hooks.entries, ...hookProbes],
     mcpServers: mcp.servers,
     warnings: [...manager.list().flatMap((view) => view.problems), ...hooks.warnings, ...mcp.warnings],

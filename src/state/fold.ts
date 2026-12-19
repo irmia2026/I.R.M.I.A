@@ -311,6 +311,7 @@ export function applyOne(p: Projection, e: AppEvent, onSkip?: FoldSkipHandler): 
       const { turn, wakeSeqs } = e.data;
       const claimed = new Set(wakeSeqs);
       p.pending = p.pending.filter(x => !claimed.has(x.wakeSeq));
+      if (e.data.reason === 'conversation-blocked') break;
       // **并集，不是覆盖**（2026-10-02）：同一轮可以**分批认领**——turn 进行中被打断时，
       // 那条"已经送到她眼前"的唤醒也要记进这一轮的账，否则它留在 pending 里，
       // 下一轮会被再认领一次，她就得把同一个问题再答一遍（docs/review.md 的「未了结」）。

@@ -251,7 +251,7 @@ extension _LogsOps on _LogsPageState {
   Widget traceTab(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(26, 16, 26, 30),
+      padding: const EdgeInsets.fromLTRB(26, 16, 26, 21),
       children: [
         _card(
           context,

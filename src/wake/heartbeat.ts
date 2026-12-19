@@ -138,8 +138,9 @@ export const HEARTBEAT_SHAPE_ALPHA = 1.1;
 const ALPHA_SEARCH_MIN = 1e-6;
 
 /**
- * α 的搜索上界：256 时默认区间（5/60/1）的解析均值已经是 59.99 分钟，
- * 覆盖得住配置允许的最大目标（< ceil，即整数 59）。α 再大只是把均值推向 ceil 的极限。
+ * α 的搜索上界：256 时默认区间（5/60/1）的解析均值已经是 59.99 分钟。
+ * 2026-12-16 取消 59 分钟上限后，大于 ceil 的目标会自动扩 ceil；α 仍封顶 256，
+ * 极端巨大的目标若够不着会落在搜索边界（摘要里的解析均值为准）。
  */
 const ALPHA_SEARCH_MAX = 256;
 
@@ -164,6 +165,14 @@ const MIN_DELAY_MS = 1_000;
 
 /** 定时器上限（约 30 天）：防止荒唐配置让 setTimeout 溢出成"立刻触发" */
 const MAX_DELAY_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * 凌晨加倍：00:00–06:00（配置时区）内，安静下限/上限/抽签 tick/目标均值全部 ×2，
+ * 因而实际心跳间隔分布整体翻倍。默认 0 点开始、6 点结束；与用户 2026-12-16 的要求一致。
+ */
+export const HEARTBEAT_NIGHT_START_HOUR = 0;
+export const HEARTBEAT_NIGHT_END_HOUR = 6;
+export const HEARTBEAT_NIGHT_MULTIPLIER = 2;
 
 // ──────────────────────────────── 对外类型 ────────────────────────────────
 
@@ -244,6 +253,12 @@ export interface HeartbeatOptions {
   clearTimer?: (handle: unknown) => void;
   /** 诊断输出 */
   onDebug?: (line: string) => void;
+  /** IANA 时区（配置 timezone）；夜里加倍按它的本地小时判断，缺省用进程本地时区 */
+  timezone?: string;
+  /** 以下三项只给测试/未来配置留口；默认 0–6 点 ×2 */
+  nightStartHour?: number;
+  nightEndHour?: number;
+  nightMultiplier?: number;
 }
 
 // ──────────────────────────────── 概率模型（纯函数，可单测） ────────────────────────────────
@@ -372,6 +387,10 @@ export class Heartbeat {
   private readonly floorMs: number;
   private readonly ceilMs: number;
   private readonly tickMs: number;
+  private readonly timezone: string | null;
+  private readonly nightStartHour: number;
+  private readonly nightEndHour: number;
+  private readonly nightMultiplier: number;
   /**
    * 形状指数 α：**构造时定死**（给了目标均值就是解出来的，否则是兜底/注入值）。
    * 它不是热更点——改频率改的是配置里的目标均值，重启后在这里重新解一次。
@@ -399,7 +418,7 @@ export class Heartbeat {
     this.projection = options.projection;
     this.floorMs = normalizeDuration(options.floorMs ?? DEFAULT_HEARTBEAT_FLOOR_MS, DEFAULT_HEARTBEAT_FLOOR_MS);
     // 上限低于下限是配置写反了：取上限 = 下限（更快的节律不危险，静默更久才危险）
-    this.ceilMs = Math.max(this.floorMs, normalizeDuration(options.ceilMs ?? DEFAULT_HEARTBEAT_CEIL_MS, DEFAULT_HEARTBEAT_CEIL_MS));
+    let ceilMs = Math.max(this.floorMs, normalizeDuration(options.ceilMs ?? DEFAULT_HEARTBEAT_CEIL_MS, DEFAULT_HEARTBEAT_CEIL_MS));
     // 抽签节奏不许超过 floor：否则"最早的一拍"会晚于下限，下限就不再是下限
     this.tickMs = Math.min(
       this.floorMs,
@@ -410,6 +429,17 @@ export class Heartbeat {
     //   ② 没给 ⇒ 用注入的 shapeAlpha，再没有就用兜底常量 HEARTBEAT_SHAPE_ALPHA。
     // 目标非法（非有限/非正）时按"没给"处理：宁可用标定好的兜底 α，也不要拿 NaN 去算概率。
     const targetMeanMs = options.targetMeanMs;
+    // 取消 59 分钟上限：目标均值允许超过 ceil。模型要达到更高均值必须有更长的尾巴，
+    // 因此把有效 ceil 扩到 target + 原来的 (ceil−floor)（保持原来的相对形状/α 可解）。
+    if (Number.isFinite(targetMeanMs) && (targetMeanMs as number) > 0 && (targetMeanMs as number) >= ceilMs) {
+      ceilMs = (targetMeanMs as number) + Math.max(this.tickMs, ceilMs - this.floorMs);
+    }
+    this.ceilMs = ceilMs;
+    this.timezone = typeof options.timezone === 'string' && options.timezone.trim() !== '' ? options.timezone.trim() : null;
+    this.nightStartHour = Number.isFinite(options.nightStartHour) ? options.nightStartHour as number : HEARTBEAT_NIGHT_START_HOUR;
+    this.nightEndHour = Number.isFinite(options.nightEndHour) ? options.nightEndHour as number : HEARTBEAT_NIGHT_END_HOUR;
+    this.nightMultiplier = Number.isFinite(options.nightMultiplier) && (options.nightMultiplier as number) > 0
+      ? options.nightMultiplier as number : HEARTBEAT_NIGHT_MULTIPLIER;
     if (Number.isFinite(targetMeanMs) && (targetMeanMs as number) > 0) {
       this.targetMeanMs = targetMeanMs as number;
       this.alpha = solveHeartbeatAlpha(this.floorMs, this.ceilMs, this.tickMs, this.targetMeanMs);
@@ -482,7 +512,33 @@ export class Heartbeat {
 
   /** 静默时长（毫秒）：安静不满 tick 的部分不补，取整到 tick 的整数倍 */
   private quietRoundedMs(quietMs: number): number {
-    return quietMs - (quietMs % this.tickMs);
+    return quietMs - (quietMs % this.effectiveTickMsAt(this.now().getTime()));
+  }
+
+  private hourAt(ms: number): number {
+    if (this.timezone !== null) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+          timeZone: this.timezone, hour: '2-digit', hourCycle: 'h23',
+        }).formatToParts(new Date(ms));
+        const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? Number.NaN);
+        if (Number.isFinite(hour)) return hour % 24;
+      } catch { /* 非法时区回退本地时间 */ }
+    }
+    return new Date(ms).getHours();
+  }
+
+  private nightScaleAt(ms: number): number {
+    if (this.nightMultiplier === 1 || this.nightStartHour === this.nightEndHour) return 1;
+    const hour = this.hourAt(ms);
+    const inNight = this.nightStartHour < this.nightEndHour
+      ? hour >= this.nightStartHour && hour < this.nightEndHour
+      : hour >= this.nightStartHour || hour < this.nightEndHour;
+    return inNight ? this.nightMultiplier : 1;
+  }
+
+  private effectiveTickMsAt(ms: number): number {
+    return this.tickMs * this.nightScaleAt(ms);
   }
 
   /**
@@ -502,7 +558,7 @@ export class Heartbeat {
     this.running = true;
     const nowMs = this.now().getTime();
     this.quietSinceMs = referenceActivityMs(this.projection ?? null, nowMs);
-    this.nextTickAtMs = this.quietSinceMs + this.tickMs;
+    this.nextTickAtMs = this.quietSinceMs + this.effectiveTickMsAt(nowMs);
     this.arm(this.nextDelayMs());
   }
 
@@ -521,8 +577,9 @@ export class Heartbeat {
     if (!this.running) return;
     const nowMs = this.now().getTime();
     this.quietSinceMs = nowMs;
-    this.nextTickAtMs = nowMs + this.tickMs;
-    this.arm(this.tickMs);
+    const tickMs = this.effectiveTickMsAt(nowMs);
+    this.nextTickAtMs = nowMs + tickMs;
+    this.arm(tickMs);
   }
 
   // ── 内部 ──
@@ -537,17 +594,22 @@ export class Heartbeat {
   private roll(): HeartbeatFiring | null {
     const nowMs = this.now().getTime();
     const quietMs = Math.max(0, nowMs - this.quietSinceMs);
-    const probability = heartbeatProbability(this.quietRoundedMs(quietMs), this.floorMs, this.ceilMs, this.alpha);
+    const scale = this.nightScaleAt(nowMs);
+    const floorMs = this.floorMs * scale;
+    const ceilMs = this.ceilMs * scale;
+    const tickMs = this.tickMs * scale;
+    const quietRounded = quietMs - (quietMs % tickMs);
+    const probability = heartbeatProbability(quietRounded, floorMs, ceilMs, this.alpha);
     if (probability <= 0) {
       this.emitDebug(`[心跳] 安静 ${(quietMs / 1000).toFixed(0)}s 不足下限，不抽签`);
-      this.nextTickAtMs = nowMs + this.tickMs;
+      this.nextTickAtMs = nowMs + tickMs;
       return null;
     }
     const roll = this.random();
     this.lastRoll = { probability, roll };
     if (!(roll < probability)) {
       this.emitDebug(`[心跳] 未命中（安静 ${(quietMs / 60_000).toFixed(1)} 分钟，p=${probability.toFixed(3)}，roll=${roll.toFixed(3)}）`);
-      this.nextTickAtMs = nowMs + this.tickMs;
+      this.nextTickAtMs = nowMs + tickMs;
       return null;
     }
     const decision = this.evaluatePolicy();
@@ -560,7 +622,7 @@ export class Heartbeat {
     }
     this.beat += 1;
     this.quietSinceMs = nowMs;
-    this.nextTickAtMs = nowMs + this.tickMs;
+    this.nextTickAtMs = nowMs + tickMs;
     return {
       quietSeconds: this.quietSeconds(),
       // 空拍只在这里递增：+1 落进事件，外部事件到达时由折叠归零。**不再参与节律**，仅供诊断

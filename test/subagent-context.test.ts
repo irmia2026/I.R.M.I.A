@@ -56,7 +56,7 @@ async function make(t: TestContext, options: {
     contextLimit: options.contextLimit ?? 100_000, compactAt: 0.5,
   }]}), 'utf8');
   const registry = new ToolRegistry();
-  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'report', 'delegate', 'subagent', 'task']) {
+  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'report', 'subagent', 'task']) {
     registry.register(tool(name));
   }
   const config = defaultConfig(dir);

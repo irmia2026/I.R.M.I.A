@@ -1,6 +1,9 @@
 /**
  * 关系档案的**索引注入**（v78）——`src/persona/relationship.ts` + `src/model/render.ts`。
  *
+ * 2026-12-16：运行时旧索引注入路径已摘除（改走文件关系本卡）；真实 RealLoop 的用例改为
+ * 断言旧 md 不再进请求，其余纯渲染/解析用例保留给旧日志回放与解析口径回归。
+ *
  * 用户 2026-10-22 的原话（这一版的全部判据）：
  * > 「改为类同记忆索引吧。」（指 `persona/RELATIONSHIPS/*.md` 的注入方式）
  * > 「你这个提示词会导致反复读啊。不要给指令。」（同日追加裁定：索引里只陈述事实）
@@ -105,70 +108,24 @@ describe('v78①：命中关系档案的那一拍，请求体里只有索引', (
     '',
   ].join('\n');
 
-  test('真 RealLoop 的一拍：请求体含 `persona/RELATIONSHIPS/…` 与「N 字」，不含正文任一整行', async () => {
-    // 走 `makeRealWakeRig`（真 RealLoop + 真 agent-loop + 真 render，只有模型是假的）：
-    // 这条判据问的是"她那一刻真收到的请求里有没有正文"，替身台子答不了。
+  test('真 RealLoop：旧路径的关系本索引注入已摘除，旧 md 不再进固定块', async () => {
+    // 2026-12-16：旧关系档案索引注入路径（无 externalConversations 的固定块兜底）已随旧关系本一起摘除。
+    // 这个用例只钉"退役"：旧 md 即使还在盘上，也不得再作为旧索引进请求。
     const rig = await makeRealWakeRig({ stream: [{ text: '', toolCalls: [] }] });
     try {
       const relDir = join(rig.dir, 'data', 'persona', 'RELATIONSHIPS');
       mkdirSync(relDir, { recursive: true });
-      const relPath = join(relDir, '索引测试人.md');
-      writeFileSync(relPath, BODY, 'utf8');
-      // 期望值**从盘上那份文件算**（不写死字数 / 小节名）：夹具与真档案走同一条解析路径
-      const onDisk = readFileSync(relPath, 'utf8');
-      const chars = charCountOf(onDisk);
-      const sectionNames = sectionNamesOf(onDisk);
+      writeFileSync(join(relDir, '索引测试人.md'), BODY, 'utf8');
       rig.append('wake/manual', { note: '帮我看看日志', person: '索引测试人' });
       await rig.tick();
 
       const heavy = rig.requests.filter((item) => item.lane === 'heavy');
       assert.equal(heavy.length, 1, `这一拍应当恰好一次 heavy 请求，实际 ${heavy.length} 次`);
       const body = JSON.stringify(heavy[0]!.request);
-
-      // 正向：路径与字数都在（这两个数就是"她能不能去读、值不值得去读"的判据）
-      assert.ok(body.includes('persona/RELATIONSHIPS/索引测试人.md'), '索引行必须给正文的路径');
-      assert.ok(body.includes(`${chars} 字`), `索引行必须给字数（${chars} 字）`);
-      assert.ok(body.includes(`小节：${sectionNames.join(' / ')}`), '索引行要给小节名（前 3 个）');
-      assert.ok(
-        body.includes('如已在上下文中，则不需再读。'),
-        '第二行只注明"如已在上下文中，则不需再读"——陈述事实，不是指令',
-      );
-
-      // 反向：正文的**任一整行**都不许进请求体（不是"整篇不在"，是"一行都不许"）
-      const lines = BODY.split('\n').filter((line) => line.trim() !== '');
-      assert.ok(lines.length >= 4, '夹具里要有足够多的正文行');
-      for (const line of lines) {
-        assert.equal(body.includes(line), false, `正文整行进请求体了：${line}`);
+      assert.equal(body.includes('[关系档案'), false, '旧关系档案索引不再注入');
+      for (const line of BODY.split('\n').filter((line) => line.trim() !== '')) {
+        assert.equal(body.includes(line), false, `旧 md 正文进了请求体：${line}`);
       }
-      // 标签行本身还在（认层靠它，测试与诊断也靠它）
-      assert.ok(body.includes('[关系档案 · 索引测试人]'));
-      // 固定块里那一段到此为止：索引行 + 契约行，没有第三行正文
-      const block = (heavy[0]!.request.input as Array<{ content?: unknown }>)
-        .map((item) => (typeof item.content === 'string' ? item.content : ''))
-        .find((text) => text.startsWith(TURN_BLOCK_BANNER)) ?? '';
-      const start = block.indexOf('[关系档案 · 索引测试人]');
-      assert.ok(start >= 0, '固定块里要有关系档案这一段');
-      const section = block.slice(start).split(`\n\n${SECTION_RULE}\n\n`)[0]!.trimEnd();
-      assert.equal(
-        section,
-        '[关系档案 · 索引测试人]\n'
-        + '- persona/RELATIONSHIPS/索引测试人.md · '
-        + `${chars} 字 · 小节：${sectionNames.join(' / ')}\n`
-        + '  如已在上下文中，则不需再读。',
-        '这一段逐字节就是"标签行 + 索引行 + 事实行"三行，多一行都算把正文带回来了',
-      );
-      // 这一段的**全部**读取指令判据（用户：「不要给指令」「会导致反复读」）。
-      // ⚠ 只能断言这一段，不能断言整份请求：`safe_read` 是工具名，`tools` 清单里必然出现。
-      assert.equal(
-        (section.match(/safe_read/gu) ?? []).length,
-        0,
-        `这一段里 safe_read 出现 0 次（现在有）：\n${section}`,
-      );
-      assert.equal(
-        (section.match(/必须先|要读/gu) ?? []).length,
-        0,
-        `这一段里"必须先 / 要读"出现 0 次（现在有）：\n${section}`,
-      );
     } finally {
       rig.dispose();
     }

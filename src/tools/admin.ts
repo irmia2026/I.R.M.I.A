@@ -52,15 +52,18 @@ import {
   greyHarborReplyUrlOf, parseGreyHarborReplyUrl,
 } from '../channel/greyharbor.ts';
 import { CHAT_TYPE_LABELS, channelForNamespace, normalizeSid, parseSid, sessionLabelOf, type SessionEntry } from '../channel/sessions.ts';
+import { archiveSentImage } from '../channel/attachment-store.ts';
+import type { NewUserInput } from '../channel/user-input.js';
 // 群里动静（notice）的形状与**逐字行文**都只有一处实现（`noticeLineText`）：这里只负责
 // "给它一个查得到名字的口"，不另写一份渲染（两处各写一遍迟早给出两种说法）
 import { noticeLineText, type ChannelNoticeView, type NoticeNamer } from '../channel/self-identity.ts';
 // 「我做过」那一行的**逐字**也只有一处实现（`selfActionLineText`）；这里只给它一个查群名的口
 import { selfActionLineText, type ChannelSelfActionView, type SelfActionNamer } from '../channel/self-action.ts';
-import { renderExternalEvent } from '../model/render.ts';
+import { EXTERNAL_EVENT_CLOSE, EXTERNAL_EVENT_OPEN, renderExternalEvent } from '../model/render.ts';
 import { normalizePersonaAsset } from '../persona/loader.ts';
+import { validateRelationshipBookText, relationshipBookConflicts, totalLimitOfKind } from '../persona/relationship-book.ts';
 // 待办的载体只有一处：`STATE.md` 的两节。解析 / 渲染 / 最小替换都在那个模块里（不在这里另写一份）
-import { TODO_SECTIONS, planTodoWrite } from '../persona/todo-state.ts';
+import { TODO_SECTIONS, extractTodoItems, planTodoWrite } from '../persona/todo-state.ts';
 import { charCount, splitForChat } from './chat-split.ts';
 // 局部替换复用 safe_edit 的编辑内核（匹配 / 消歧 / 行号前缀防呆）：两处各写一套，
 // "找不到怎么办、多匹配怎么办"迟早给出两种答案——那种不一致只有她撞上时才会被发现。
@@ -249,6 +252,13 @@ const SPEAK_TOTAL_BUDGET_MS = 90_000;
 
 /** 打断检查的粒度：等待被切成小片，每片看一眼"他是不是又说话了" */
 const SPEAK_INTERRUPT_POLL_MS = 100;
+export const SPEAK_TURN_DEFERRED = '本轮已让位，未发送这条发言。';
+
+export function speakInterruptionLabel(input: NewUserInput | null): string {
+  if (input?.queuedAtTurnStart === true) return '发言暂缓。本会话还有排队中的消息。';
+  return input === null ? '发言被打断：他紧接着又发来一条消息。'
+    : `发言被打断：他紧接着又补了一句「${input.text}」。`;
+}
 
 /** 发言节奏的缺省值（与 config.ts 的 SpeakConfig 默认一致；未接配置的调用方走这条） */
 const DEFAULT_SPEAK_TYPING = { typingEffect: true, charsPerMinute: 90 } as const;
@@ -349,6 +359,24 @@ export function setSleepForTest(fn: ((ms: number) => Promise<void>) | null): voi
  */
 export type AdminEventEmitter = (type: string, data: unknown, visibility?: Visibility) => void;
 
+/**
+ * 投递失败的**内部诊断**信息：只给宿主日志，不改变给模型的回执。
+ *
+ * 为什么要留：`speakFailureReason` 会把不认识的平台错误压成「原因不明」；
+ * 回执里不能带原始 JSON，但排障时必须能拿到它的原话（例如主动消息被拒、HTTP 200 空响应）。
+ */
+export interface DeliveryFailureInfo {
+  where: 'speak' | 'report' | 'send_media';
+  /** 目标会话 sid / 回投地址 */
+  target: string;
+  /** 通道原始失败原因（可能是 `HTTP 400 code=…`、超时、DNS 等） */
+  reason: string;
+  /** 已经真的发出去几条（0 = 一条都没成） */
+  sent: number;
+  /** 这一次一共有几条要发 */
+  total: number;
+}
+
 export interface PersonaUpdatedPayload {
   /** 相对 personaRoot 的路径，统一用 `/` 分隔，跨平台一致 */
   file: string;
@@ -358,6 +386,8 @@ export interface PersonaUpdatedPayload {
 }
 
 export interface SpeakSentPayload {
+  media?: { type: string; name?: string; previewRef?: string };
+  recordedBubbles?: true;
   channel: SpeakChannel;
   chars: number;
   /** 投递到了哪个会话（`log` 路不带：那是本机对话流，没有会话 id） */
@@ -419,8 +449,10 @@ export function deliverToSession(input: {
   sid: string;
   /** 送出去的**完整文本**（切分是投递的属性：多段气泡也只写这一份整段） */
   text: string;
+  media?: NonNullable<SpeakSentPayload['media']>;
   /** 这段文本在那边被切成了几条气泡（1 = 一次说完） */
   parts?: number;
+  recordedBubbles?: true;
   /** `speak/sent.chars`：中文计字口径，与既有回执一致 */
   chars?: number;
   /** 哪一次工具调用发的（`read_channel` 按它归并；`tool/call.callId` 同源） */
@@ -440,7 +472,9 @@ export function deliverToSession(input: {
     chars: input.chars ?? input.text.length,
     sid: input.sid,
     text: input.text,
+    ...(input.media === undefined ? {} : { media: input.media }),
     spokenParts: input.parts ?? 1,
+    ...(input.recordedBubbles === true ? { recordedBubbles: true } : {}),
     ...(input.callId === undefined ? {} : { callId: input.callId }),
     ...(input.turn === undefined ? {} : { turn: input.turn }),
     // 空串与缺席**分开**：通道层已经把"给不出"归一成缺席了（不带这一格），
@@ -605,6 +639,8 @@ export type ReplyOutcome =
      * 「@ 到底亮没亮」。不说，就是留一个"以为发出去了、其实没 @ 到"的静默失败。
      */
     note?: string;
+    /** Actual text when an outbound adapter hook changes the requested payload. */
+    deliveredText?: string;
     /**
      * 平台回的**这条消息**的 id（2026-10-12 补；原样来自通道层 `SendOutcome.messageId`）。
      *
@@ -617,7 +653,7 @@ export type ReplyOutcome =
      */
     messageId?: string;
   }
-  | { ok: false; status?: number; reason: string };
+  | { ok: false; status?: number; reason: string; cancelled?: true };
 export interface ReplyPoster {
   post(target: ReplyTarget, text: string): Promise<ReplyOutcome>;
 }
@@ -696,7 +732,8 @@ export interface MediaRequest {
  * `msg_type=7` 发，两步都在宿主那边完成）。没接线时如实报"没有接线"，不假装发过。
  */
 export interface MediaPoster {
-  post(target: ReplyTarget, media: MediaRequest): Promise<ReplyOutcome>;
+  /** canSend 会在通道真正提交消息前再检查，上传不算提交。 */
+  post(target: ReplyTarget, media: MediaRequest, canSend?: () => boolean): Promise<ReplyOutcome>;
 }
 
 /**
@@ -714,6 +751,8 @@ export type AttachmentResolver = (input: {
 // ──────────────────────────────── 选项 ────────────────────────────────
 
 export interface AdminToolsOptions {
+  /** 生效数据目录；用于与文件工具共享具名路径别名。 */
+  dataDir?: string;
   /** 定时器存储（注入） */
   timers: TimerStore;
   /** 事件写入口（注入），必填：没有它这些动作就不可复盘 */
@@ -756,6 +795,12 @@ export interface AdminToolsOptions {
   inputNotify?: InputNotifyPoster;
   /** persona 写入后的副作用钩子：刷新人格缓存、重算 personaHash */
   onPersonaUpdated?: (payload: PersonaUpdatedPayload) => void;
+  /**
+   * 投递失败时的**内部诊断口**（2026-12-01）：把通道原始失败原因交给宿主日志，
+   * 便于查「偶尔发送失败」到底是被平台拒了、token 废了还是网络断了。
+   * 不配置 = 不记；它不改变任何回执，也不写事件日志。
+   */
+  onDeliveryFailure?: (info: DeliveryFailureInfo) => void;
   /** 清单变更后的副作用钩子：投影/注入层据此刷新 */
   onTodoUpdated?: (items: readonly TodoItem[]) => void;
   /**
@@ -786,6 +831,7 @@ export interface AdminToolsOptions {
    * 没接线时 read_channel 照常可用，只是读不到自己的发言（不假装她没说过）。
    */
   channelSpokenReader?: ChannelSpokenReader;
+  qqGroupRecall?: boolean;
   /**
    * 这个会话里**发生过的事**（`channel/notice`：管理动作/入群退群/撤回……）——`read_channel` 用。
    *
@@ -1356,7 +1402,7 @@ function ageSpanText(ms: number): string {
 }
 
 /**
- * 行尾那个 id 单元的 sigil：`·m<平台消息 id>`（**只对 OneBot 族印**，判据在 `renderReadBatch`）。
+ * 行尾平台消息 id 的标识（显示条件见 renderReadBatch）。
  *
  * 为什么是 `·m` 这个形态（三条都是"与既有含义不打架"）：
  *   · **不能用 `#`**：`#` 在这一屏的世界里已经是"平台 message id"——别人引用某条时适配器
@@ -1484,9 +1530,7 @@ function speakFailureReason(reason: string, sent: number, total: number): string
  * 现在当场说破"没返回 id ⇒ 撤回可能做不到"，并把判据（回执里带 `·m<id>` 才算拿得到）与
  * 规矩（发之前先确认，不返回就别承诺）一并写给她——她**下一次**动手之前就知道要确认什么。
  *
- * 官方门那一串 `ROBOT1.0_…` 同样只在这里印（**不进 `read_channel`**：那一屏按通道开关，
- * 理由见 `renderReadBatch` 的 `printIds`）。它今天没有撤回路径，所以正向那句只说"id 是什么、
- * 拿它撤/查"，**不保证撤得掉**——能不能撤是通道能力，不是这一句能替她答的。
+ * 官机群撤回需要授权且有时间限制，拿到 ID 不等于可撤回。
  */
 export function mediaReceiptIdLine(messageId: string | undefined): string {
   if (messageId === undefined || messageId === '') {
@@ -1921,15 +1965,21 @@ function resolvePersonaPath(root: string, relative: string): { absolute: string;
       `file 必须是 persona/ 内的相对路径（例如 "STATE.md" 或 "RELATIONSHIPS/alex.md"），不接受绝对路径或盘符：${relative}`,
     );
   }
-  const segments = normalized.split('/');
-  if (segments.some((segment) => segment === '..')) {
+  const rawSegments = normalized.split('/');
+  if (rawSegments.some((segment) => segment === '..')) {
     throw new ToolArgumentError('file', `file 不得包含 ".." 上升段：${relative}`);
   }
-  if (segments.some((segment) => segment === '')) {
+  if (rawSegments.some((segment) => segment === '')) {
     throw new ToolArgumentError('file', `file 含空路径段（重复的 "/"）：${relative}`);
   }
+  // `.` 段无意义但会绕过按固定字符串判断的 RELATIONSHIPS 校验（`RELATIONSHIPS/./甲.md`）：
+  // 在这里折叠成规范相对路径，后续所有门与展示都用同一份 canonical。
+  const segments = rawSegments.filter((segment) => segment !== '.');
+  if (segments.length === 0) {
+    throw new ToolArgumentError('file', `file 解析后没有有效文件名：${relative}`);
+  }
 
-  const absolute = resolve(root, normalized);
+  const absolute = resolve(root, ...segments);
   if (!isInside(root, absolute)) {
     throw new ToolArgumentError('file', `file 解析后落在 persona/ 之外：${relative}`);
   }
@@ -2148,7 +2198,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       '改你自己的人格资产（persona/*.md）——persona/ 唯一写通道。'
       + 'IDENTITY.md、CONSTITUTION.md 只读；STYLE.md 只能写 proposals/STYLE.md 提提案；'
       + 'STATE.md、RELATIONSHIPS/*.md 可直接写。给 content 整体替换，或给 old/new 只换那一段'
-      + '（改动同样记 persona/updated）；按需层超 2KB 警告。',
+      + '（改动同样记 persona/updated）；关系本格式见 SELF_BRIEF；按需层超 2KB 警告。',
     parameters: {
       type: 'object',
       properties: {
@@ -2268,6 +2318,28 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
               : '');
         }
         const content = normalizePersonaAsset(rawContent);
+        // 关系本是固定格式文档：写入前硬校验（字段/元数据/字数），不合法一个字节都不写。
+        let relationshipNote = '';
+        if (/^RELATIONSHIPS\/[^/]+\.md$/iu.test(target.display)) {
+          const check = validateRelationshipBookText(content, target.display);
+          if (!check.ok) {
+            return errorResult(
+              `关系本未写入：${check.errors.join('；')}。`
+              + `\n当前正文 ${check.totalChars} 字；规则：单人 ≤300、群 ≤500 字，字段/元数据见 SELF_BRIEF 或示例。`,
+              TOOL_ERROR_CODES.invalidArgs,
+            );
+          }
+          const conflicts = relationshipBookConflicts(dirname(target.absolute), basename(target.absolute), content);
+          if (conflicts.length > 0) {
+            return errorResult(
+              `关系本未写入：${conflicts.join('；')}。`
+              + '\n提示：同一个 sid/identity 只能属于一本关系本。先在原书移除它们（或用桌面管理页的「绑定关系本」一步迁移），再写入目标本。',
+              TOOL_ERROR_CODES.invalidArgs,
+            );
+          }
+          const book = check.book!;
+          relationshipNote = `\n[关系本] ${book.meta.kind === 'person' ? '单人' : '群'}；正文 ${check.totalChars}/${totalLimitOfKind(book.meta.kind)} 字`;
+        }
 
         const bytes = Buffer.byteLength(content, 'utf8');
         if (bytes > PERSONA_HARD_LIMIT_BYTES) {
@@ -2294,6 +2366,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         }
         const head = `已写入 ${target.display}：${bytes} 字节，sha256 ${diffHash.slice(0, 16)}，已记录 persona/updated。`
           + editNote
+          + relationshipNote
           + (content === rawContent
             ? ''
             : '\n[已规范化] 行尾统一为 LF、去掉了 BOM 与多余尾部空行。'
@@ -2697,6 +2770,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     // 120s：里面按人打字的节奏等（一趟最多 90s），再加三路投递的网络时间
     timeoutMs: 120_000,
     handler: async (rawArgs, ctx): Promise<ToolHandlerResult> => {
+      if (ctx.isTurnDeferred?.() === true) return okResult(SPEAK_TURN_DEFERRED);
       try {
         const args = argsRecord(rawArgs, 'speak');
         const text = requiredString(args, 'text', { maxLength: SPEAK_TEXT_HARD_MAX });
@@ -2774,13 +2848,16 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         const perCharMs = typing.typingEffect ? 60_000 / typing.charsPerMinute : 0;
         /** 这一条投递回执的归并键：`read_channel` 按它把一次 speak 归成一行（见 SpeakSentPayload） */
         const spokenKey = { callId: ctx.callId, turn: ctx.turn };
-        // 本次发言的插话基准：取的是"我开口那一刻"的计数，之后只有**又**有人开口才算被打断
+        // 生产以产生本次调用的请求为界：思考/工具期间的新输入也能在第一段之前拦住旧回复。
+        // 独立调用方未提供请求水位时，保留原有 epoch 兼容路径。
         const epochOf = ctx.interruptEpoch;
-        const probe = epochOf === undefined ? null : { epoch: epochOf, start: epochOf() };
+        const probe = ctx.newUserInput !== undefined
+          ? { epoch: () => ctx.newUserInput!(requestedTo) === null ? 0 : 1, start: 0 }
+          : epochOf === undefined ? null : { epoch: epochOf, start: epochOf() };
         let waitedMs = 0;
         let sent = 0;
         let emitted = 0;
-        let interrupted = false;
+        let interrupted = probe !== null && probe.epoch() !== probe.start;
         /** IM 那一路的失败原因（null = 没失败）；一旦失败就不再试后面的段，但日志照落 */
         let imFailure: string | null = null;
         /**
@@ -2818,6 +2895,18 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           const id = deliveredMessageIds.find((value) => value !== '');
           return id === undefined ? {} : { messageId: id };
         };
+        const recordDelivered = (wordCount: number): void => {
+          if (target === null || deliveredSegments.length === 0) return;
+          emit('speak/sent', deliverToSession({
+            sid: target.url,
+            chars: wordCount,
+            text: deliveredSegments.join(''),
+            parts: deliveredSegments.length,
+            recordedBubbles: true,
+            ...deliveredIdKey(),
+            ...spokenKey,
+          }) satisfies SpeakSentPayload);
+        };
         /** IM 那一路带回来的降级提醒（形态变了，但话发出去了）：要进回执 */
         let imNote: string | null = null;
         /** 一段都没开始发之前不许取消——见循环开头那段说明 */
@@ -2827,8 +2916,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // 两个条件缺一不可：有目标（没目标就没有会话可显示状态）且**真打算说话**
         //（走到这里说明过了硬门、目标也合法）。被硬门退回的那次一个字都不发，
         // 那就不该先亮一个"正在输入"再什么都不说。
-        if (target !== null && segments.length > 0) await notifyTypingBeforeSpeaking(target);
+        if (!interrupted && target !== null && segments.length > 0) await notifyTypingBeforeSpeaking(target);
         for (let index = 0; index < segments.length; index += 1) {
+          if (interrupted) break;
           const segment = segments[index]!;
           // 每段开头都回头看一眼"他是不是又开口了"，而不是只在等待里看。
           //
@@ -2837,9 +2927,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           // 那两个口子上，人插话进来她照样会把后面几段一口气吐完——节奏拦不住，只有这道显式的
           // 判断能拦。判据与轮流询**完全同源**（同一个计数、同一个基准），不会多打断一次。
           //
-          // 第一段之前不判（`started`）：计数若在"决定说这段话"之前就变了，那说明这次打断发生在
-          // 她开口之前——她还一个字都没出去，该不该说由她想。语义始终是"开口之后又来插话"。
-          if (started && probe !== null && probe.epoch() !== probe.start) {
+          // 请求感知路径在第一段前也判；旧的独立调用方只按本次开口后的 epoch 判断。
+          if ((started || ctx.newUserInput !== undefined) && probe !== null && probe.epoch() !== probe.start) {
             interrupted = true;
             break;
           }
@@ -2868,6 +2957,11 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             if (outcome.ok) {
               sent += 1;
               deliveredSegments.push(segment);
+              emit('external/speak-bubble', {
+                sid: target.url,
+                text: outcome.deliveredText ?? segment,
+                ...(outcome.messageId ? { messageId: outcome.messageId } : {}),
+              });
               // 平台回的 id 一并攒下来（通道给不出时是 undefined ⇒ 这一段不占位）
               if (outcome.messageId !== undefined && outcome.messageId !== '') {
                 deliveredMessageIds.push(outcome.messageId);
@@ -2880,35 +2974,34 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
         // 被打断：把"已经说了什么、什么没说"如实摆出来，再说清那不是故障
         if (interrupted) {
-          const spoke = options.userSpoke?.() ?? null;
-          // 销账：她是**因为看见这条**才被打断的，把它补记进本轮认领账——不记，它就一直
-          // 留在待办里，下一轮被重新认领、同一个问题再答一遍（docs/review.md「未了结」）。
-          // **只在这个分支里销账**：没被打断说明她没看见它，销了等于把那条消息整个吞掉。
-          if (spoke !== null) ctx.claimInterruption?.(spoke.wakeSeq);
+          const spoke: NewUserInput | null = ctx.newUserInput !== undefined
+            ? ctx.newUserInput(requestedTo) : options.userSpoke?.() ?? null;
+          // 生产循环：真被打断就让本轮收尾。不能只写在回执里——模型会继续调 speak，
+          // 而那条待处理输入还在 pending 里，下一次仍会被判成“又被打断”。
+          ctx.deferTurn?.();
+          // 生产不能用这条截短的回执认领原消息：完整消息/附件真正进下一份请求时再记账。
+          if (ctx.newUserInput === undefined && spoke !== null) ctx.claimInterruption?.(spoke.wakeSeq);
           // **已经吐出去的那几条，照样是"她说出去的话"**：收不回来，read_channel 里就该有
           // ——不记的话她会以为自己没说（而群里已经看到了）。只记送成的那些（`sent`），
           // 一个字都不多记；一条都没送成（本地那几段不算"发到那个会话"）就不写这条回执。
-          if (target !== null && sent > 0) {
-            emit('speak/sent', deliverToSession({
-              sid: target.url,
-              // 字数按中文计字口径（`charCount`：一个 emoji 算一个）——与整段那条回执同一个算法
-              chars: charCount(deliveredSegments.join('')),
-              // 攒下来的就是**真送成的那几段**（不补失败之后没发的那些）
-              text: deliveredSegments.join(''),
-              parts: sent,
-              // 这一段的平台 id（拿得到就带；一行只放一个，见 firstMessageIdOfDelivered）
-              ...deliveredIdKey(),
-              ...spokenKey,
-            }) satisfies SpeakSentPayload);
-          }
+          recordDelivered(charCount(deliveredSegments.join('')));
           const said = segments.slice(0, emitted).join('／');
           const unreleased = segments.slice(emitted);
           return okResult([
-            spoke === null ? '发言被打断：他刚发来新消息。' : `发言被打断：他刚说「${spoke.text}」。`,
+            ctx.newUserInput === undefined
+              ? (spoke === null ? '发言被打断：他刚发来新消息。' : `发言被打断：他刚说「${spoke.text}」。`)
+              : speakInterruptionLabel(spoke),
             `- 已经发出去的（收不回来了）：${emitted === 0 ? '一条都没发' : `${emitted} 条——${said}`}`,
             `- 没来得及发的（${unreleased.length} 条）：${numberedUnreleased(unreleased)}`,
             ...(imNote === null ? [] : [`- ${imNote}`]),
-            '别把剩下这半截硬接上去。先看他新说的是什么，重新组织语言再开口。',
+            ...(ctx.newUserInput === undefined
+              ? ['别把剩下这半截硬接上去。先看他新说的是什么，重新组织语言再开口。']
+              : spoke?.queuedAtTurnStart === true
+                ? ['本轮到此为止。下一轮会处理该会话尚未纳入的消息。']
+                : [
+                  '- 这一句可能是接着上一句的补字、改口，或把上一句的错字改过来，不一定是一个新问题；把整串当成一段话看。',
+                  '这一轮到此为止，下一轮会把他的整串话一起交给你，再完整回应。不要在同一轮里再补发这半截。',
+                ]),
           ].join('\n'));
         }
 
@@ -2931,6 +3024,14 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         }
 
         if (imFailure !== null) {
+          recordDelivered(charCount(deliveredSegments.join('')));
+          options.onDeliveryFailure?.({
+            where: 'speak',
+            target: target?.url ?? requestedTo,
+            reason: imFailure,
+            sent,
+            total: segments.length,
+          });
           // 保留已送出的段数与中文原因，便于判断能否重试。
           lines.push(`未投递，${speakFailureReason(imFailure, sent, segments.length)}`);
         } else if (target === null) {
@@ -2941,21 +3042,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           // ——补上整篇文本与段数，`read_channel` 才能把"她在这个会话里说过什么"读回来
           //（逐段的 `message/assistant` 里没有会话坐标，见 log/types.ts 的 SpeakSent.text）。
           //
-          // 文本取**实际发出去的那几段拼起来**（不是 `text` 原文）：切分会摘掉逗号句号、
-          // 还可能化开破折号，所以"她说的"与"发出去的"不是一个字节串。这里记的是后者
-          // ——read_channel 要回答的是"那边到底收到了什么"。代价是相邻两句之间没有标点
-          //（原句的句号被摘了），读起来是连着的；宁可她读到自己那口气的原样，也不替她补一个
-          // 她没打过的标点（那是往"她说过的话"里加字）。
-          const deliveredText = deliveredSegments.join('');
-          emit('speak/sent', deliverToSession({
-            sid: target.url,
-            chars,
-            text: deliveredText,
-            parts: segments.length,
-            // 整段跑完：id 是这一整段第一条气泡的（见 firstMessageIdOfDelivered）
-            ...deliveredIdKey(),
-            ...spokenKey,
-          }) satisfies SpeakSentPayload);
+          // 拼接实际发出的几段，保留分段时的标点处理结果。read_channel 据此显示对方收到的文字。
+          recordDelivered(chars);
           // 成功只回投递结论；正文长短不再改变回执。
           lines.push('已投递');
         }
@@ -3048,6 +3136,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           const note = degradeLineOf(outcome.note);
           if (note !== null) lines.push(note);
         } else {
+          options.onDeliveryFailure?.({
+            where: 'report', target: target.url, reason: outcome.reason, sent: 0, total: 1,
+          });
           lines.push(`失败，${speakFailureReason(outcome.reason, 0, 1)}`);
         }
         return okResult(lines.map((line) => `- ${line}`).join('\n'));
@@ -3085,7 +3176,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   const todo: ToolDefinition = {
     name: 'todo',
     description:
-      `清单写进 STATE.md 的「## ${TODO_SECTIONS[0]}」「## ${TODO_SECTIONS[1]}」两节`
+      `省略 items 查询完整清单。传 items 写进 STATE.md 的「## ${TODO_SECTIONS[0]}」「## ${TODO_SECTIONS[1]}」两节`
       + '（全量替换，[] 清空）：第一项进前者，记 `- [ ]`/`- [~]`/`- [x]`。'
       + '只动这两节，其余字节不变；两节不在就报错。',
     parameters: {
@@ -3106,7 +3197,6 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           },
         },
       },
-      required: ['items'],
       additionalProperties: false,
     },
     executionMode: 'parallel',
@@ -3115,7 +3205,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     handler: async (rawArgs, ctx): Promise<ToolHandlerResult> => {
       try {
         const args = argsRecord(rawArgs, 'todo');
-        const items = readTodoItems(args['items']);
+        const items = args['items'] === undefined ? null : readTodoItems(args['items']);
 
         // ① 读出她当前那份 STATE（todo 的载体就在里面）
         const target = resolvePersonaPath(personaRootOf(ctx), TODO_CARRIER_FILE);
@@ -3123,7 +3213,17 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         try {
           current = await readFile(target.absolute, 'utf8');
         } catch (err) {
-          return errorResultFromThrown(err, TOOL_ERROR_CODES.writeFailed);
+          return errorResultFromThrown(err, items === null ? 'E_READ_FAILED' : TOOL_ERROR_CODES.writeFailed);
+        }
+
+        if (items === null) {
+          const { items: currentItems, missingSections } = extractTodoItems(current);
+          if (missingSections.length > 0) {
+            return errorResult(`STATE.md 缺少清单小节：${missingSections.join('、')}。`, TOOL_ERROR_CODES.invalidArgs);
+          }
+          return okResult(currentItems.length === 0
+            ? '清单为空。'
+            : `当前完整清单（${currentItems.length} 项）：\n${currentItems.map(describeTodo).join('\n')}`);
         }
 
         // ② 规划：只换那两节的正文区间（失败即如实报错，一个字节都不写）
@@ -3325,6 +3425,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      * 判据与行首 `▶` **同一份**（都是 `mentioned` 这个集合）：有标记 ⇒ 有年龄格，一格不多一格不少。
      */
     mentionClock: { nowMs: number; watermark: number },
+    memberIds = false,
   ): string[] => {
     // 框的**开头与会话那一份同形**（`[external_event source=… chat=…`）：她认"这是别人说的话"
     // 靠的就是这个开头（装置自述里写着）。整批一个框，所以只写一次；`count=` 说明批里几条
@@ -3333,7 +3434,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     // 外部消息可当锚），而 source/chat 这两个键不该因此变成空——它们是这个框的形状。
     const chatLabel = CHAT_TYPE_LABELS[anchor.chatType] ?? anchor.chatType;
     const lines: string[] = [
-      `[external_event source=${anchor.channel} chat=${chatLabel} count=${batch.length}]`,
+      `${EXTERNAL_EVENT_OPEN} source=${anchor.channel} chat=${chatLabel} count=${batch.length}]`,
     ];
     // 每行的"谁"按**人**算：认得出名字就给名字，认不出给一个短代号（甲/乙/丙…，同一批内稳定）。
     // 绝不写会话名（那会让"谁说的"消失），也绝不写 openid（32 位乱码认不出是同一个人）。
@@ -3389,23 +3490,10 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      * （一个都没印就不该解释一个没出现的东西）。
      */
     let idCount = 0;
-    /**
-     * 这一屏要不要印平台消息 id —— **只对 OneBot 族**（`isOneBotFamilyChannel`，覆盖别名实例）。
-     *
-     * 为什么按通道开关、而不是无条件印：两扇门的 id 是两种完全不同的东西。实测（报告 §1.5，
-     * 8494 / 2320 个真实样本）——
-     *   • OneBot 的 id 是 6–11 字符的整数串（`-754521710`），**可操作**：`get_msg` / `delete_msg`
-     *     都收它（MCP server 侧把字符串自己转整数，见 `onebot11-mcp/src/validate.js`）；
-     *   • 官方门的 id 是 **117–137 字符**的 `ROBOT1.0_…`，而**本仓没有任何官方门撤回/删除路径**
-     *     ⇒ 印出来是"每行 +30.63 token 换一个她一个工具也用不上的字符串"（一屏 20 行 ≈ +613）。
-     * 当年（2026-10-02）把逐条包裹压成整批一个框、顺手压掉 `msg=` 的那个理由，说的正是
-     * `ROBOT1.0_…` 那一串；一刀切砍在了两种不同的东西上——这条判据就是把它们分开。
-     *
-     * 判据**不另写一遍**：`isOneBotFamilyChannel` 已经是全仓"这是不是 OneBot 家族"的唯一实现
-     * （`input-notify.ts` / `media-poster.ts` / `sessions.ts` / `warn-exempt.ts` 都用它），
-     * 而且它本来就在本文件的 import 里（回投地址那一处）。
-     */
-    const printIds = isOneBotFamilyChannel(anchor.channel);
+    // OneBot 消息号可用于查询和撤回。官机长 ID 仅在群撤回已授权时展示，避免常驻开销。
+    const printIds = isOneBotFamilyChannel(anchor.channel) ||
+      (options.qqGroupRecall === true && anchor.channel === QQ_CHANNEL_NAME &&
+       (anchor.chatType === 'group' || anchor.chatType === 'group-at'));
     for (const item of batch) {
       const when = shortLocalTime(item.ts, timezone);
       // "点了她的那条"的标记：加在整行最左边（见上面 `mentioned` 的说明）
@@ -3479,7 +3567,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         lines.push(`${at}${when} ${SELF_SPEAK_LABEL}：${selfActionLineText(item, actionNamer)}${mentionTail}`);
         continue;
       }
-      const label = alias(item.person, item.nickname);
+      const showId = memberIds && anchor.channel === QQ_CHANNEL_NAME &&
+        (anchor.chatType === 'group' || anchor.chatType === 'group-at') && item.person;
+      const label = alias(item.person, item.nickname) + (showId ? ' [user_id='+item.person+']' : '');
       // 图片那一格：**逐个**对上宿主给的事实（它只含图、顺序与这里的图一致）。
       // 判据用 `isImageAttachment` 而不是 `a.type === 'image'`：那是全仓"这是不是一张图"的
       // 唯一实现（MIME `image/png` 与 OneBot 的段类型裸标签 `image` 都算），写窄了会让
@@ -3492,7 +3582,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             const url = typeof a.url === 'string' ? a.url.trim() : '';
             const fileId = typeof a.fileId === 'string' ? a.fileId.trim() : '';
             const where = url !== ''
-              ? ` ${url}（临时地址；要内容就立即用 http_download 存到 workspace/downloads/ 再读）`
+              ? ` ${url}（临时地址；要内容就立即用 http_download 存到 downloads/ 再读）`
               : fileId === ''
                 ? ''
                 : `（file_id: ${fileId}）`;
@@ -3511,7 +3601,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         .join('');
       const text = item.text.replace(/\s+/gu, ' ').trim();
       /**
-       * 行尾那个 id 单元：`·m<平台消息 id>`（**只对 OneBot 族**，判据见上面 `printIds`）。
+       * 行尾那个 id 单元：`·m<平台消息 id>`（判据见上面 `printIds`）。
        *
        * 为什么必须让她拿得到它（2026-10-12，用户反馈"翻来翻去查 msg_id"）：`get_msg` /
        * `delete_msg` 只认平台 `message_id`，而那个 id 原先只在她**读不到结果**的两处现过身
@@ -3541,7 +3631,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       const note = (item as { flaggedNote?: string }).flaggedNote;
       if (typeof note === 'string' && note.trim() !== '') notes.push(`· ${when} ${label}：${note.trim()}`);
     }
-    lines.push('[/external_event]');
+    lines.push(EXTERNAL_EVENT_CLOSE);
     /**
      * 行尾那个 `·m<id>` 是什么 —— **框外**说一次（2026-10-12）。
      *
@@ -3555,7 +3645,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      * 她下一次读到 `·m-754521710` 时只能猜"m 后面这串是什么、能不能用、怎么用"——
      * 那正是这次要消掉的那类猜测。两句都只说**事实**：它是什么、它不能用在哪。
      */
-    if (idCount > 0) {
+    if (idCount > 0 && anchor.channel === QQ_CHANNEL_NAME) {
+      lines.push('（·m 后是原始平台消息 ID。官机群消息 2 分钟内可用 message.recall 申请撤回，受群权限限制。）');
+    } else if (idCount > 0) {
       lines.push(`（行尾 ·m 后面那串是这一条的平台消息 id（这一屏 ${idCount} 条带它，别人的` +
         '和你自己发的都在内）：要撤哪条、要查哪条，用的就是它。别猜——猜错就是撤掉别人的话。');
     }
@@ -3733,6 +3825,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           description: '会话标识，形如 qq:group:<群 id>（见外部会话清单）。'
             + '不给它就是"列会话簿"：返回每个会话的类型、未读数、最后活跃与在聊什么',
         },
+        member_ids: { type: 'boolean', description: '官机群管理时附发言人的 user_id，默认关闭' },
         before: {
           type: 'number',
           description: '翻页游标：取**比它更早**的那些（seq，从上一屏页脚抄）。'
@@ -3759,7 +3852,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // `sid` 可选（v66）：**缺席 + 没有 before** ⇒ 列会话簿那一支。给了就照旧解析、
         // 照旧在非法时报错——"不给"与"给了一个读不出来的"是两件事，不许混成一件。
         const rawSid = typeof args['sid'] === 'string' ? args['sid'].trim() : '';
-        const cursor = readCursor(args['before']);
+        // 管理时常需回查已读消息。复用历史窗口，不改变普通增量读取。
+        const lookup = args['member_ids'] === true && rawSid.startsWith('qq:group:');
+        const cursor = readCursor(args['before']) ?? (lookup ? {before:Number.MAX_SAFE_INTEGER} : null);
         if (rawSid === '' && cursor === null) {
           return sessionsListResult(channelSessions);
         }
@@ -3830,7 +3925,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           // 并**明确指路**：空结果与"到头了"是两件完全不同的事，不许让它静默地看起来像后者。
           if (messages.length === 0) {
             return okResult(
-              `${sid} 里没有比 ${cursorText(cursor.before)} 更早的了。`
+              (lookup && args['before'] == null ? `${sid} 暂无群消息。` : `${sid} 里没有比 ${cursorText(cursor.before)} 更早的了。`)
               + '——要么你已经翻到头（最早那条就在前面那一屏），要么这个游标不属于这个会话/已经过期。'
               + `想确认现在有什么，就不带 before 读一次（默认那一屏给"上次查看之后"的新消息）。`,
             );
@@ -3883,7 +3978,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           // （一次翻页最多带几张由宿主按这次读的名额定，见 real-loop 的 contextImageBudget）。
           attachAimedImages(batch);
           return okResult([
-            `${sid} 从 ${cursorText(cursor.before)} 往前 ${batch.length} 条`
+            (lookup && args['before'] == null ? `${sid} 最近 ${batch.length} 条` : `${sid} 从 ${cursorText(cursor.before)} 往前 ${batch.length} 条`)
             // 回执要如实说这一次到底动没动已读位：动了却说"翻页不改已读"是骗她，
             // 她会据此以为自己还得再读一次（这正是"反复核对"那条路的起点）
             + (pagedUpTo > 0
@@ -3895,7 +3990,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             ...renderReadBatch(batch, sessionEntryOf(messages[0]!), messages[0]!, undefined, {
               nowMs: readAtMs,
               watermark: 0,
-            }),
+            }, args['member_ids'] === true),
             // 这一屏之后还有没有更早的？宿主只回"最近 limit 条"，**它不回"是不是到日志开头了"**
             // （`readChannelMessages` 的窗口语义），所以判据取保守的那一侧：这一屏**装满了**
             // （`pool` 有 limit 条以上）就照实说"想接着往回翻"——多说一句的代价是白翻一次，
@@ -4078,7 +4173,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          */
         const digest: DigestView = firstSight
           ? tailWindow(pool, limit, calledThisTurn ? (caller?.messageId ?? null) : null)
-          : incrementalWindow(unread, pool, limit, calledThisTurn ? (caller?.messageId ?? null) : null);
+          : incrementalWindow(
+            unread, pool, limit, calledThisTurn ? (caller?.messageId ?? null) : null, parsed.chatType !== 'c2c',
+          );
         const display = await resolveReadChannelFiles(digest.items);
         // ④ **已读只推进到"确实给她看过的那几条"**（用户 2026-10-08 的第二条口径原话：
         //    「不视作已处理。提示她还有没看到的，往上翻页」）。判据是这一屏里最大的一条的事件 seq：
@@ -4198,7 +4295,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           ...renderReadBatch(display, sessionEntryOf(anchor), anchor, digest.mentioned, {
             nowMs: readAtMs,
             watermark: prevSeq,
-          }),
+          }, args['member_ids'] === true),
           // 默认那一屏**也要给"下一页怎么翻"**（2026-10-08：返回里必须告诉她还有没有更多、
           // 下一页怎么翻；不给的话她只能反复拉同一屏）。游标是这一屏取数的下界：
           // 翻过去正好接上"这一屏之前"的那一段，不重不漏；上面真的没有更早的了就如实说。
@@ -4293,7 +4390,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '本机文件路径：相对 data\ 或仓库根解析，且必须落在 data\ 或仓库根之内（与 url 二选一）' },
+        path: { type: 'string', description: '本机文件路径：相对工作根，支持具名根；只限工作目录那一档受边界约束（与 url 二选一）' },
         url: { type: 'string', description: '网络地址（与 path 二选一）' },
         kind: {
           type: 'string',
@@ -4369,7 +4466,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       // （`channel/media-poster.ts` 的根校验是另一条判据：它保护的是宿主，原样保留）。
       const mediaPath = rawPath === ''
         ? ''
-        : expandAliases(rawPath, pathAliasesFor(ctx), ctx.workspaceRoot);
+        : expandAliases(rawPath, pathAliasesFor(ctx, options.dataDir), ctx.workspaceRoot);
       let outboundBytes: Buffer | null = null;
       let absolute = '';
       if (mediaPath !== '') {
@@ -4465,6 +4562,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       };
       const outcome = await mediaPoster.post(target, media);
       if (!outcome.ok) {
+        options.onDeliveryFailure?.({
+          where: 'send_media', target: target.url, reason: outcome.reason, sent: 0, total: 1,
+        });
         // **失败那一路保持详细**（v76 的边界，与成功那行相反）：她要知道"一条都没出去"和原因。
         // 单条媒体只有 0/1 两种可能，所以这里写死 0 条；原因沿用通道原话（那是她判断
         // "换条通道 / 换个会话 / 稍后再试"的唯一依据，压不得）。
@@ -4473,9 +4573,13 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       // 同一条凭据判据（`deliverToSession`）：媒体没有正文，`text` 给**这一行的可读摘要**
       // ——它同样是"她发出去过"的事实，`read_channel` 的"我说过什么"里该有一行。
       // 原来这里只写 `{channel,sid,chars:0}`：她发完图去翻会话，那一行不在（与 report 同款病害）。
+      const previewRef = kind === 'image' && outboundBytes !== null && options.dataDir !== undefined
+        ? await archiveSentImage(options.dataDir, outboundBytes) : undefined;
       emit('speak/sent', deliverToSession({
         sid: target.url,
         text: `［${kind === 'image' ? '图' : kind === 'video' ? '视频' : kind === 'voice' ? '语音' : '文件'}］`,
+        media: { type: kind, ...(absolute === '' ? {} : { name: basename(absolute) }),
+          ...(previewRef === undefined ? {} : { previewRef }) },
         parts: 1,
         chars: 0,
         callId: ctx.callId,
@@ -4617,19 +4721,16 @@ interface DigestView {
  *      已读过的一条都不再倒一遍；
  *   ② **主体**：候选里**最近的 `limit` 条**（从新的一头往下数）。丢掉的永远是**最旧**的普通
  *      新消息——最新的那几句才是"现在这儿在说什么"；
- *   ③ **三条例外**（都不许被 `limit` 挤掉）：
+ *   ③ **提及优先，群聊优先保留新发言凭据**：
  *      · **新窗口里点了她的那些**：哪怕它已经掉在 `limit` 条之外，也要摆进来——它是叫她
  *        的那一句，看不见它就等于白叫（v28 的既有口径）；
  *      · **本轮叫她的那条**（`callerMessageId`）：**即使它压在水位之内**也要摆（那时它是一个
  *        **旧提及**，渲染会在同一行写明"不是新消息"）。为什么要它：这一轮就是它在叫她，
  *        而 v28 之后她手里只有通知、没有正文——不给这一行，她会得到一屏与那句原话无关的
  *        新消息（2026-10-02 用户从截图上抓到的正是这个形状），于是往回想、往前翻；
- *      · **她自己刚发出去的那几行**（连同**紧挨着的**她自己的行）：她连着 report 两份、
- *        第二份刚到，只给"新的那一份"时**先发那一份在视图里消失了**——她会以为那一份没发出去，
- *        于是再发一遍（2026-10-07 报的重复发；`SENT_CREDENTIAL_NOTE` 治的就是它，
- *        `test/channel-wire.test.ts` 那条回归用例锁着这个形状）。判据收得很紧：
- *        **只往回带"她自己的行"、且必须挨着**（中间隔着别人的话就断），不拉任何别人的话——
- *        "她这一段话连着读"是这一条例外的全部理由，不是把旧上下文整段倒回来。
+ *      · **群聊**优先给刚发过的凭据分配名额，方便核对出站。私聊按最近的新消息取。
+ *      · **紧挨着她新发言的旧发言**可填补剩余名额，方便核对连续发送的报告。只沿同一段发言往回取，
+ *        遇到别人的消息就停止补这段。旧发言曾经无视 `limit` 占满回执，导致私聊的新消息消失。
  *   ④ **顺序**：时间正序（这一整屏是"这段时间里发生了什么"，倒序读会把因果读反）。
  *
  * 画不出来的那些（掉在 `limit` 之外的新消息）由 handler 如实报数并给出翻页游标。
@@ -4642,6 +4743,7 @@ function incrementalWindow(
   pool: readonly ReadChannelItem[],
   limit: number,
   callerMessageId: string | null,
+  preferGroupSpeech: boolean,
 ): DigestView {
   /**
    * 必须先占住的两个**例外**（见上面 ③）：新窗口里的提及、以及本轮叫她的那条。
@@ -4667,30 +4769,28 @@ function incrementalWindow(
       kept.set(eventSeqOf(caller), caller);
     }
   }
-  /**
-   * 她自己**刚发出去**的那几行：把它**紧挨着的**她自己的行一并带上（见上面 ③ 的第三条）。
-   *
-   * 判据两条，都收得很紧：① 触发点是"她在 `unread` 里"（＝刚发出去、她还没读到过的那几行）；
-   * ② 只往两边扩**她自己的行**（`isChannelSpoken`），中间一隔着别人的话就断开——
-   * 于是它带回来的永远只是"她这一段连着说的话"，不是旧上下文。
-   *
-   * ⚠ 必须排在**补足名额之前**：例外是"先占住"，不是"额外追加"——否则一屏会超出 `limit`
-   *（写这条时刚踩到：6 行她自己的话 + 8 条新消息 = 14 行，而她要的是 8 行）。
-   */
-  const unreadSeqs = new Set(unread.map((item) => eventSeqOf(item)));
-  for (let i = 0; i < pool.length; i += 1) {
-    const item = pool[i]!;
-    if (!isChannelSpoken(item) || !unreadSeqs.has(eventSeqOf(item))) continue;
-    let back = i;
-    while (back > 0 && isChannelSpoken(pool[back - 1]!)) back -= 1;
-    let forward = i;
-    while (forward + 1 < pool.length && isChannelSpoken(pool[forward + 1]!)) forward += 1;
-    for (let k = back; k <= forward; k += 1) kept.set(eventSeqOf(pool[k]!), pool[k]!);
+  if (preferGroupSpeech) {
+    for (let i = unread.length - 1; i >= 0 && kept.size < limit; i -= 1) {
+      const item = unread[i]!;
+      if (isChannelSpoken(item)) kept.set(eventSeqOf(item), item);
+    }
   }
   // 剩下的名额给**最近的新消息**（从新往旧数，凑满 limit 就停）——丢的是最旧的那几条
   for (let i = unread.length - 1; i >= 0 && kept.size < limit; i -= 1) {
     const item = unread[i]!;
     kept.set(eventSeqOf(item), item);
+  }
+  // 有空位才沿着新发言往回补旧的发言凭据。同一段可能含很多条旧发言。
+  let continuesSpoken = false;
+  for (let i = pool.length - 1; i >= 0 && kept.size < limit; i -= 1) {
+    const item = pool[i]!;
+    if (!isChannelSpoken(item)) {
+      continuesSpoken = false;
+      continue;
+    }
+    const seq = eventSeqOf(item);
+    if (kept.has(seq)) continuesSpoken = true;
+    else if (continuesSpoken) kept.set(seq, item);
   }
   const items = sortByTimeline([...kept.values()]);
   /**

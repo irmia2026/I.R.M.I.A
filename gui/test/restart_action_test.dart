@@ -99,18 +99,32 @@ void main() {
   });
 
   group('请求：两条路发的是同一个东西', () {
+    test('快速后台重启未观察到掉线：新 PID 已就绪即可确认，不误报未重启', () async {
+      final api = _FakeApi(receipt: <String, dynamic>{
+        'gui': false, 'scriptStarted': true, 'scriptOk': null, 'previousBackendPid': 11,
+      }, health: <Object?>[
+        {'status': 'ready', 'pid': 11},
+        {'status': 'starting', 'pid': 22},
+        {'status': 'ready', 'pid': 22},
+      ]);
+      final said = <String>[];
+      await performRestart(api: api, strings: const ZhStrings(), say: (text, _) => said.add(text),
+        online: () => true, tick: Duration.zero, maxTicks: 3);
+      expect(said.last, const ZhStrings().restartBackReady);
+      expect(said, isNot(contains(const ZhStrings().restartNeverWentDown)));
+    });
     test('共享请求的 path / body / confirm 逐字', () async {
       final api = _FakeApi();
       await requestRestart(api, guiExe: r'C:\app\irmia_gui.exe');
       expect(api.requests.single.path, '/api/commands/restart');
       expect(api.requests.single.confirm, 'restart', reason: 'X-Confirm 头就是命令名');
-      expect(api.requests.single.body, {'guiExe': r'C:\app\irmia_gui.exe'});
+      expect(api.requests.single.body, Platform.isLinux ? <String, dynamic>{} : {'guiExe': r'C:\app\irmia_gui.exe'});
     });
 
     testWidgets('首页那颗「重启前后端」发的请求与共享请求完全相同', (tester) async {
       final api = _FakeApi(receipt: _confirmed());
       await _pumpOverview(tester, api);
-      await tester.tap(find.widgetWithText(FilledButton, '重启前后端'));
+      await tester.tap(find.widgetWithText(FilledButton, Platform.isLinux ? '重启后台' : '重启前后端'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
@@ -124,6 +138,12 @@ void main() {
       // toast 是 4 秒的浮动条：把它那隻定时器跑完，别留到测试收尾（否则报 Timer is still pending）
       await tester.pump(IrmiaToast.duration);
       await tester.pump(const Duration(milliseconds: 500));
+    });
+
+    test('后台重启的请求不要求关闭或重新启动当前界面', () {
+      expect(restartPayload(guiExe: '/opt/irmia/gui/irmia_gui', backendOnly: true), isEmpty);
+      expect(restartPayload(guiExe: r'C:\app\irmia_gui.exe', backendOnly: false),
+        {'guiExe': r'C:\app\irmia_gui.exe'});
     });
 
     test('托盘「重启前后端」接到的是同一个 performRestart（分发一次、只调 restart）', () async {
@@ -256,15 +276,19 @@ Map<String, dynamic> _confirmed() => const <String, dynamic>{
 
 /// 首页的替身：4 条 GET 给最小数据，POST 全部记录下来
 class _FakeApi extends IrmiaApi {
-  _FakeApi({this.receipt, this.error}) : super(baseUrl: 'http://127.0.0.1:1');
+  _FakeApi({this.receipt, this.error, List<Object?> health = const []})
+      : health = [...health], super(baseUrl: 'http://127.0.0.1:1');
 
   final Object? receipt;
   final Object? error;
+  final List<Object?> health;
   final List<({String path, Map<String, dynamic> body, String? confirm})> requests = [];
 
   @override
   Future<dynamic> get(String path, {Duration? timeout}) async {
     switch (path) {
+      case '/api/health':
+        return health.isEmpty ? null : health.removeAt(0);
       case '/api/stats/dashboard':
         return <String, dynamic>{
           'state': 'idle',

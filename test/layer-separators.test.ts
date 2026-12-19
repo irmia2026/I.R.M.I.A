@@ -90,8 +90,8 @@ describe('层分割线（v56）· instructions 四层', () => {
     assert.equal(countOf(ins, INSTRUCTION_RULES.brief), 1);
     // v65：装置自述里有两处四连换行（用户那两行结束标记的前后）⇒ 改成**点名**锁：
     // 除那两处之外，三连以上换行一处都不许有（空块**不许新增**空行）——不是放宽。
-    assert.equal((ins.match(/\n{3,}/gu) ?? []).length, 2,
-      'v65：三连以上空行只许是用户版式那两处（两个结束标记前后）');
+    assert.equal((ins.match(/\n{3,}/gu) ?? []).length, 6,
+      '2026-12-16：新主稿自带六处三连以上空行（空块不得新增）');
   });
 
   test('人格全空时：装置自述那条线仍在（它是程序给的，不随人格空掉）', () => {
@@ -102,8 +102,8 @@ describe('层分割线（v56）· instructions 四层', () => {
 });
 
 describe('层分割线（v56）· 尾部各层', () => {
-  test('长期记忆 / 本轮固定块 / 此刻：三条线各出现一次，且各自是那一层的开头', () => {
-    const r = render(input());
+  test('长期记忆 / 本轮固定块 / 此刻 / 临时提示：各层分割线各出现一次', () => {
+    const r = render(input({ softHint: '[预算提示] 手上的事做完就收尾' }));
     const texts = textsOf(r);
     const all = texts.join('\n\n');
     for (const [name, rule] of Object.entries(LAYER_RULES)) {
@@ -121,6 +121,7 @@ describe('层分割线（v56）· 尾部各层', () => {
     // 线只在层首：层名不会在别处再出现一次（那才是"两套并存"）
     assert.equal(countOf(block!, LAYER_RULES.turnBlock), 1);
     assert.equal(countOf(now!, LAYER_RULES.now), 1);
+    assert.equal(texts.at(-1), `${LAYER_RULES.hint}\n\n[预算提示] 手上的事做完就收尾`);
   });
 
   test('固定块：节与节之间是 SECTION_RULE；段头与第一节之间不重复铺线', () => {
@@ -182,6 +183,6 @@ describe('层分割线（v56）· 旧文本与稳定性', () => {
     assert.equal(lines[0], LAYER_RULES.now);
     assert.equal(lines[0]!.length, 28, '12 + 【此刻】(4) + 12');
     assert.equal(lines[1], '（身为本机Agent应当自己领会，但并不与用户、话题、任务直接相关，非必要时也不需要特别与用户提及的信息）');
-    assert.ok(RENDER_VERSION >= '56', `这一版的分割线随 v56 起：${RENDER_VERSION}`);
+    assert.ok(Number(RENDER_VERSION) >= 56, `这一版的分割线随 v56 起：${RENDER_VERSION}`);
   });
 });

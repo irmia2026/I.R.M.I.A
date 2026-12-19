@@ -25,12 +25,12 @@
  * 约定：值导入写 `.ts`，纯类型导入写 `.js`。
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-
 import type { SideEffect, ToolResultStatus } from '../log/types.js';
+import { killProcessTree, spawnManagedProcess } from '../process/kill-tree.ts';
 import { decodeText, utf8ConsoleEnv } from '../util/bytes-text.ts';
 import type { ListForModelOptions, ToolRegistry } from './registry.js';
-import type { ToolContext, ToolDefinition, ToolHandlerResult } from './types.js';
+import type { PtcNestedRequest, PtcNestedResult, ToolContext, ToolDefinition, ToolHandlerResult } from './types.js';
+import { PTC_ALLOWED_TOOLS } from './ptc-policy.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -65,8 +65,7 @@ export interface ToolCallExecution {
   call: ToolCallRequest;
   /**
    * 对应 `tool/call` 事件的 seq；**0 表示本次调用没有落 tool/call**：
-   * 要么被 PreToolUse 钩子拒绝（日志里只有 policy/denied），要么被计划模式拦下
-   * （日志里只有 plan/pending + human/asked）。两种情况下都不写 tool/result。
+   * 钩子、计划模式或轮次让位拦下的调用各有独立记录，均不写 tool/result。
    */
   callSeq: number;
   result: ToolExecutionResult;
@@ -242,6 +241,8 @@ export interface ExecutionContext {
   registry: ToolRegistry;
   turn: number;
   step: number;
+  observationScope?: string;
+  newUserInput?: ToolContext['newUserInput'];
   /** 工作目录白名单根，原样传给每个 ToolContext */
   workspaceRoot: string;
   /**
@@ -268,6 +269,12 @@ export interface ExecutionContext {
    * 销账要挂在**当前这个 turn** 上，而 turn 号只有循环自己知道。
    */
   claimInterruption?: (wakeSeq: number) => void;
+  /** 「这一轮到此让位」：speak 真被打断时调用（见 ToolContext.deferTurn）。 */
+  deferTurn?: () => void;
+  isTurnDeferred?: ToolContext['isTurnDeferred'];
+  /** Checked before admitting a group, after any preceding group has committed. */
+  shouldDefer?: (head: ToolCallRequest, afterGroup: boolean) => boolean;
+  onToolSkipped?: (call: ToolCallRequest, result: ToolExecutionResult) => void;
   /** 滚动池并发度，默认 MAX_CONCURRENCY */
   maxConcurrency?: number;
   /** 与模型清单一致的口径：未知工具回话时列的可用工具按它过滤 */
@@ -305,6 +312,17 @@ export async function executeToolCalls(
 
   while (next < calls.length) {
     const head = calls[next]!;
+    if (ctx.shouldDefer?.(head, next > 0) === true) {
+      const result: ToolExecutionResult = {
+        status: 'aborted', isError: true, durationMs: 0,
+        content: '本轮已让位给新指令，工具未执行。请结合新指令和已经返回的结果决定下一步。',
+      };
+      for (const call of calls.slice(next)) {
+        ctx.onToolSkipped?.(call, result);
+        records.push({ call, callSeq: 0, result });
+      }
+      break;
+    }
     const mode = ctx.registry.executionMode(head.name);
     const group = mode === 'parallel' ? takeParallelPrefix(calls, next, ctx.registry) : [head];
     const groupRecords = await runGroup(group, ctx, maxConcurrency);
@@ -674,6 +692,8 @@ async function runInProcess(
   const upstream: AbortSignal[] = [timeoutController.signal];
   if (ctx.signal !== undefined) upstream.push(ctx.signal);
   const link = linkSignals(upstream);
+  // PTC 嵌套执行要跟父 pwsh 的同一次调用超时/取消联动，而不是只认整个 loop 的全局 signal。
+  const nestedCtx: ExecutionContext = { ...ctx, signal: link.signal };
 
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -686,14 +706,70 @@ async function runInProcess(
     turn: ctx.turn,
     step: ctx.step,
     signal: link.signal,
+    ...(ctx.observationScope === undefined ? {} : { observationScope: ctx.observationScope }),
+    ...(ctx.newUserInput === undefined ? {} : { newUserInput: ctx.newUserInput }),
     // 「有人插话」计数读取器原样透传：它是 turn 级的（整轮共用），不是每次调用新建的
     ...(ctx.interruptEpoch === undefined ? {} : { interruptEpoch: ctx.interruptEpoch }),
     // 销账口同样原样透传（speak 真被打断时用它；见 ExecutionContext.claimInterruption）
     ...(ctx.claimInterruption === undefined ? {} : { claimInterruption: ctx.claimInterruption }),
+    // 让位口：speak 真被打断时把本轮标成 deferred（见 ToolContext.deferTurn）
+    ...(ctx.deferTurn === undefined ? {} : { deferTurn: ctx.deferTurn }),
+    ...(ctx.isTurnDeferred === undefined ? {} : { isTurnDeferred: ctx.isTurnDeferred }),
     workspaceRoot: ctx.workspaceRoot,
     // 活动边界随 workspaceRoot 一起进 ToolContext。缺省时**不放这个键**：`boundaryRoot === undefined`
     // 与"没有这个字段"在工具层必须完全同义（那是"用 workspaceRoot 当边界"的历史默认）。
     ...(ctx.boundaryRoot === undefined ? {} : { boundaryRoot: ctx.boundaryRoot }),
+    ...(ctx.modelVisibility === undefined ? {} : { modelVisibility: ctx.modelVisibility }),
+    registry: ctx.registry,
+    // PTC 嵌套调用：与父调用走同一份可见性/PreToolUse/Plan+authz/超时。
+    // 这不是新工具入口，只给 pwsh 的 PTC 桥用；白名单在 host 侧硬校验，不依赖 CLI/提示词。
+    ptcExecute: async (input: PtcNestedRequest): Promise<PtcNestedResult> => {
+      const startedAt = Date.now();
+      const fail = (code: string, message: string): PtcNestedResult => ({
+        status: 'error', content: message, isError: true,
+        error: { code, message }, durationMs: Date.now() - startedAt,
+      });
+      if (!(PTC_ALLOWED_TOOLS as readonly string[]).includes(input.name)) {
+        return fail('PTC_TOOL_NOT_ALLOWED',
+          `PTC 第一版只允许只读工具：${PTC_ALLOWED_TOOLS.join('、')}；${input.name} 不在白名单，未执行。`);
+      }
+      const def = ctx.registry.get(input.name);
+      if (def === null || def.sideEffect !== 'none') {
+        return fail('PTC_TOOL_NOT_ALLOWED', `PTC 工具 ${input.name} 在当前注册表不可用（或不是只读工具），未执行。`);
+      }
+      if (ctx.registry.isDisabled(input.name)) {
+        return fail('PTC_TOOL_DISABLED', `工具 ${input.name} 已被配置关闭，未执行。`);
+      }
+      const visible = ctx.registry.listForModel(ctx.modelVisibility ?? {}).some((spec) => spec.name === input.name);
+      if (!visible) {
+        return fail('PTC_TOOL_NOT_VISIBLE', `工具 ${input.name} 在当前轮次不可见，未执行。`);
+      }
+      const parsed = parseArguments(input.arguments);
+      if (!parsed.ok) {
+        return fail('PTC_INVALID_ARGUMENTS',
+          `工具 ${input.name} 的 arguments 不是合法 JSON：${parsed.message}。本次未执行。`);
+      }
+      let call: ToolCallRequest = { callId: input.callId, name: input.name, arguments: input.arguments };
+      // 与直接调用同一条顺序：PreToolUse（钩子）→ Plan/authz 门 → 执行 → PostToolUse。
+      const pre = await applyPreToolUse(call, nestedCtx);
+      if (pre.kind === 'denied') return pre.result;
+      call = pre.call;
+      const gated = applyPlanGate(call, nestedCtx);
+      if (gated !== null) return gated;
+      const parsedAfterHook = parseArguments(call.arguments);
+      if (!parsedAfterHook.ok) {
+        return fail('PTC_INVALID_ARGUMENTS',
+          `工具 ${call.name} 经 PreToolUse 改写后的 arguments 不是合法 JSON：${parsedAfterHook.message}。本次未执行。`);
+      }
+      // hook 可能替换/卸载工具：执行前重新取定义（与直接调用同一口径）。
+      const effective = nestedCtx.registry.get(call.name);
+      if (effective === null || effective.sideEffect !== 'none') {
+        return fail('PTC_TOOL_NOT_ALLOWED', `PTC 工具 ${call.name} 经 hook 后在当前注册表不可用，未执行。`);
+      }
+      let nested = await runInProcess(call, 0, effective, parsedAfterHook.value, nestedCtx, Date.now());
+      nested = await applyPostToolUse(call, nested, nestedCtx);
+      return nested;
+    },
   };
   // 包一层 Promise.resolve().then：handler 同步抛错也变成 rejection，走同一条错误路径
   const running: Promise<ToolHandlerResult> = Promise.resolve().then(() => def.handler(args, toolCtx));
@@ -846,7 +922,7 @@ async function runIsolated(
 /** 默认隔离子进程实现：stdio 走管道，kill 时 Windows 上用 taskkill 兜底杀进程树 */
 export const defaultIsolatedSpawner: IsolatedSpawner = (task) => {
   const hasStdin = task.stdin !== undefined;
-  const child: ChildProcess = spawn(task.command, [...task.args], {
+  const child = spawnManagedProcess(task.command, task.args, {
     cwd: task.cwd ?? process.cwd(),
     stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -897,24 +973,6 @@ export const defaultIsolatedSpawner: IsolatedSpawner = (task) => {
     },
   };
 };
-
-/** 杀进程树：先直接杀，Windows 上再 taskkill /T /F 兜底（design §4.18 pwsh 超时杀树） */
-function killProcessTree(child: ChildProcess): void {
-  const pid = child.pid;
-  if (pid === undefined) return;
-  try {
-    child.kill('SIGKILL');
-  } catch {
-    // 已经退出了：忽略
-  }
-  if (process.platform === 'win32') {
-    try {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
-    } catch {
-      // taskkill 不可用不影响直接 kill 的结果
-    }
-  }
-}
 
 // ──────────────────────────────── 结果构造 ────────────────────────────────
 

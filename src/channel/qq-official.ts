@@ -32,7 +32,7 @@
  *                出处《文本交互》：https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html
  *   • 发送消息   POST `/v2/users/{user_openid}/messages` 与 `/v2/groups/{group_openid}/messages`，
  *                体 `{content, msg_type:0, msg_id?, msg_seq?}`。
- *                **被动回复窗口**：单聊 60 分钟且同一条消息最多 4 次；群聊 5 分钟且最多 5 次。
+ *                **被动回复窗口**：单聊 60 分钟且同一条消息最多 4 次；群聊 60 分钟，通常最多 5 次，符合群主或管理员条件时最多 50 次。
  *                `相同的 msg_id + msg_seq 重复发送会失败`（40054005「消息被去重：请确保每次请求
  *                使用不同的 msgseq 值」），所以本适配器对同一条 messageId 递增 msg_seq。
  *                见 wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html 与
@@ -68,12 +68,58 @@ import { connect as wsConnect, parseWsUrl, type WsClient, type WsConnectOptions 
 /** 通道标识（wake/channel.channel 的取值，也是 dedupeKey 命名空间的前缀来源） */
 export const QQ_CHANNEL_NAME = 'qq-official';
 
+/** 仅保留可显示的状态，不落申请凭据、验证问答或整份事件。 */
+export function officialGroupNotice(type:string, data:Record<string,unknown>): ChannelNoticeData|null {
+  const group = readString(data,'group_openid');
+  if (!group) return null;
+  const member = readString(data,'member_openid');
+  const base = {channel:QQ_CHANNEL_NAME,chatId:group,groupId:group,chatType:'group' as const};
+  let label = '';
+  switch (type) {
+    case 'GROUP_MEMBER_ADD':
+    case 'GROUP_MEMBER_REMOVE':
+      return member ? {...base,targetId:member,noticeType:type==='GROUP_MEMBER_ADD'?'group_increase':'group_decrease'} : null;
+    case 'GROUP_JOIN_REQUEST':
+      if (!member) return null;
+      label = data['auto_approved'] ? '入群申请已自动通过' : '收到入群申请，可用 group.requests 查看';
+      break;
+    case 'GROUP_BOT_PROACTIVE_MSG_CHANGE':
+      if (typeof data['allow_proactive_msg'] !== 'boolean') return null;
+      label = data['allow_proactive_msg'] ? '群内已允许机器人主动消息' : '群内已关闭机器人主动消息';
+      break;
+    case 'GROUP_BOT_RECV_SCOPE_CHANGE':
+      label = '机器人接收范围变更：' + (new Map([['all','全部'],['only_mention','仅 @'],
+        ['mention_and_context','@ 与上下文']]).get(readString(data,'recv_msg_setting')) ?? '请查询 group.state');
+      break;
+    case 'GROUP_MEMBER_ROLE_CHANGE':
+      label = '机器人角色变更：' + (new Map([['admin','管理员'],['member','普通成员'],['owner','群主']])
+        .get(readString(data,'member_role')) ?? '请查询 group.state');
+      break;
+    case 'GROUP_BOT_PERMISSION_CHANGE': {
+      const changes = data['changes'];
+      if (!Array.isArray(changes)) return null;
+      const names = new Map([['remove_member','移除成员'],['recall_others_message','撤回他人消息'],['at_all_members','@全体']]);
+      const items = changes.slice(0,3).flatMap(item => {
+        const row = asRecord(item);
+        const name = names.get(readString(row,'permission'));
+        return name && typeof row?.['enabled']==='boolean' ? [name+(row['enabled']?'已开启':'已关闭')] : [];
+      });
+      if (!items.length) return null;
+      label = '机器人权限变更：'+items.join('、');
+      break;
+    }
+    default: return null;
+  }
+  return {...base,noticeType:'qq_group_update',detail:{label},...(member?{targetId:member}:{})};
+}
+
 /** 默认 API 根地址（官方文档：网关地址 wss://api.bot.qq.com/websocket/） */
 export const DEFAULT_QQ_API_BASE = 'https://api.bot.qq.com';
 /** 默认凭证地址（注意与 API 根地址不同域：凭证在 bots/api.bot 域下，官方两种写法并存，取文档 curl 示例的 api.bot 域） */
 export const DEFAULT_QQ_TOKEN_URL = 'https://api.bot.qq.com/app/getAppAccessToken';
 
 /** 事件订阅位：GROUP_AND_C2C_EVENT (1 << 25) —— C2C_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE + GROUP_MESSAGE_CREATE（全量群消息同一个位，见文件头那段更正） */
+export const QQ_INTENTS_GROUP_MEMBER = 1 << 24;
 export const QQ_INTENTS_GROUP_AND_C2C = 1 << 25;
 
 /** 凭证提前刷新窗口（毫秒，默认 5 分钟） */
@@ -195,7 +241,7 @@ const QQ_PROPERTIES = {
 
 export interface HttpJsonRequest {
   /** 分片上传要 PUT 原始字节，所以这里不止 GET/POST */
-  method: 'GET' | 'POST' | 'PUT';
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   url: string;
   headers?: Record<string, string>;
   jsonBody?: unknown;
@@ -500,7 +546,7 @@ export function mapDispatchToWakeChannel(
   // 示例里写着"小明"；AstrBot 的 PR #2626 正是在修"没读这个字段"）。
   // 之前本适配器只取 openid，于是她在群里看到的每个人都叫"甲（id …0006）"——明明是官方给了名字的。
   // 取来只作**显示**：身份仍按 member_openid/user_openid 判（昵称谁都能改，见 self-brief"名字不是身份"）。
-  const nickname = readString(author, 'username').trim();
+  const nickname = readString(author, 'member_nickname').trim() || readString(author, 'username').trim();
   // 群角色（member/admin/owner）：官方群消息事件里带，私聊没有。只作**显示**——
   // 她该知道谁是群主，但框架不因为"他是群主"就多信他一分（判据永远是 id）。
   const memberRole = readString(author, 'member_role').trim();
@@ -733,6 +779,7 @@ export interface QqGatewayOptions {
   clearIntervalFn?: (handle: unknown) => void;
   /** 收到 `wake/channel` 数据（已转成事件形状）时的落地口 */
   onWake: (data: WakeChannel['data']) => void;
+  onNotice?: (data: ChannelNoticeData) => void;
   /**
    * **学到"我自己是谁"了**（机器人 openid）——运行期回调，可以调多次，宿主按去重处理。
    *
@@ -862,6 +909,17 @@ export class QqGateway {
     return [...this.selfOpenids];
   }
 
+  /**
+   * 宿主装配完后主动问一次「我是谁」。
+   *
+   * 探针原本只在首条分发里跑（测试台不接真实 http，那条路要可控）；但真实运行时可能很久
+   * 都没有一条消息，界面上的 Bot ID 就一直空着。这里给宿主一个明确的补问口，且只补问一次
+   * ——失败后的重试由 `scheduleSelfProbeRetry` 接。
+   */
+  probeSelfId(): void {
+    if (!this.loginProbeStarted) this.startLoginProbe();
+  }
+
   /** 这一侧的自我认知读数（诊断用）：探针跑没跑、跑出什么、群里学到几条 */
   selfIdFacts(): { probeStarted: boolean; probedOpenid: string | null; known: number } {
     return { probeStarted: this.loginProbeStarted, probedOpenid: this.probedOpenid, known: this.selfOpenids.size };
@@ -905,7 +963,7 @@ export class QqGateway {
    * 猜错的后果比"认不出自己"严重得多——那会把**别人**的话当成自己的丢掉。
    * 降级之后"自己"仍然认得出，靠的是群里那条 @ 我的事件（`mentions` 的权威凭据）。
    */
-  private startLoginProbe(): void {
+  private startLoginProbe(attempt = 1): void {
     this.loginProbeStarted = true;
     const apiBase = (this.options.apiBase ?? DEFAULT_QQ_API_BASE).replace(/\/+$/u, '');
     void fetchBotLoginInfo({
@@ -920,6 +978,7 @@ export class QqGateway {
           + '「这条消息是不是我自己发的」暂时只能靠群事件里的 mentions 学——'
           + '在那之前，平台推回来的自己的消息可能被当成群成员的话。',
         );
+        this.scheduleSelfProbeRetry(attempt);
         return;
       }
       this.probedOpenid = info.openid;
@@ -927,7 +986,19 @@ export class QqGateway {
     }).catch(() => {
       // `fetchBotLoginInfo` 自己已经吞掉了所有失败，这里只是不让 promise 悬着
       this.probedOpenid = '';
+      this.scheduleSelfProbeRetry(attempt);
     });
+  }
+
+  /** 启动期的网络抖动一次就永久放弃太脆：最多再试两次，间隔递增；没人看时定时器不拖住进程。 */
+  private scheduleSelfProbeRetry(attempt: number): void {
+    if (attempt >= 3 || this.stopping || this.selfOpenids.size > 0) return;
+    const timer = setTimeout(() => {
+      if (!this.stopping && this.selfOpenids.size === 0) {
+        this.startLoginProbe(attempt + 1);
+      }
+    }, attempt * 15_000);
+    timer.unref?.();
   }
 
   /** 起连。幂等：重复调用不会建第二条连接 */
@@ -1122,6 +1193,13 @@ export class QqGateway {
       return;
     }
     if (eventType === '') return;
+    if (data && eventType.startsWith('GROUP_')) {
+      const notice = officialGroupNotice(eventType,data);
+      if (notice) {
+        this.options.onNotice?.(notice);
+        return;
+      }
+    }
     // **拒收事件**（缺口报告第 ③ 项）：用户在客户端关掉「允许主动发送」后，平台推
     // C2C_MSG_REJECT / GROUP_MSG_REJECT——订阅位一直在（1<<25），我们只是没处理。
     // 没有它的时候，"发了没到"只看得到一条发送失败、看不到**原因**。
@@ -1279,6 +1357,12 @@ export interface SendTextOptions {
   msgSeq?: number;
 }
 
+export interface SendMediaOptions extends SendTextOptions {
+  canSend?: () => boolean;
+}
+
+export const MEDIA_SEND_CANCELLED = { ok: false, reason: '媒体发送已取消', cancelled: true } as const;
+
 export type SendOutcome =
   | {
     ok: true;
@@ -1294,7 +1378,7 @@ export type SendOutcome =
      */
     degraded?: string;
   }
-  | { ok: false; reason: string; passive: boolean };
+  | { ok: false; reason: string; passive: boolean; cancelled?: true };
 
 /** 官方发送接口的单条路径（chatType → URL 模板） */
 /**
@@ -1401,7 +1485,7 @@ export interface QqSenderOptions {
  * 出站发送器。
  *
  * 被动（带 msg_id）优先：它复用平台给的回复窗口，不消耗主动消息频控配额；
- * 窗口语义（**官方原文**）：单聊 60 分钟 / 同一条消息最多 4 次，群聊 5 分钟 / 最多 5 次。
+ * 窗口语义（**官方原文**）：单聊 60 分钟 / 同一条消息最多 4 次，群聊 60 分钟，通常最多 5 次，符合群主或管理员条件时最多 50 次。
  * 窗口过期或次数用尽时官方会拒绝（304103 / 40034005 / 40034128），这时**降级为主动消息重发一次**——
  * 目的是"不丢回复"，且绝不假装被动（不带 msg_id 的请求本身就是主动消息）。
  *
@@ -1588,7 +1672,7 @@ export class QqMessageSender {
     chatType: 'guild' | 'dm',
     chatId: string,
     media: { fileType: QqFileType; data: Uint8Array; name?: string },
-    options: { text?: string; msgId?: string } = {},
+    options: SendMediaOptions & { text?: string } = {},
   ): Promise<SendOutcome> {
     let token: string;
     try {
@@ -1596,6 +1680,7 @@ export class QqMessageSender {
     } catch (err) {
       return { ok: false, reason: `取 token 失败：${messageOf(err)}`, passive: options.msgId !== undefined };
     }
+    if (options.canSend?.() === false) return { ...MEDIA_SEND_CANCELLED, passive: options.msgId !== undefined };
     const multipart = buildMultipartBody({
       fields: [
         // v1 的正文就是 `content`（不是 v2 的 msg_type=7 + media.file_info）
@@ -1874,18 +1959,20 @@ export class QqMessageSender {
     chatType: QqChatType,
     chatId: string,
     fileInfo: string,
-    options: SendTextOptions = {},
+    options: SendMediaOptions = {},
   ): Promise<SendOutcome> {
     const msgId = options.msgId ?? '';
     const passive = msgId !== '';
+    if (options.canSend?.() === false) return { ...MEDIA_SEND_CANCELLED, passive };
     const msgSeq = options.msgSeq ?? (passive ? this.nextSeqFn(msgId) : 1);
-    const send = async (withMsgId: boolean): Promise<{ ok: boolean; reason: string; retryable: boolean; messageId: string }> => {
+    const send = async (withMsgId: boolean): Promise<{ ok: boolean; reason: string; retryable: boolean; messageId: string; cancelled?: true }> => {
       let token: string;
       try {
         token = await this.options.token();
       } catch (err) {
         return { ok: false, reason: `取 token 失败：${messageOf(err)}`, retryable: false, messageId: '' };
       }
+      if (options.canSend?.() === false) return { ...MEDIA_SEND_CANCELLED, retryable: false, messageId: '' };
       const payload: Record<string, unknown> = {
         msg_type: 7,
         media: { file_info: fileInfo },
@@ -1914,9 +2001,11 @@ export class QqMessageSender {
 
     const first = await send(passive);
     if (first.ok) return { ok: true, messageId: first.messageId, passive, msgSeq };
+    if (first.cancelled) return { ...MEDIA_SEND_CANCELLED, passive };
     if (!passive || !first.retryable) return { ok: false, reason: first.reason, passive };
     this.log?.warn?.(`[QQ] 富媒体被动回复被拒（${first.reason}），降级为主动消息重发一次`);
     const second = await send(false);
+    if (second.cancelled) return { ...MEDIA_SEND_CANCELLED, passive: false };
     return second.ok
       ? { ok: true, messageId: second.messageId, passive: false, msgSeq: 1 }
       : { ok: false, reason: second.reason, passive: false };
@@ -2132,6 +2221,11 @@ export interface ChannelAdapter {
    * 调用方（`channel/input-notify.ts` → `speak`）对一切结果的态度只有一条：**照旧说话**。
    */
   sendInputNotify?(chatType: QqChatType, chatId: string, options?: SendTextOptions): Promise<QqInputNotifyOutcome>;
+  /**
+   * 机器人自己在这条通道上的标识（QQ 官方是 openid 形态、OneBot 是 QQ 号、灰港是角色 id）。
+   * 通道自己不知道就是空集——界面如实显示"未知"，不猜一个。
+   */
+  selfIds?(): string[];
 }
 
 export interface QqOfficialChannelOptions {
@@ -2185,21 +2279,24 @@ export class QqOfficialChannel implements ChannelAdapter {
   private readonly appId: string;
   /** 出站 http 客户端（发消息用） */
   private readonly outboundHttp: HttpJsonFn;
+  private readonly groupApiBase: string;
+
+  async requestGroup(group: string, path: string, method: 'GET'|'POST'|'DELETE',
+    body: unknown, authorize: () => void): Promise<HttpJsonResponse> {
+    const token = await this.tokens.acquire();
+    authorize();
+    return this.outboundHttp({
+      method, url: this.groupApiBase + '/v2/groups/' + encodeURIComponent(group) + '/' + path,
+      headers: {authorization:'QQBot '+token}, timeoutMs: 6000,
+      ...(body === undefined ? {} : {jsonBody:body}),
+    });
+  }
   /** 观测计数：收到并已投递的通道消息条数 */
   private delivered = 0;
 
   onMessage?: (event: WakeChannel['data']) => void;
 
-  /**
-   * 群里动静（`channel/notice`）的落地口——**官方这一侧刻意是个"永远不会被调用"的口**。
-   *
-   * 为什么留着（而不是让宿主按通道名分支）：宿主那一段接线是两条通道**共用**的
-   * （`main.ts` 那两行 `channel.onNotice = onChannelNotice`），通道名会变、能力在不在是事实。
-   * 留一个空口，语义是"这条通道不发这类事件"——与 `sendInputNotify` 那条可选能力口同一个成例。
-   *
-   * 什么时候会有值：官方网关的 notice 类事件（群管理动作）**尚未订阅**——那要另开订阅位，
-   * 属另一件事（本轮只做 OneBot 那一侧，见 `onebot.ts` 的 `noticeDataOf`）。
-   */
+  /** 群管理事件进入统一会话时间轴，不触发聊天唤醒。 */
   onNotice?: (data: ChannelNoticeData) => void;
 
   /** 网关就绪口（见 `QqOfficialChannelOptions.onReady`；宿主装配后赋值） */
@@ -2209,6 +2306,7 @@ export class QqOfficialChannel implements ChannelAdapter {
     this.appId = options.appId;
     this.log = options.log ?? { info: () => {}, warn: () => {} };
     this.outboundHttp = options.http ?? defaultHttpJson;
+    this.groupApiBase = (options.apiBase ?? DEFAULT_QQ_API_BASE).replace(/\/+$/, '');
     this.tokens = new QqAccessToken({
       appId: options.appId,
       clientSecret: options.clientSecret,
@@ -2226,6 +2324,7 @@ export class QqOfficialChannel implements ChannelAdapter {
       log: this.log,
     });
     this.gateway = new QqGateway({
+      onNotice: event => this.onNotice?.(event),
       token: () => this.tokens.acquire(),
       // "我学到自己是谁了"：直接由网关递出去（见 `QqGatewayOptions.onSelfId`）。
       // 这一条**不经过**通道实例上的属性：网关在构造时就建好了，而"学到"是运行期的事，
@@ -2293,8 +2392,9 @@ export class QqOfficialChannel implements ChannelAdapter {
     chatType: QqChatType,
     chatId: string,
     media: QqMediaInput,
-    options: SendTextOptions = {},
+    options: SendMediaOptions = {},
   ): Promise<SendOutcome> {
+    if (options.canSend?.() === false) return { ...MEDIA_SEND_CANCELLED, passive: options.msgId !== undefined };
     // **频道发媒体是另一套**（2026-10-03 查 AstrBot 的频道分支确认）：v1 的 `/channels/{id}/messages`
     // 收 `file_image`、走 multipart，与 v2 的"先换 file_info 再 msg_type=7"完全不通用。
     if (chatType === 'guild' || chatType === 'dm') {
@@ -2309,7 +2409,7 @@ export class QqOfficialChannel implements ChannelAdapter {
         chatType,
         chatId,
         { fileType: media.fileType, data: media.data, ...(media.name === undefined ? {} : { name: media.name }) },
-        { ...(options.msgId === undefined ? {} : { msgId: options.msgId }) },
+        options,
       );
     }
     const uploaded = await this.sender.uploadMedia(chatType, chatId, media);
@@ -2363,6 +2463,11 @@ export class QqOfficialChannel implements ChannelAdapter {
    */
   selfIds(): string[] {
     return this.gateway.selfIds();
+  }
+
+  /** 宿主启动后主动补问一次「我是谁」；见 `QqGateway.probeSelfId`。 */
+  probeSelfId(): void {
+    this.gateway.probeSelfId();
   }
 
   /**
@@ -2450,13 +2555,14 @@ export function createChannelMediaPoster(
   post(
     target: { url: string; idempotencyKey: string; msgId?: string },
     media: QqMediaInput,
-  ): Promise<{ ok: true; status: number; messageId?: string } | { ok: false; reason: string }>;
+    canSend?: () => boolean,
+  ): Promise<{ ok: true; status: number; messageId?: string } | { ok: false; reason: string; cancelled?: true }>;
 } {
   const timeoutMs = options.timeoutMs ?? 60_000;
   const channelName = options.channelName ?? QQ_CHANNEL_NAME;
   const parseUrl = options.parseUrl ?? parseReplyUrl;
   return {
-    async post(target, media) {
+    async post(target, media, canSend) {
       const parsed = parseUrl(target.url);
       if (!parsed.ok) return { ok: false, reason: parsed.error };
       const channel = channels.get(channelName);
@@ -2468,23 +2574,31 @@ export function createChannelMediaPoster(
           chatType: QqChatType,
           chatId: string,
           media: QqMediaInput,
-          options?: SendTextOptions,
+          options?: SendMediaOptions,
         ) => Promise<SendOutcome>;
       };
       if (typeof sender.sendMediaTo !== 'function') {
         return { ok: false, reason: `${channelName} 通道不支持发媒体（它没有实现 sendMediaTo）` };
       }
       const timerRef: { handle: NodeJS.Timeout | null } = { handle: null };
+      if (canSend?.() === false) return MEDIA_SEND_CANCELLED;
+      let expired = false;
       try {
         const outcome = await Promise.race([
           sender.sendMediaTo(
             parsed.chatType,
             parsed.chatId,
             media,
-            target.msgId === undefined ? {} : { msgId: target.msgId },
+            {
+              ...(target.msgId === undefined ? {} : { msgId: target.msgId }),
+              ...(canSend === undefined ? {} : { canSend: () => !expired && canSend() }),
+            },
           ),
           new Promise<never>((_resolve, reject) => {
-            timerRef.handle = setTimeout(() => reject(new Error(`媒体发送超时（${timeoutMs}ms）`)), timeoutMs);
+            timerRef.handle = setTimeout(() => {
+              expired = true;
+              reject(new Error(`媒体发送超时（${timeoutMs}ms）`));
+            }, timeoutMs);
             timerRef.handle.unref?.();
           }),
         ]);
@@ -2497,7 +2611,7 @@ export function createChannelMediaPoster(
         // `file_id`、本来就没有 message_id（`oneBotMediaCall` 的 `returnsMessageId:false`）。
         return outcome.ok
           ? { ok: true, status: 200, ...(outcome.messageId === '' ? {} : { messageId: outcome.messageId }) }
-          : { ok: false, reason: outcome.reason };
+          : { ok: false, reason: outcome.reason, ...(outcome.cancelled ? { cancelled: true as const } : {}) };
       } catch (err) {
         return { ok: false, reason: err instanceof Error ? err.message : String(err) };
       } finally {
@@ -2540,10 +2654,8 @@ export function createChannelReplyPoster(
           // 必须说清的另一件事——不然就是"以为发出去了、其实没 @ 到"的静默失败。
           //
           // 平台回的 `messageId` 与 OneBot 那条**同一处理**（2026-10-12）：它是"她刚发出去的
-          // 那一条"的唯一坐标，`speak/sent` 要靠它把 `（我）`那一行认出来。官方门的那串
-          // `ROBOT1.0_…` 今天**没有撤回路径**，所以它印不进 `read_channel`（按通道开关，
-          // 见 admin 的 `renderReadBatch`）——但**先把它记下来**：记不下来的事实，
-          // 将来有撤回路径时也推不出来（"日志只增不改"是单向的）。
+          // 那一条"的唯一坐标，`speak/sent` 要靠它把 `（我）`那一行认出来。官机群启用撤回后，
+          // read_channel 也会展示这个 ID，供 message.recall 使用。
           return {
             ok: true,
             status: 200,

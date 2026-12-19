@@ -119,6 +119,7 @@ import {
   type DecodedText,
 } from '../util/bytes-text.ts';
 import type { ToolContext, ToolDefinition, ToolHandlerResult } from './types.js';
+import type { PtcRuntime } from './ptc.ts';
 import {
   TOOL_ERROR_CODES,
   ToolArgumentError,
@@ -181,7 +182,9 @@ const SESSION_STDERR_SETTLE_MS = 30;
 export const JOB_LOG_SUFFIX = '.log';
 
 /** 检测不到 PS7 时回给模型的安装建议（design §4.18 pwsh 专项第 1 条） */
-export const POWERSHELL_INSTALL_HINT = 'winget install Microsoft.PowerShell';
+export const POWERSHELL_INSTALL_HINT = process.platform === 'win32'
+  ? 'winget install Microsoft.PowerShell'
+  : 'https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux';
 
 // ──────────────────────────────── 语言（v52） ────────────────────────────────
 
@@ -316,6 +319,12 @@ export interface PwshToolOptions {
    * 不给 = 与 v52 逐字相同的纯 PATH 行为（CLI 窄路径与大多数单测）。
    */
   langProbe?: LangDepProbe | undefined;
+  /**
+   * PTC 只读工具桥（2026-12-16 v1.1）。给了它并且本次是前台 pwsh 调用时，
+   * 工具会为这次调用起一个本机回环的小桥，把端点/一次性 token 注入脚本环境；
+   * 后台任务不注入；脚本结束/超时/取消时关闭。未接线时行为与以前逐字相同。
+   */
+  ptc?: PtcRuntime | undefined;
 }
 export interface PwshToolDefinition extends ToolDefinition {
   /** 当前探测结果（缓存；宿主启动时读版本与路径记 session/start） */
@@ -1164,7 +1173,10 @@ export function resetPowerShellProbeCache(): void {
  */
 export async function detectPowerShell(options: PowerShellDetectOptions = {}): Promise<PowerShellProbe> {
   const probe = options.runProbe ?? probeVersion;
-  cachedProbe ??= resolvePowerShell(probe, options.deps);
+  cachedProbe ??= resolvePowerShell(probe, options.deps).catch(error => {
+    cachedProbe = null;
+    throw error;
+  });
   return cachedProbe;
 }
 
@@ -1183,7 +1195,8 @@ async function resolvePowerShell(
     if (legacy !== null) return legacy;
     throw new Error(
       `找不到可用的 PowerShell 运行时：框架依赖探测判定 pwsh 7 未就绪（${resolved.reason}），`
-      + `PATH 上也没有 Windows PowerShell 5.1 可回退。请安装后重试：${POWERSHELL_INSTALL_HINT}`,
+      + (process.platform === 'win32' ? 'PATH 上也没有 Windows PowerShell 5.1 可回退。' : '')
+      + `请安装后重试：${POWERSHELL_INSTALL_HINT}`,
     );
   }
 
@@ -1204,7 +1217,8 @@ async function resolvePowerShell(
 async function probeLegacy(
   probe: (exe: string) => Promise<string | null>,
 ): Promise<PowerShellProbe | null> {
-  const exe = process.platform === 'win32' ? 'powershell.exe' : 'powershell';
+  if (process.platform !== 'win32') return null;
+  const exe = 'powershell.exe';
   const legacy = await probe(exe);
   if (legacy === null) return null;
   return {
@@ -1695,10 +1709,15 @@ interface SpawnedChild {
  * 2026-10-18：那两句 UTF-8 相关变量的**构造**收口到 `util/bytes-text.ts` 的
  * `utf8ConsoleEnv`（别的 spawn 也引同一份），这里只负责"只给 python 档补 pip 配置"。
  */
-export function scriptEnv(lang: PwshLang, pipConfigFile: string | null = null): NodeJS.ProcessEnv {
+export function scriptEnv(
+  lang: PwshLang,
+  pipConfigFile: string | null = null,
+  extra: Record<string, string> = {},
+): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = utf8ConsoleEnv();
   if (lang === 'python' && pipConfigFile !== null) base['PIP_CONFIG_FILE'] = pipConfigFile;
-  return base;
+  // PTC 等附加变量：由调用方（本次 pwsh 调用）显式给，只在这次进程生效。
+  return { ...base, ...extra };
 }
 
 /** 起一个独立子进程；**永不抛出**（spawn 的同步异常折成 `failure` 文本） */
@@ -1834,6 +1853,8 @@ export interface ScriptRunRequest {
    * `null` = 没有（没装托管 Python / 文件不存在）⇒ 不设这个变量。
    */
   pipConfigFile?: string | null | undefined;
+  /** PTC 等附加环境变量（合并进 scriptEnv；不会覆盖 UTF-8 基础变量，除非显式同名） */
+  env?: Record<string, string> | undefined;
   onWarning: (message: string) => void;
 }
 
@@ -1952,7 +1973,7 @@ export async function runScriptFile(request: ScriptRunRequest): Promise<ScriptRu
     // 环境按 `lang` 分档：python 档带着自包含的 `PIP_CONFIG_FILE`（**只这一档**），
     // 另两档用不带的。两个来源的优先级：**托管结论带回来的** > 宿主静态给的兜底。
     const pipConfigFile = managedPipConfig ?? request.pipConfigFile ?? null;
-    const spawned = spawnChild(exe, args, request.workdir, scriptEnv(request.lang, pipConfigFile));
+    const spawned = spawnChild(exe, args, request.workdir, scriptEnv(request.lang, pipConfigFile, request.env ?? {}));
     const outcome = await superviseChild(spawned, {
       exe,
       timeoutMs: request.timeoutMs,
@@ -1971,7 +1992,13 @@ const interpreterCache = new Map<string, Promise<{ exe: string; version: string 
 function probeInterpreterCached(name: string): Promise<{ exe: string; version: string } | null> {
   let pending = interpreterCache.get(name);
   if (pending === undefined) {
-    pending = probeInterpreter(name).then((version) => (version === null ? null : { exe: name, version }));
+    pending = probeInterpreter(name).then((version) => {
+      if (version === null) interpreterCache.delete(name);
+      return version === null ? null : { exe: name, version };
+    }).catch(error => {
+      interpreterCache.delete(name);
+      throw error;
+    });
     interpreterCache.set(name, pending);
   }
   return pending;
@@ -2072,6 +2099,41 @@ function optionalLang(args: Record<string, unknown>): PwshLang {
   );
 }
 
+/**
+ * PowerShell 要求 `param(...)` / `#requires` / `using` 位于脚本最前；
+ * 这种脚本前不能插 PTC 的 `$env:` 前缀（否则语法错误）。跳过 PTC 注入，命令照常执行。
+ */
+function allowsPtcPrefix(command: string): boolean {
+  const raw = command.replace(/^\uFEFF/u, '').trimStart();
+  // `#requires` 必须在脚本最前（行注释之后也不合法）；单独判。
+  if (/^#requires\b/iu.test(raw)) return false;
+  // 剥离开头的空白/行注释/块注释后再判：`# comment` 之后的 param/using/属性同样不能被前缀破坏。
+  let s = raw;
+  for (;;) {
+    if (s.startsWith('<#')) {
+      const end = s.indexOf('#>');
+      if (end < 0) return false;
+      s = s.slice(end + 2).trimStart();
+      continue;
+    }
+    if (s.startsWith('#')) {
+      const nl = s.indexOf('\n');
+      s = nl < 0 ? '' : s.slice(nl + 1).trimStart();
+      continue;
+    }
+    break;
+  }
+  return !/^(?:param\s*\(|using\s+|\[CmdletBinding\b|\[OutputType\b)/iu.test(s);
+}
+
+/** PTC 的 PowerShell 函数把 JSON 当 native argv 传：需要 PS7.3+ 的 ArgumentPassing 修复；5.1/7.0–7.2 跳过。 */
+function ptcShellCompatible(resolved: PowerShellProbe | undefined, lang: PwshLang): boolean {
+  if (lang !== 'pwsh') return true;
+  if (resolved === undefined || resolved.kind !== 'pwsh') return false;
+  const minor = Number(resolved.version.split('.')[1] ?? '0');
+  return resolved.major > 7 || (resolved.major === 7 && minor >= 3);
+}
+
 export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinition {
   const destructiveEnabled = options.destructiveEnabled === true;
   const warn = options.onWarning ?? ((): void => undefined);
@@ -2118,6 +2180,9 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
     ).then((result) => {
       if (result.warning !== null) warn(result.warning);
       return result;
+    }).catch(error => {
+      probePromise = null;
+      throw error;
     });
     return probePromise;
   };
@@ -2141,7 +2206,8 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
     const boundary = effectiveBoundaryRoot(ctx);
     // 默认工作目录：`'workspace'` 模式下**就是边界根**——否则默认值本身越界，这个模式一调用
     // 就全被拒（那不是安全，是坏掉）。完全信任时照旧用 ctx.workspaceRoot。
-    const workdir = requestedWorkdir ?? options.defaultWorkdir ?? boundary ?? ctx.workspaceRoot;
+    // 相对 workdir 与文件工具使用同一个基准；不能交给宿主 cwd 或持久会话再次解释。
+    const workdir = resolve(ctx.workspaceRoot, requestedWorkdir ?? options.defaultWorkdir ?? boundary ?? '.');
     const timeoutMs = optionalInteger(args, 'timeoutMs', defaultTimeoutMs, {
       min: PWSH_MIN_TIMEOUT_MS,
       max: PWSH_MAX_TIMEOUT_MS,
@@ -2352,6 +2418,16 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
       );
     }
 
+    // PTC（2026-12-16 v1.1）：只在前台 pwsh 调用里起桥；后台任务不注入。
+    let ptcLease: Awaited<ReturnType<PtcRuntime['begin']>> = null;
+    if (options.ptc !== undefined && ptcShellCompatible(resolved, call.lang)) {
+      try {
+        ptcLease = await options.ptc.begin(ctx);
+      } catch (err) {
+        warn(`PTC 桥未能启动（本次命令照常执行，脚本内没有 irmia-ptc）：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    try {
     let outcome: ExecOutcome;
     /** 临时脚本通道（lang ≠ pwsh）才会填：这次用的是哪个解释器、脚本落在哪 */
     let scriptRun: ScriptRunOutcome | null = null;
@@ -2365,7 +2441,8 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
       // "跨调用保持状态"本来就不存在（没有 shell 那样的驻留解释器约定）。
       scriptRun = await runScriptFile({
         lang: call.lang,
-        script: call.command,
+        script: call.lang === 'pwsh' && ptcLease !== null && allowsPtcPrefix(call.command)
+          ? `${ptcLease.pwshPrefix}\n${call.command}` : call.command,
         workdir: call.workdir,
         timeoutMs: call.timeoutMs,
         signal: ctx.signal,
@@ -2375,6 +2452,7 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
         // 宿主静态给的兜底 pip 配置（托管结论里带回来的那个优先，见 runScriptFile）
         pipConfigFile: pythonPipConfig(),
         onWarning: warn,
+        ...(call.lang !== 'pwsh' && ptcLease !== null ? { env: ptcLease.env } : {}),
       });
       outcome = scriptRun;
     } else {
@@ -2384,9 +2462,12 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
       if (!session.alive) restarted = session.start(call.workdir);
       // 只有模型显式指定 workdir 时才注入 Set-Location：默认每轮硬切回 workspace 根，
       // 会抹掉会话自己用 Set-Location 建立的 cwd 状态，那就不是持久会话了
-      const roundScript = call.explicitWorkdir
+      const baseRoundScript = call.explicitWorkdir
         ? buildSessionRoundScript(call.command, call.workdir)
         : call.command;
+      const roundScript = ptcLease === null || !allowsPtcPrefix(call.command)
+        ? baseRoundScript
+        : `${ptcLease.pwshPrefix}\n${baseRoundScript}`;
       outcome = await session.run({
         command: roundScript,
         timeoutMs: call.timeoutMs,
@@ -2414,7 +2495,8 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
     // `[shell]` **每一档都贴**（v30 的硬要求："每次调用的回执都说明这次用的是哪个 shell"，
     // 有既有用例钉着）。非 pwsh 档另加一行 `[lang]`：那一档真正执行的是 python/node，
     // 只说 shell 会让她以为这段 python 是被 PowerShell 跑的。
-    notes.push(await shellLine());
+    notes.push(call.lang === 'pwsh' ? await shellLine()
+      : `[shell] ${call.lang} ${scriptRun?.interpreterVersion ?? '未知版本'} · ${scriptRun?.interpreter ?? '解释器未找到'}`);
     if (scriptRun !== null) {
       // 「用的是哪一个 python」由这一行说清（用户 2026-10-16 要路径、2026-10-17 要"哪一份"）：
       // PATH 上那个与托管那个都可能是完整路径，光看路径要人去分辨——所以来源也写出来。
@@ -2461,13 +2543,20 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
     }
     // 非零退出码不是工具失败：命令跑了、码也拿到了，模型据此自己判断
     return okResult(body, extra);
+    } finally {
+      if (ptcLease !== null) {
+        try { await ptcLease.close(); } catch (err) {
+          warn(`PTC 桥关闭失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
   };
 
   return {
     name: PWSH_TOOL_NAME,
     description:
       '把整段脚本交给它跑（多行/引号/中文不用转义）：lang 选 pwsh（默认，保持会话 cwd 与变量）'
-      + '/python/node（每次新进程）。工作目录默认是仓库根；超时 60s，输出头 8k 尾 2k。',
+      + '/python/node（每次新进程）。工作目录默认是工作根；超时 60s，输出头 8k 尾 2k。',
     parameters: {
       type: 'object',
       properties: {
@@ -2483,7 +2572,8 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
         // 已经能列，v42 并进去的）⇒ 描述里留前者，后者进 `command` 的参数描述。
         command: {
           type: 'string',
-          description: '整段脚本正文（可多行）；危险命令会被拒并说明原因。列目录用 Get-ChildItem',
+          description: '整段脚本正文（可多行）；危险命令会被拒并说明原因。列目录用 Get-ChildItem。'
+            + '脚本里可用 irmia-ptc list/describe/call 调只读工具（多读、大结果、循环聚合时用；单次小读、写操作、自适应判断直接调工具）',
         },
         lang: {
           type: 'string',
@@ -2494,7 +2584,7 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
           // `Set-Location` 过的目录，在下一档里还算数——两者都不算数，实测用例钉着。
           description: 'pwsh(默认) / python / node；后两档每次新进程、cwd 不跟 shell 会话',
         },
-        workdir: { type: 'string', description: '工作目录；省略则用会话当前目录（首轮=仓库根）' },
+        workdir: { type: 'string', description: '工作目录，相对工作根；省略保留会话目录（首轮=工作根；受限时=边界根）' },
         timeoutMs: {
           type: 'integer',
           description: `超时毫秒数（${PWSH_MIN_TIMEOUT_MS}..${PWSH_MAX_TIMEOUT_MS}），默认 ${PWSH_TIMEOUT_MS}`,

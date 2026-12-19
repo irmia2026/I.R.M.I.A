@@ -206,7 +206,7 @@ import { estimateTokens } from '../src/tools/registry.ts';
 const INSTRUCTIONS_TOKEN_CEILING = 8800;
 /**
  * 门：② 确定性分量（四条规则行 + 自述段）的 token 上界。
- * v88：`7300 → 8400`——`to` 必填与 speak 节奏说明加入后，当前代 7994，保留余量。
+ * v109：`9300 → 8400`——2026-12-16 桌面新主稿移除电脑/浏览器指南后，当前代 7626；回到旧参考线。
  */
 const INSTRUCTIONS_HEADER_TOKEN_CEILING = 8400;
 /** 与 `tools` 同形的"当前值 vs 上界"读数常量：`tool-catalog.test.ts` 的上界是 5500 */
@@ -221,19 +221,19 @@ const TOOLS_TOKEN_CEILING = 5500;
 /** v76 · ② 四条分割线常量按 `\n\n` 相连（不依赖 `data/`）——v78 没碰它，未复量 */
 const HEADER_RULES = { tokens: 44, bytes: 378, hash: 'bbe1674eb8a77743' } as const;
 /**
- * v88 · ② 自述那一段（不依赖 `data/`）：当前代 7960 / 35684 / `3d61b47a9d8ea842`。
- * 由 `tools/measure/instructions-truth.mts` 复量；改 `SELF_BRIEF` 必须同批更新。
+ * v114 · ② 自述那一段（不依赖 `data/`）：当前代 7646 / 34214 / `c3863f6133df8f2f`。
+ * 2026-12-16 14:58 桌面主稿改 §7（维护节奏/对象）后复量；改 `SELF_BRIEF` 必须同批更新。
  */
-const HEADER_BRIEF = { tokens: 7960, bytes: 35684, hash: '3d61b47a9d8ea842' } as const;
-/** v88 · ② 确定性分量合计（四条规则行 + 自述）：7994 */
-const HEADER_TOTAL_TOKENS = 7994;
+const HEADER_BRIEF = { tokens: 7646, bytes: 34214, hash: 'c3863f6133df8f2f' } as const;
+/** v114 · ② 确定性分量合计（四条规则行 + 自述）：7680 */
+const HEADER_TOTAL_TOKENS = 7680;
 /**
- * v76 · ① `renderInstructions` 整段（含**本机**人格三层）。
+ * v114 · ① `renderInstructions` 整段（含**本机**人格三层）：7909 / 35527 / `179845fb031c43e9`。
  * ⚠ 线上此刻（未部署 v78）跑的是旧一代，别抄线上那个 hash（见文件头）。
  * ⚠ hash 只认字节内容：`tokens` / `bytes` 相同**不**代表这一串没变（v71 那 4 个字符就是这种形状）。
  * v78 没碰 `instructions` ⇒ 仍是 v76 的 **7052 / 31826 / `d3738e093b9bf40a`**。
  */
-const FULL_INSTRUCTIONS = { tokens: 8223, bytes: 36997, hash: '717298ed06c4cbe2' } as const;
+const FULL_INSTRUCTIONS = { tokens: 7909, bytes: 35527, hash: '179845fb031c43e9' } as const;
 /**
  * v76 · ① 里人格三层占的 token。口径 = **① 整段 − ② 确定性分量合计**（`7052 − 5874 = 1178`）。
  * ⚠ **显式字面量、不许写成 `FULL_INSTRUCTIONS.tokens - HEADER_BRIEF.tokens`**：
@@ -326,9 +326,9 @@ test('instructions 预算：工具的当前值与上界在同一份报告里可�
   );
   assert.equal(toolCount, 21, `代码口径件数变了（21 件 = 运行期 22 件 − mcp）：${toolCount}`);
   assert.equal(INSTRUCTIONS_TOKEN_CEILING, 8800,
-    'v86：SELF_BRIEF 新增 speak 准则与情欲方向后两条上界同步 +500（8300/6800 → 8800/7300）');
+    'v109：移除电脑/浏览器指南后，整段复量为 7854，给余量 946；回到旧线');
   assert.equal(INSTRUCTIONS_HEADER_TOKEN_CEILING, 8400,
-    'v88：to 必填与 speak 节奏说明加入后，确定性分量复量为 7994，给余量 406');
+    'v109：移除电脑/浏览器指南后，确定性分量复量为 7626，给余量 774；回到旧线');
 });
 
 // ──────────────────────────────── ② 基线：确定性分量与当前代逐字一致 ────────────────────────────────

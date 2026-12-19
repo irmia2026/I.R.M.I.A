@@ -199,6 +199,7 @@ abstract class AppStrings {
 
   /// 页面名：记忆
   String get navMemory;
+  String get memorySubtitle;
 
   /// 页面名：日志
   String get navLogs;
@@ -257,6 +258,7 @@ abstract class AppStrings {
 
   /// 托盘：重启前后端（与首页那颗按钮同一个动作）
   String get trayRestart;
+  String get restartBackend;
 
   /// 托盘：**只退出界面**（后端继续在后台跑）
   String get trayQuitUi;
@@ -633,6 +635,7 @@ abstract class AppStrings {
   // ── 聊天页 ────────────────────────────────────────────────────────
   /// 页头标题
   String get chatTitle;
+  String get chatTabLocal;
 
   /// 页头副标题
   String get chatSubtitle;
@@ -1380,13 +1383,13 @@ abstract class AppStrings {
   /// 心跳间隔 · 平均（分钟）
   String get settingsSysHeartbeatLabel;
 
-  /// 她平均多久自己醒一次——越大越省 token，越小越常醒。两端仍由上下限兜住：不因这个数改变，安静不足下限不会醒、到了上限必然会醒。
+  /// 她平均多久自己醒一次——越大越省 token，越小越常醒。只要求大于下限；填得比上限大时会自动放宽上限，凌晨 0–6 点整体 ×2。
   String get settingsSysHeartbeatNote;
 
   /// 上下文 · 压缩线（token 估算）
   String get settingsSysCompactionLabel;
 
-  /// 可见历史攒到这么多 token（估算）就折成一篇交接笔记，压缩只遮蔽、不删除。单位是估算器读数，不是供方计数（估算比供方偏低约 1.65~1.66 倍）。填原值：200000 这类写法不接受；调小 = 压得更勤，而每次压缩自己也要花一次调用…
+  /// 按可见历史估算 token 设置压缩线。修改立即生效。
   String get settingsSysCompactionNote;
 
   /// 她只能在配置里的工作目录（trust.workspaceRoot）中活动；越界的读写与命令会被拒绝。
@@ -1635,6 +1638,15 @@ abstract class AppStrings {
 
   /// 协议端（可选）
   String get settingsProtocolTitle;
+  String get bridgeNote;
+  String get bridgeDir;
+  String get bridgeScan;
+  String get bridgeEmpty;
+  String get bridgeBind;
+  String get bridgeRemove;
+  String get bridgeUnbind;
+  String get bridgeOnline;
+  String get bridgeOffline;
 
   /// 可选：由框架拉起的 OneBot 协议端，背后是一个真实 QQ 号。它与官方 Bot 各是一条独立的入站通道，装不装都不影响另一条。
   String get settingsProtocolNote;
@@ -1674,6 +1686,8 @@ abstract class AppStrings {
 
   /// 一键安装
   String get settingsOneClickInstall;
+
+  String get settingsManualProtocolInstall;
 
   /// 从 SnowLuma 官方 Release 下载 Lite 包；自动下载失败时，自行下载并填写安装目录。此包不随框架分发，不得用于商业使用。
   String get settingsOneClickInstallNote;
@@ -2806,6 +2820,14 @@ abstract class AppStrings {
 
   /// 需重启
   String get chanNeedsRestart;
+  String get chanGroup;
+  String get chanGroupHint;
+  String get chanGroupEvents;
+  String get chanGroupMute;
+  String get chanGroupKick;
+  String get chanGroupRecall;
+  String get chanGroupReview;
+  String get chanGroupBlock;
 
   /// 写入 config.json，重启后接管；清空一项 = 回到默认值。
   String get chanConfigNote;
@@ -3282,6 +3304,22 @@ abstract class AppStrings {
 
   /// 技能
   String get extSectionSkills;
+  String get memoryHistory;
+  String get memoryHistoryEmpty;
+  String get memoryHistoryReadOnly;
+  String get memoryListIncomplete;
+  String get memoryNotesBlurb;
+  String get memorySearchHint;
+  String get memorySearchArchive;
+  String get memorySearchEmpty;
+  String get memoryFacts;
+  String get memoryNotes;
+  String get memoryDiary;
+  String get memoryEpisodes;
+  String get memoryArchive;
+  String get memorySelectFile;
+  String get memoryOpenFile;
+  String get memoryBack;
 
   /// 任务知识包：一份 SKILL.md 说明什么时候用它、怎么用
   String get extSectionSkillsBlurb;
@@ -3290,6 +3328,39 @@ abstract class AppStrings {
   String get extSectionMcpBlurb;
 
   /// 内置工具
+  String get extOfficialTitle;
+  String get extOfficialBlurb;
+  String get extBrowserTitle;
+  String get extBrowserBlurb;
+  String get extBrowserIsolation;
+  String get extBrowserOff;
+  String get extBrowserReady;
+  String get extBrowserRunning;
+  String get extBrowserMissing;
+  String get extBrowserPath;
+  String get extBrowserPathHint;
+  String get extBrowserHeadless;
+  String get extBrowserHeadlessHint;
+  String get extBrowserIdle;
+  String get extComputerTitle;
+  String get extComputerBlurb;
+  String get extComputerLifecycle;
+  String get extComputerUnsupported;
+  String get extComputerExperimental;
+  String get extComputerPaused;
+  String get extComputerPause;
+  String get extComputerResume;
+  String get extComputerClose;
+  String get extComputerAdvanced;
+  String extOfficialToolPurpose(String name);
+  String get extComputerPythonPath;
+  String get extComputerPythonHint;
+  String get extComputerImageSize;
+  String get extComputerSettle;
+  String get extBrowserClose;
+  String get extBrowserAdvanced;
+  String get extBrowserSave;
+
   String get extSectionTools;
 
   /// 随程序一起来的工具：按组开关，关掉即从她的清单里拿掉
@@ -4026,6 +4097,7 @@ abstract class AppStrings {
 
   /// $on 件启用 / 共 $total
   String extStatTools(int on, int total);
+  String extStatOfficial(int on, int total);
 
   /// $total 条$suffix
   String extStatHooks(int total, String suffix);
@@ -4508,6 +4580,7 @@ abstract class AppStrings {
 
   // ── 日志页：事件类型标签与摘要（2026-10-31 补情绪/表情包一族）────────────
   String get logsTypeAffectAppraised;
+  String get logsTurnDeferred;
   String get logsTypeStickerSent;
   String get logsTypeStickerSkipped;
   String get logsTypeStickerHarvested;
@@ -4595,6 +4668,69 @@ abstract class AppStrings {
   // （参数由实现放，页面不拼语序）。Profile 的 label / description 是**后端数据**，
   // 不在这一层重译；这里只管界面骨架。
   String get navSubagents;
+  String get externalSaved;
+  String get externalBlockThisConversation;
+  String get externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained;
+  String get externalBlock;
+  String get navExternalConversations;
+  String get externalBrowseAndManageConversationsFromConnectedAdapters;
+  String get externalSearchConversations;
+  String get externalBlocked;
+  String get externalSelectAConversationToViewItsHistory;
+  String get externalNoConversations;
+  String get externalAccount;
+  String get externalPeerId;
+  String get externalBotId;
+  String get externalIdUnknown;
+  String get externalBack;
+  String get externalConversationSettings;
+  String get externalBlockConversation;
+  String get externalUnblock;
+  String get externalNoMessagesRecorded;
+  String get externalEarlierMessages;
+  String get externalOnlyMessagesReceivedByThisBotAreShown;
+  String get externalAttachment;
+  String get externalImageUnavailable;
+  String get externalDeliveryFailed;
+  String get externalRepliesAndContact;
+  String get externalReplyMode;
+  String get externalNormalReplies;
+  String get externalMentionsOnly;
+  String get externalRecordOnly;
+  String get externalProactiveContact;
+  String get externalAllow;
+  String get externalDisallow;
+  String get externalRelationshipContext;
+  String get externalOff;
+  String get externalSaveConversationSettings;
+  String get externalRelationshipNotes;
+  String get externalRelationshipSources;
+  String get externalAgreements;
+  String get externalGroupAgreements;
+  String get externalLongTermObservations;
+  String get externalSaveRelationshipNotes;
+  String get externalIdentity;
+  String get externalLinkPerson;
+  String get externalNewPerson;
+  String get externalPersonName;
+  String get externalPermissionsForThisAccount;
+  String get externalContact;
+  String get externalTrustedContact;
+  String get externalOwnerAccess;
+  String get externalConfirmLink;
+  String get externalUnlink;
+  String get externalChangeHistory;
+  String get externalInherit;
+  String get externalGrantOwnerAccess;
+  String get externalThisAccountCanActAsTheOwnerInThisPrivateConversation;
+  String get externalGrantAccess;
+  String get externalRelationshipContextIncluded;
+  String get externalIdentityUnlinked;
+  String get externalIdentityAndPermissionsConfirmed;
+  String get externalConversationSettingsUpdated;
+  String get externalRelationshipNotesReviewed;
+  String get externalRelationshipNotesUpdated;
+  String get externalQqOfficialBot;
   String get subagentsEyebrow;
   String get subagentsHeading;
   String get subagentsTagline;
@@ -4688,6 +4824,110 @@ abstract class AppStrings {
   String subagentsActionFailed(String reason);
   String subagentsToggleSaved(bool enabled, bool restartRequired);
   String subagentsToggleFailed(String reason);
+
+  // ── 外部会话统一管理页（2026-12-14）────────────────────────────────────
+  //
+  // 一级入口「会话管理」（`pages/external_manage_page.dart`）：会话批量操作
+  // （预警豁免 / 拉黑 / 删除 / 身份）与关系本总表。命名口径 `manage<东西>`：
+  // 静态标签走无参 getter（可在 strings-override 里改），带读数与原因的句子走方法
+  // （参数由实现放，页面不拼语序）。页面里只读 `s.manageXxx`——
+  // `copy_coverage_test` 不许页面里出现中文字面量。
+  String get navExternalManage;
+
+  /// 页头那句说明：这页管什么
+  String get manageSubtitle;
+
+  /// 外部会话左轨里管理入口的第二行说明
+  String get manageEntryHint;
+
+  /// 关系本入口的第二行说明
+  String get manageRelationshipEntryHint;
+
+  String get manageTabSessions;
+  String get manageTabRelationships;
+  String get manageSearchSessions;
+  String get manageSearchRelationships;
+
+  /// 批量动作（工具条）
+  String get manageWarnOn;
+  String get manageWarnOff;
+  String get manageBlock;
+  String get manageDelete;
+  String get manageSetIdentity;
+
+  /// 行尾那颗「框架预警」开关的名字
+  /// 批量动作收尾：成功 / 失败条数
+  String get manageWarnExempt;
+
+  /// 行内文字开关的两个状态
+  String get manageWarnStateOn;
+  String get manageWarnStateOff;
+
+  /// 会话管理表头
+  String get manageSessionColumn;
+  String get manageNotebookColumn;
+
+  /// 群聊不能按会话关预警（服务端只支持单聊按会话豁免）时，那颗开关的说明
+  String get manageWarnSessionOnly;
+
+  String get manageRename;
+  String get manageRowMenu;
+  String get manageUnread;
+  String get manageUnnamed;
+
+  /// 身份标签（已绑定人物时的角色）
+  String get manageRoleOwner;
+  String get manageRoleTrusted;
+  String get manageRoleContact;
+
+  /// 搜索后为空（与"本来就没有会话"分开说）
+  String get manageNoMatch;
+
+  /// 改名对话框
+  String get manageNameLabel;
+
+  /// 删除确认
+  String get manageDeleteTitle;
+  String get manageDeleteBody;
+
+  /// 设置身份对话框
+  String get manageIdentityRole;
+
+  /// 关系本 tab
+  String get manageRelEmpty;
+  String get manageRelKindPerson;
+  String get manageRelKindConversation;
+  String get manageRelEditTitle;
+  String get manageRelUnbound;
+
+  /// 工具条上的「已选 N」
+  String manageSelected(int count);
+
+  /// 批量动作收尾：成功 / 失败条数
+  String manageBatchDone(int ok, int failed);
+
+  /// 读取失败：<原因>
+  String manageLoadFailed(String reason);
+
+  /// 操作没有完成：<原因>
+  String manageActionFailed(String reason);
+
+  /// 关系本状态（有 / 无）
+  String manageNotebook(bool has);
+
+  /// 会话类型（群聊 / 单聊）
+  String manageKind(bool group);
+
+  /// 关系本行里的读数：约定条数 / 观察字数 / 版本 / 更新时间
+  String manageRelAgreements(int count);
+  String manageRelObservations(int chars);
+  String manageRelVersion(int seq);
+  String manageRelUpdatedAt(String at);
+  String manageRelChars(int chars, int limit);
+  String get manageBindBook;
+  String get manageBindBookHint;
+  String get manageBindBookPick;
+  String get manageBindBookNone;
 }
 
 /// 中文（**作者语言**，也是所有既有测试断言的基准）。
@@ -4696,6 +4936,39 @@ abstract class AppStrings {
 /// widget 测试会红（它们断的是屏幕上的中文）。
 class ZhStrings extends AppStrings {
   const ZhStrings();
+
+  @override
+  String get memoryHistory => '版本历史';
+  @override
+  String get memoryHistoryEmpty => '还没有版本记录，之后通过文件工具写入或自动整理时会保存。';
+  @override
+  String get memoryHistoryReadOnly => '仅查看历史内容，当前记忆不会改变。';
+  @override
+  String get memoryListIncomplete => '部分记忆超出显示上限，可在工作目录中查看。';
+  @override
+  String get memoryNotesBlurb => '按主题保存的笔记、黑话与表达风格观察';
+  @override
+  String get memorySearchHint => '搜索记忆正文';
+  @override
+  String get memorySearchArchive => '包含归档';
+  @override
+  String get memorySearchEmpty => '没有找到匹配的记忆';
+  @override
+  String get memoryFacts => '长期事实';
+  @override
+  String get memoryNotes => '主题笔记';
+  @override
+  String get memoryDiary => '日记';
+  @override
+  String get memoryEpisodes => '流水账';
+  @override
+  String get memoryArchive => '归档';
+  @override
+  String get memorySelectFile => '搜索记忆，或选一份文件查看';
+  @override
+  String get memoryOpenFile => '查看全文';
+  @override
+  String get memoryBack => '返回列表';
 
   @override
   AppLanguage get language => AppLanguage.zh;
@@ -4753,6 +5026,8 @@ class ZhStrings extends AppStrings {
   @override
   String get navMemory => '记忆';
   @override
+  String get memorySubtitle => '按主题、日期与正文查找和阅读记忆';
+  @override
   String get navLogs => '日志';
   @override
   String get navMore => '更多';
@@ -4801,6 +5076,8 @@ class ZhStrings extends AppStrings {
   String get trayHide => '收进托盘';
   @override
   String get trayRestart => '重启前后端';
+  @override
+  String get restartBackend => '重启后台';
   @override
   String get trayQuitUi => '退出界面（她继续在后台运行）';
   @override
@@ -5074,6 +5351,8 @@ class ZhStrings extends AppStrings {
 
   @override
   String get chatTitle => '聊天';
+  @override
+  String get chatTabLocal => '本地流';
   @override
   String get chatSubtitle => '会话、消息来源与人工唤醒';
   @override
@@ -5600,15 +5879,13 @@ class ZhStrings extends AppStrings {
   String get settingsSysHeartbeatLabel => '心跳间隔 · 平均（分钟）';
   @override
   String get settingsSysHeartbeatNote =>
-      '她平均多久自己醒一次——越大越省 token，越小越常醒。两端仍由上下限兜住：不因这个数改变，安静不足下限不会醒、到了上限必然会醒。';
+      '她平均多久自己醒一次——越大越省 token，越小越常醒。只要求大于下限；填得比上限大时会自动放宽上限，凌晨 0–6 点整体 ×2。';
   @override
   String get settingsSysCompactionLabel => '上下文 · 压缩线（token 估算）';
   @override
   String get settingsSysCompactionNote =>
-      '可见历史攒到这么多 token（估算）就折成一篇交接笔记，压缩只遮蔽、不删除。'
-      '单位是估算器读数，不是供方计数（估算比供方偏低约 1.65~1.66 倍）。'
-      '填原值：200000 这类写法不接受；调小 = 压得更勤，而每次压缩自己也要花一次调用。'
-      '改完立刻生效，不用重启。';
+      '按可见历史估算 token 计。超过阈值后在本轮结束时检查是否生成交接笔记，完整历史仍保存在日志里。'
+      '输入整数，例如 300000。调小会压得更勤，压缩后接续与重建缓存也有费用。修改立即生效。';
   @override
   String get settingsTrustConsequenceWorkspaceUnknown =>
       '她只能在配置里的工作目录（trust.workspaceRoot）中活动；越界的读写与命令会被拒绝。';
@@ -5788,6 +6065,24 @@ class ZhStrings extends AppStrings {
   @override
   String get settingsProtocolTitle => '协议端（可选）';
   @override
+  String get bridgeNote => '先登录桌面 QQ，并启动兼容的本地 OneBot 协议端。仅列出实时核验在线的账号。';
+  @override
+  String get bridgeDir => '协议端目录（留空查找默认目录）';
+  @override
+  String get bridgeScan => '查找在线账号';
+  @override
+  String get bridgeEmpty => '没有找到在线账号。请检查目录、登录状态及正向 WebSocket 服务。';
+  @override
+  String get bridgeBind => '绑定并启用 OneBot，替换现有连接设置并取消旧协议端托管。重启后生效。';
+  @override
+  String get bridgeRemove => '解除绑定并停用 OneBot，重启后生效。';
+  @override
+  String get bridgeUnbind => '解除绑定';
+  @override
+  String get bridgeOnline => '已连接';
+  @override
+  String get bridgeOffline => '未连接';
+  @override
   String get settingsProtocolNote =>
       '可选：由框架拉起的 OneBot 协议端，背后是一个真实 QQ 号。它与官方 Bot 各是一条独立的入站通道，装不装都不影响另一条。';
   @override
@@ -5818,6 +6113,9 @@ class ZhStrings extends AppStrings {
       '协议端安装目录（绝对路径）。Lite 包解压后入口 index.mjs 就在这一层，没有 dist/ 子目录；「一键安装」会自动填好。';
   @override
   String get settingsOneClickInstall => '一键安装';
+  @override
+  String get settingsManualProtocolInstall =>
+      '填写已解压的 SnowLuma 安装目录。若协议端独立运行，在 OneBot 设置中填写连接地址和密钥。';
   @override
   String get settingsOneClickInstallNote =>
       '从 SnowLuma 官方 Release 下载 Lite 包；自动下载失败时，自行下载并填写安装目录。此包不随框架分发，不得用于商业使用。';
@@ -6687,6 +6985,22 @@ class ZhStrings extends AppStrings {
   @override
   String get chanNeedsRestart => '需重启';
   @override
+  String get chanGroup => '群管理';
+  @override
+  String get chanGroupHint => '勾选后保存并重启，模型可直接在所有已授权的群执行。请先核对 QQ 管理端和群主授权。';
+  @override
+  String get chanGroupEvents => '接收成员变动和入群申请（需订阅权限）';
+  @override
+  String get chanGroupMute => '禁言与解禁';
+  @override
+  String get chanGroupKick => '移除成员';
+  @override
+  String get chanGroupRecall => '撤回群消息';
+  @override
+  String get chanGroupReview => '审批入群申请';
+  @override
+  String get chanGroupBlock => '修改 QQ 群黑名单（内邀）';
+  @override
   String get chanConfigNote => '写入 config.json，重启后接管；清空一项 = 回到默认值。';
   @override
   String get chanConfigDetail =>
@@ -7014,6 +7328,78 @@ class ZhStrings extends AppStrings {
   @override
   String get extSectionMcpBlurb => '外部工具服务：按需拉起一个可执行程序，工具都从内置的 mcp 工具走';
   @override
+  String get extOfficialTitle => '官方拓展';
+  @override
+  String get extOfficialBlurb => '按需开启的官方能力，开启后即可使用。';
+  @override
+  String get extBrowserTitle => '浏览器操控';
+  @override
+  String get extBrowserBlurb => '让她打开网页、阅读动态内容、填写表单与操作页面。支持 Chrome、Edge 和 Chromium。';
+  @override
+  String get extBrowserIsolation => '使用独立的浏览器资料，登录状态会保留。仅在使用时启动，空闲后自动关闭；关闭拓展会立即释放浏览器。';
+  @override
+  String get extBrowserOff => '已关闭';
+  @override
+  String get extBrowserReady => '已开启 · 等待使用';
+  @override
+  String get extBrowserRunning => '运行中';
+  @override
+  String get extBrowserMissing => '未找到浏览器，请安装或指定路径';
+  @override
+  String get extBrowserPath => '浏览器程序路径';
+  @override
+  String get extBrowserPathHint => '留空以自动检测';
+  @override
+  String get extBrowserHeadless => '后台运行';
+  @override
+  String get extBrowserHeadlessHint => '不显示浏览器窗口，仍可通过截图查看页面';
+  @override
+  String get extBrowserIdle => '空闲多久后关闭（分钟）';
+  @override
+  String get extComputerTitle => '计算机操作';
+  @override
+  String get extComputerBlurb => '通过截图和界面元素操控桌面，支持精确读写、坐标点击和快捷键。';
+  @override
+  String get extComputerLifecycle => '按需启动，空闲后释放截图和运行资源。按键盘 Esc 可暂停，在此恢复。';
+  @override
+  String get extComputerUnsupported => '此设备暂不支持计算机操作';
+  @override
+  String get extComputerExperimental => '此平台为实验支持，需要桌面权限和运行组件。';
+  @override
+  String get extComputerPaused => '已暂停';
+  @override
+  String get extComputerPause => '暂停操作';
+  @override
+  String get extComputerResume => '恢复操作';
+  @override
+  String get extComputerClose => '释放运行资源';
+  @override
+  String get extComputerPythonPath => 'Python 运行程序';
+  @override
+  String get extComputerAdvanced => '计算机操作设置';
+  @override
+  String extOfficialToolPurpose(String name) => switch (name) {
+    'computer_read' => '查看桌面、窗口与界面元素',
+    'computer_act' => '执行点击、输入与快捷键等操作（含 status/release/close 会话管理）',
+    'browser_open' => '打开网页与管理标签页',
+    'browser_read' => '读取页面内容与查找元素',
+    'browser_act' => '点击、填表与操作页面',
+    _ => '',
+  };
+  @override
+  String get extComputerPythonHint => '留空自动检测；仅在运行环境不可用时指定。';
+  @override
+  String get extComputerImageSize => '截图最长边（像素）';
+  @override
+  String get extComputerSettle => '操作后等待（毫秒）';
+  @override
+  String get extBrowserClose => '关闭当前浏览器';
+  @override
+  String get extBrowserAdvanced => '浏览器设置';
+  @override
+  String get extBrowserSave => '保存设置';
+
+  @override
   String get extSectionTools => '内置工具';
   @override
   String get extSectionToolsBlurb => '随程序一起来的工具：按组开关，关掉即从她的清单里拿掉';
@@ -7109,7 +7495,7 @@ class ZhStrings extends AppStrings {
   @override
   String get extBadResponse => '响应格式无法识别';
   @override
-  String get extPageSubtitle => '技能、本地插件、MCP 服务、内置工具与执行点钩子';
+  String get extPageSubtitle => '技能、本地插件、MCP 服务、内置工具、官方拓展与执行点钩子';
   @override
   String get extListHeader => '扩展项';
   @override
@@ -7596,6 +7982,8 @@ class ZhStrings extends AppStrings {
   String extStatMcp(int servers, int running) => '$servers 个服务 · $running 已运行';
   @override
   String extStatTools(int on, int total) => '$on 件启用 / 共 $total';
+  @override
+  String extStatOfficial(int on, int total) => '$on 项开启 / 共 $total';
   @override
   String extStatHooks(int total, String suffix) => '$total 条$suffix';
   @override
@@ -8202,6 +8590,8 @@ class ZhStrings extends AppStrings {
   @override
   String get logsTypeAffectAppraised => '情绪评价';
   @override
+  String get logsTurnDeferred => 'deferred（让位给新消息）';
+  @override
   String get logsTypeStickerSent => '表情包投递';
   @override
   String get logsTypeStickerSkipped => '表情包跳过';
@@ -8383,6 +8773,133 @@ class ZhStrings extends AppStrings {
   @override
   String get navSubagents => '子代理';
   @override
+  String get externalSaved => '已保存';
+  @override
+  String get externalBlockThisConversation => '拉黑此会话？';
+  @override
+  String get externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained => '不再唤醒她；对方每发来一条，框架自动回同一条拉黑提示。正常收发暂停，并从本机的联络地址中移除；旧消息仍可查看。';
+  @override
+  String get externalBlock => '确认拉黑';
+  @override
+  String get navExternalConversations => '外部会话';
+  @override
+  String get externalBrowseAndManageConversationsFromConnectedAdapters => '查看和管理已连接适配器上的对话';
+  @override
+  String get externalSearchConversations => '搜索会话';
+  @override
+  String get externalBlocked => '已拉黑';
+  @override
+  String get externalSelectAConversationToViewItsHistory => '选择一个会话查看记录';
+  @override
+  String get externalNoConversations => '还没有外部会话';
+  @override
+  String get externalAccount => '账号';
+  @override
+  String get externalPeerId => '对方 ID';
+  @override
+  String get externalBotId => 'Bot ID';
+  @override
+  String get externalIdUnknown => '未知';
+  @override
+  String get externalBack => '返回';
+  @override
+  String get externalConversationSettings => '会话设置';
+  @override
+  String get externalBlockConversation => '拉黑会话';
+  @override
+  String get externalUnblock => '解除拉黑';
+  @override
+  String get externalNoMessagesRecorded => '暂无可显示的消息';
+  @override
+  String get externalEarlierMessages => '查看更早消息';
+  @override
+  String get externalOnlyMessagesReceivedByThisBotAreShown => '仅显示机器人实际收到的群消息。';
+  @override
+  String get externalAttachment => '附件';
+
+  @override
+  String get externalImageUnavailable => '原图不可用';
+  @override
+  String get externalDeliveryFailed => '发送失败';
+  @override
+  String get externalRepliesAndContact => '回应与联系';
+  @override
+  String get externalReplyMode => '回应方式';
+  @override
+  String get externalNormalReplies => '正常回应';
+  @override
+  String get externalMentionsOnly => '仅点名';
+  @override
+  String get externalRecordOnly => '只记录';
+  @override
+  String get externalProactiveContact => '主动联系';
+  @override
+  String get externalAllow => '允许';
+  @override
+  String get externalDisallow => '禁止';
+  @override
+  String get externalRelationshipContext => '关系本注入';
+  @override
+  String get externalOff => '关闭';
+  @override
+  String get externalSaveConversationSettings => '保存会话设置';
+  @override
+  String get externalRelationshipNotes => '关系本';
+  @override
+  String get externalRelationshipSources => '依据与来源';
+  @override
+  String get externalAgreements => '相处约定';
+  @override
+  String get externalGroupAgreements => '群内约定';
+  @override
+  String get externalLongTermObservations => '长期观察';
+  @override
+  String get externalSaveRelationshipNotes => '保存关系本';
+  @override
+  String get externalIdentity => '身份';
+  @override
+  String get externalLinkPerson => '绑定人物';
+  @override
+  String get externalNewPerson => '新建人物';
+  @override
+  String get externalPersonName => '人物名称';
+  @override
+  String get externalPermissionsForThisAccount => '此账号的权限';
+  @override
+  String get externalContact => '普通联系人';
+  @override
+  String get externalTrustedContact => '受信联系人';
+  @override
+  String get externalOwnerAccess => '主人入口';
+  @override
+  String get externalConfirmLink => '确认绑定';
+  @override
+  String get externalUnlink => '解除绑定';
+  @override
+  String get externalChangeHistory => '变更记录';
+  @override
+  String get externalInherit => '沿用默认';
+  @override
+  String get externalGrantOwnerAccess => '授予主人入口？';
+  @override
+  String get externalThisAccountCanActAsTheOwnerInThisPrivateConversation => '这个私聊账号可在该会话中以主人身份使用。';
+  @override
+  String get externalGrantAccess => '确认授权';
+  @override
+  String get externalRelationshipContextIncluded => '关系本已注入上下文';
+  @override
+  String get externalIdentityUnlinked => '解除身份绑定';
+  @override
+  String get externalIdentityAndPermissionsConfirmed => '确认身份与权限';
+  @override
+  String get externalConversationSettingsUpdated => '修改会话设置';
+  @override
+  String get externalRelationshipNotesReviewed => '轻量模型整理了关系本';
+  @override
+  String get externalRelationshipNotesUpdated => '更新关系本';
+  @override
+  String get externalQqOfficialBot => 'QQ 官方 Bot';
+  @override
   String get subagentsEyebrow => 'SUBAGENTS / DELEGATED WORK';
   @override
   String get subagentsHeading => '子代理';
@@ -8559,6 +9076,110 @@ class ZhStrings extends AppStrings {
       restartRequired ? '已保存；重启主进程后生效。' : (enabled ? '子代理已启用。' : '子代理已关闭。');
   @override
   String subagentsToggleFailed(String reason) => '开关没有保存：$reason';
+
+  // ── 外部会话统一管理页 ────────────────────────────────────────────
+  @override
+  String get navExternalManage => '会话管理';
+  @override
+  String get manageSubtitle => '外部会话与关系本，在这里统一管理';
+  @override
+  String get manageEntryHint => '批量操作会话';
+  @override
+  String get manageRelationshipEntryHint => '查看与编辑';
+  @override
+  String get manageTabSessions => '会话';
+  @override
+  String get manageTabRelationships => '关系本';
+  @override
+  String get manageSearchSessions => '搜索名称或 ID';
+  @override
+  String get manageSearchRelationships => '搜索关系本';
+  @override
+  String get manageWarnOn => '开启预警';
+  @override
+  String get manageWarnOff => '关闭预警';
+  @override
+  String get manageBlock => '拉黑';
+  @override
+  String get manageDelete => '删除';
+  @override
+  String get manageSetIdentity => '设置身份';
+  @override
+  String get manageWarnExempt => '框架预警';
+  @override
+  String get manageWarnStateOn => '预警开';
+  @override
+  String get manageWarnStateOff => '预警关';
+  @override
+  String get manageWarnSessionOnly => '只有单聊能按会话关预警';
+  @override
+  String get manageSessionColumn => '会话';
+  @override
+  String get manageNotebookColumn => '关系本';
+  @override
+  String get manageRename => '改名';
+  @override
+  String get manageRowMenu => '更多操作';
+  @override
+  String get manageUnread => '未读';
+  @override
+  String get manageUnnamed => '未命名';
+  @override
+  String get manageRoleOwner => '主人';
+  @override
+  String get manageRoleTrusted => '受信';
+  @override
+  String get manageRoleContact => '普通';
+  @override
+  String get manageNoMatch => '没有匹配的结果';
+  @override
+  String get manageNameLabel => '名称';
+  @override
+  String get manageDeleteTitle => '删除会话？';
+  @override
+  String get manageDeleteBody => '该会话会从列表与时间线中移除，不再展示。';
+  @override
+  String get manageIdentityRole => '角色';
+  @override
+  String get manageRelEmpty => '还没有关系本';
+  @override
+  String get manageRelKindPerson => '人物';
+  @override
+  String get manageRelKindConversation => '会话';
+  @override
+  String get manageRelEditTitle => '编辑关系本';
+  @override
+  String get manageRelUnbound => '还没有绑定人物，暂时不能编辑';
+  @override
+  String manageSelected(int count) => '已选 $count';
+  @override
+  String manageBatchDone(int ok, int failed) => '成功 $ok 条，失败 $failed 条';
+  @override
+  String manageLoadFailed(String reason) => '读取失败：$reason';
+  @override
+  String manageActionFailed(String reason) => '操作没有完成：$reason';
+  @override
+  String manageNotebook(bool has) => has ? '关系本·有' : '关系本·无';
+  @override
+  String manageKind(bool group) => group ? '群聊' : '单聊';
+  @override
+  String manageRelAgreements(int count) => '约定 $count 条';
+  @override
+  String manageRelObservations(int chars) => '观察 $chars 字';
+  @override
+  String manageRelVersion(int seq) => '版本 $seq';
+  @override
+  String manageRelUpdatedAt(String at) => '更新 $at';
+  @override
+  String manageRelChars(int chars, int limit) => '正文 $chars/$limit 字';
+  @override
+  String get manageBindBook => '绑定关系本';
+  @override
+  String get manageBindBookHint => '把这个会话绑定到一本关系本；同一会话/账号只能属于一本，会自动从原关系本移出。';
+  @override
+  String get manageBindBookPick => '选一本关系本';
+  @override
+  String get manageBindBookNone => '没有同类关系本可以绑定。';
 }
 
 /// English。
@@ -8568,6 +9189,39 @@ class ZhStrings extends AppStrings {
 /// `MCP`、`QQ`、`token`。
 class EnStrings extends AppStrings {
   const EnStrings();
+
+  @override
+  String get memoryHistory => 'Version history';
+  @override
+  String get memoryHistoryEmpty => 'No versions yet. Future file tool writes and automatic maintenance will save them.';
+  @override
+  String get memoryHistoryReadOnly => 'Read-only history. The current memory stays unchanged.';
+  @override
+  String get memoryListIncomplete => 'Some memories exceed the display limits. Open the workspace to see them.';
+  @override
+  String get memoryNotesBlurb => 'Topic notes, terminology and observations about expression';
+  @override
+  String get memorySearchHint => 'Search memory contents';
+  @override
+  String get memorySearchArchive => 'Include archive';
+  @override
+  String get memorySearchEmpty => 'No matching memories';
+  @override
+  String get memoryFacts => 'Facts';
+  @override
+  String get memoryNotes => 'Topic notes';
+  @override
+  String get memoryDiary => 'Diary';
+  @override
+  String get memoryEpisodes => 'Daily notes';
+  @override
+  String get memoryArchive => 'Archive';
+  @override
+  String get memorySelectFile => 'Search memories or choose a file';
+  @override
+  String get memoryOpenFile => 'Open full file';
+  @override
+  String get memoryBack => 'Back to list';
 
   @override
   AppLanguage get language => AppLanguage.en;
@@ -8627,6 +9281,8 @@ class EnStrings extends AppStrings {
   @override
   String get navMemory => 'Memory';
   @override
+  String get memorySubtitle => 'Find and read memories by topic, date and content';
+  @override
   String get navLogs => 'Logs';
   @override
   String get navMore => 'More';
@@ -8682,6 +9338,8 @@ class EnStrings extends AppStrings {
   String get trayHide => 'Hide to tray';
   @override
   String get trayRestart => 'Restart backend + UI';
+  @override
+  String get restartBackend => 'Restart backend';
   @override
   String get trayQuitUi => 'Quit UI (she keeps running)';
   @override
@@ -9002,6 +9660,8 @@ class EnStrings extends AppStrings {
 
   @override
   String get chatTitle => 'Chat';
+  @override
+  String get chatTabLocal => 'Local stream';
   @override
   String get chatSubtitle => 'Conversations, message sources, manual wake-up';
   @override
@@ -9593,7 +10253,7 @@ class EnStrings extends AppStrings {
       'Context · compaction line (token estimate)';
   @override
   String get settingsSysCompactionNote =>
-      'When the visible history reaches this many tokens (estimated), it is folded into a handover note; compaction only masks, never deletes. The unit is the estimator reading, not the provider count (the estimate runs about 1.65–1.66× lower). Enter the raw value: 200000-style notation is not accepted; lower = more frequent compaction, and each compaction costs a call of its own. Takes effect immediately, no restart needed.';
+      'This threshold uses estimated tokens in visible history. When it is exceeded, IRMIA checks at the end of the turn whether to create a handover note. The full history stays in the event log. Enter a whole number such as 300000. A lower threshold can mean more frequent compaction and more requests to resume and warm the cache. Changes take effect immediately.';
   @override
   String get settingsTrustConsequenceWorkspaceUnknown =>
       'She can only work inside the workspace directory configured in trust.workspaceRoot; reads, writes, and commands outside it are refused.';
@@ -9792,6 +10452,24 @@ class EnStrings extends AppStrings {
   @override
   String get settingsProtocolTitle => 'Protocol side (optional)';
   @override
+  String get bridgeNote => 'Sign in to desktop QQ and start a local OneBot provider. Only verified online accounts are listed.';
+  @override
+  String get bridgeDir => 'Provider directory (blank for defaults)';
+  @override
+  String get bridgeScan => 'Find online accounts';
+  @override
+  String get bridgeEmpty => 'No online accounts. Check the directory, login and forward WebSocket service.';
+  @override
+  String get bridgeBind => 'Enable OneBot, replace the connection and stop managing the previous provider on restart.';
+  @override
+  String get bridgeRemove => 'Unbind and disable OneBot on restart.';
+  @override
+  String get bridgeUnbind => 'Unbind';
+  @override
+  String get bridgeOnline => 'Connected';
+  @override
+  String get bridgeOffline => 'Disconnected';
+  @override
   String get settingsProtocolNote =>
       'Optional: an OneBot protocol side launched by the framework, backed by a real QQ account. It is an independent inbound channel from the official bot; enabling one does not affect the other.';
   @override
@@ -9824,6 +10502,9 @@ class EnStrings extends AppStrings {
       'Protocol-side install directory (absolute path). After unpacking the Lite package, the entry index.mjs sits at this level, with no dist/ subdirectory; "one-click install" fills it in automatically.';
   @override
   String get settingsOneClickInstall => 'One-click install';
+  @override
+  String get settingsManualProtocolInstall =>
+      'Enter the directory of an unpacked SnowLuma installation. For a separately running service, set its address and token in OneBot settings.';
   @override
   String get settingsOneClickInstallNote =>
       'Downloads the Lite package from the official SnowLuma Release; if the automatic download fails, download it yourself and fill in the install directory. This package is not distributed with the framework and must not be used commercially.';
@@ -10778,6 +11459,22 @@ class EnStrings extends AppStrings {
   @override
   String get chanNeedsRestart => 'Needs restart';
   @override
+  String get chanGroup => 'Group management';
+  @override
+  String get chanGroupHint => 'Save and restart to allow direct actions in all permitted groups. Check QQ console and group owner permissions first.';
+  @override
+  String get chanGroupEvents => 'Member and join request events (subscription required)';
+  @override
+  String get chanGroupMute => 'Mute and unmute';
+  @override
+  String get chanGroupKick => 'Remove members';
+  @override
+  String get chanGroupRecall => 'Recall group messages';
+  @override
+  String get chanGroupReview => 'Review join requests';
+  @override
+  String get chanGroupBlock => 'Edit QQ group blacklist (invite only)';
+  @override
   String get chanConfigNote =>
       'Written to config.json and taken over after a restart; clearing a field means back to the default.';
   @override
@@ -11146,6 +11843,78 @@ class EnStrings extends AppStrings {
       'External tool servers: an executable is started on demand, and its tools are reached through the '
       'built-in mcp tool';
   @override
+  String get extOfficialTitle => 'Official extensions';
+  @override
+  String get extOfficialBlurb => 'Optional official capabilities, available as soon as you enable them.';
+  @override
+  String get extBrowserTitle => 'Browser control';
+  @override
+  String get extBrowserBlurb => 'Open websites, read dynamic content, fill forms and interact with pages. Supports Chrome, Edge and Chromium.';
+  @override
+  String get extBrowserIsolation => 'Uses a separate browser profile and preserves sign-ins. Starts on demand and closes when idle. Disabling the extension releases its browser.';
+  @override
+  String get extBrowserOff => 'Disabled';
+  @override
+  String get extBrowserReady => 'Enabled · Ready when needed';
+  @override
+  String get extBrowserRunning => 'Running';
+  @override
+  String get extBrowserMissing => 'Install a browser or specify its executable path';
+  @override
+  String get extBrowserPath => 'Browser executable path';
+  @override
+  String get extBrowserPathHint => 'Leave empty to detect automatically';
+  @override
+  String get extBrowserHeadless => 'Run in the background';
+  @override
+  String get extBrowserHeadlessHint => 'Hide the browser window; screenshots remain available';
+  @override
+  String get extBrowserIdle => 'Close after idle time (minutes)';
+  @override
+  String get extComputerTitle => 'Computer operation';
+  @override
+  String get extComputerBlurb => 'Operate the desktop using screenshots and interface elements, with precise text access, coordinate clicks and shortcuts.';
+  @override
+  String get extComputerLifecycle => 'Starts on demand and releases resources when idle. Press Esc on your keyboard to pause; resume here.';
+  @override
+  String get extComputerUnsupported => 'Computer operation is unavailable on this device';
+  @override
+  String get extComputerExperimental => 'Experimental on this platform; desktop permissions and runtime components are required.';
+  @override
+  String get extComputerPaused => 'Paused';
+  @override
+  String get extComputerPause => 'Pause operation';
+  @override
+  String get extComputerResume => 'Resume operation';
+  @override
+  String get extComputerClose => 'Release resources';
+  @override
+  String get extComputerPythonPath => 'Python executable';
+  @override
+  String get extComputerAdvanced => 'Computer operation settings';
+  @override
+  String extOfficialToolPurpose(String name) => switch (name) {
+    'computer_read' => 'Inspect the desktop, windows and interface elements',
+    'computer_act' => 'Click, type and use keyboard shortcuts (plus status/release/close)',
+    'browser_open' => 'Open pages and manage tabs',
+    'browser_read' => 'Read page content and find elements',
+    'browser_act' => 'Click, fill forms and interact with pages',
+    _ => '',
+  };
+  @override
+  String get extComputerPythonHint => 'Detected automatically when empty. Specify it only if the runtime is unavailable.';
+  @override
+  String get extComputerImageSize => 'Screenshot longest edge (pixels)';
+  @override
+  String get extComputerSettle => 'Wait after an action (milliseconds)';
+  @override
+  String get extBrowserClose => 'Close the current browser';
+  @override
+  String get extBrowserAdvanced => 'Browser settings';
+  @override
+  String get extBrowserSave => 'Save settings';
+
+  @override
   String get extSectionTools => 'Built-in tools';
   @override
   String get extSectionToolsBlurb =>
@@ -11250,7 +12019,7 @@ class EnStrings extends AppStrings {
   String get extBadResponse => 'The response shape is not recognized';
   @override
   String get extPageSubtitle =>
-      'Skills, local plugins, MCP servers, built-in tools and hooks';
+      'Skills, local plugins, MCP servers, built-in tools, official extensions and hooks';
   @override
   String get extListHeader => 'Extensions';
   @override
@@ -11840,6 +12609,8 @@ class EnStrings extends AppStrings {
       '$servers servers · $running running';
   @override
   String extStatTools(int on, int total) => '$on of $total enabled';
+  @override
+  String extStatOfficial(int on, int total) => '$on of $total extensions enabled';
   @override
   String extStatHooks(int total, String suffix) => '$total hooks$suffix';
   @override
@@ -12496,6 +13267,8 @@ class EnStrings extends AppStrings {
   @override
   String get logsTypeAffectAppraised => 'Affect appraisal';
   @override
+  String get logsTurnDeferred => 'Deferred for a new message';
+  @override
   String get logsTypeStickerSent => 'Sticker sent';
   @override
   String get logsTypeStickerSkipped => 'Sticker skipped';
@@ -12689,6 +13462,133 @@ class EnStrings extends AppStrings {
   // ── Subagents (P3.3) ───────────────────────────────────────────────
   @override
   String get navSubagents => 'Subagents';
+  @override
+  String get externalSaved => 'Saved';
+  @override
+  String get externalBlockThisConversation => 'Block this conversation?';
+  @override
+  String get externalSuspendReceivingAndSendingAndRemoveThisContactAddressExistingMessagesAreRetained => 'Stop waking her; each new message gets the same automatic blocked notice. Normal sending and receiving are suspended, and this contact address is removed. Existing messages are retained.';
+  @override
+  String get externalBlock => 'Block';
+  @override
+  String get navExternalConversations => 'External conversations';
+  @override
+  String get externalBrowseAndManageConversationsFromConnectedAdapters => 'Browse and manage conversations from connected adapters';
+  @override
+  String get externalSearchConversations => 'Search conversations';
+  @override
+  String get externalBlocked => 'Blocked';
+  @override
+  String get externalSelectAConversationToViewItsHistory => 'Select a conversation to view its history';
+  @override
+  String get externalNoConversations => 'No external conversations yet';
+  @override
+  String get externalAccount => 'Account';
+  @override
+  String get externalPeerId => 'Peer ID';
+  @override
+  String get externalBotId => 'Bot ID';
+  @override
+  String get externalIdUnknown => 'Unknown';
+  @override
+  String get externalBack => 'Back';
+  @override
+  String get externalConversationSettings => 'Conversation settings';
+  @override
+  String get externalBlockConversation => 'Block conversation';
+  @override
+  String get externalUnblock => 'Unblock';
+  @override
+  String get externalNoMessagesRecorded => 'No messages recorded';
+  @override
+  String get externalEarlierMessages => 'Earlier messages';
+  @override
+  String get externalOnlyMessagesReceivedByThisBotAreShown => 'Only messages received by this bot are shown.';
+  @override
+  String get externalAttachment => 'Attachment';
+
+  @override
+  String get externalImageUnavailable => 'Image unavailable';
+  @override
+  String get externalDeliveryFailed => 'Delivery failed';
+  @override
+  String get externalRepliesAndContact => 'Replies and contact';
+  @override
+  String get externalReplyMode => 'Reply mode';
+  @override
+  String get externalNormalReplies => 'Normal replies';
+  @override
+  String get externalMentionsOnly => 'Mentions only';
+  @override
+  String get externalRecordOnly => 'Record only';
+  @override
+  String get externalProactiveContact => 'Proactive contact';
+  @override
+  String get externalAllow => 'Allow';
+  @override
+  String get externalDisallow => 'Disallow';
+  @override
+  String get externalRelationshipContext => 'Relationship context';
+  @override
+  String get externalOff => 'Off';
+  @override
+  String get externalSaveConversationSettings => 'Save conversation settings';
+  @override
+  String get externalRelationshipNotes => 'Relationship notes';
+  @override
+  String get externalRelationshipSources => 'Sources';
+  @override
+  String get externalAgreements => 'Agreements';
+  @override
+  String get externalGroupAgreements => 'Group agreements';
+  @override
+  String get externalLongTermObservations => 'Long-term observations';
+  @override
+  String get externalSaveRelationshipNotes => 'Save relationship notes';
+  @override
+  String get externalIdentity => 'Identity';
+  @override
+  String get externalLinkPerson => 'Link person';
+  @override
+  String get externalNewPerson => 'New person';
+  @override
+  String get externalPersonName => 'Person name';
+  @override
+  String get externalPermissionsForThisAccount => 'Permissions for this account';
+  @override
+  String get externalContact => 'Contact';
+  @override
+  String get externalTrustedContact => 'Trusted contact';
+  @override
+  String get externalOwnerAccess => 'Owner access';
+  @override
+  String get externalConfirmLink => 'Confirm link';
+  @override
+  String get externalUnlink => 'Unlink';
+  @override
+  String get externalChangeHistory => 'Change history';
+  @override
+  String get externalInherit => 'Inherit';
+  @override
+  String get externalGrantOwnerAccess => 'Grant owner access?';
+  @override
+  String get externalThisAccountCanActAsTheOwnerInThisPrivateConversation => 'This account can act as the owner in this private conversation.';
+  @override
+  String get externalGrantAccess => 'Grant access';
+  @override
+  String get externalRelationshipContextIncluded => 'Relationship context included';
+  @override
+  String get externalIdentityUnlinked => 'Identity unlinked';
+  @override
+  String get externalIdentityAndPermissionsConfirmed => 'Identity and permissions confirmed';
+  @override
+  String get externalConversationSettingsUpdated => 'Conversation settings updated';
+  @override
+  String get externalRelationshipNotesReviewed => 'Relationship notes reviewed';
+  @override
+  String get externalRelationshipNotesUpdated => 'Relationship notes updated';
+  @override
+  String get externalQqOfficialBot => 'QQ Official Bot';
   @override
   String get subagentsEyebrow => 'SUBAGENTS / DELEGATED WORK';
   @override
@@ -12887,6 +13787,115 @@ class EnStrings extends AppStrings {
   @override
   String subagentsToggleFailed(String reason) =>
       'Could not save the switch: $reason';
+
+  // ── External conversation management page ─────────────────────────
+  @override
+  String get navExternalManage => 'Conversations';
+  @override
+  String get manageSubtitle =>
+      'Manage external conversations and relationship notes in one place';
+  @override
+  String get manageEntryHint => 'Batch actions';
+  @override
+  String get manageRelationshipEntryHint => 'View and edit';
+  @override
+  String get manageTabSessions => 'Conversations';
+  @override
+  String get manageTabRelationships => 'Relationships';
+  @override
+  String get manageSearchSessions => 'Search name or ID';
+  @override
+  String get manageSearchRelationships => 'Search relationships';
+  @override
+  String get manageWarnOn => 'Warnings on';
+  @override
+  String get manageWarnOff => 'Warnings off';
+  @override
+  String get manageBlock => 'Block';
+  @override
+  String get manageDelete => 'Delete';
+  @override
+  String get manageSetIdentity => 'Set identity';
+  @override
+  String get manageWarnExempt => 'Framework warnings';
+  @override
+  String get manageWarnStateOn => 'Warnings on';
+  @override
+  String get manageWarnStateOff => 'Warnings off';
+  @override
+  String get manageWarnSessionOnly =>
+      'Only direct chats can turn warnings off';
+  @override
+  String get manageSessionColumn => 'Conversation';
+  @override
+  String get manageNotebookColumn => 'Relationship notes';
+  @override
+  String get manageRename => 'Rename';
+  @override
+  String get manageRowMenu => 'More actions';
+  @override
+  String get manageUnread => 'Unread';
+  @override
+  String get manageUnnamed => 'Unnamed';
+  @override
+  String get manageRoleOwner => 'Owner';
+  @override
+  String get manageRoleTrusted => 'Trusted';
+  @override
+  String get manageRoleContact => 'Contact';
+  @override
+  String get manageNoMatch => 'No matches';
+  @override
+  String get manageNameLabel => 'Name';
+  @override
+  String get manageDeleteTitle => 'Delete this conversation?';
+  @override
+  String get manageDeleteBody =>
+      'It will be removed from the list and the timeline.';
+  @override
+  String get manageIdentityRole => 'Role';
+  @override
+  String get manageRelEmpty => 'No relationship notes yet';
+  @override
+  String get manageRelKindPerson => 'Person';
+  @override
+  String get manageRelKindConversation => 'Conversation';
+  @override
+  String get manageRelEditTitle => 'Edit relationship notes';
+  @override
+  String get manageRelUnbound =>
+      'No person is linked yet, so this cannot be edited';
+  @override
+  String manageSelected(int count) => '$count selected';
+  @override
+  String manageBatchDone(int ok, int failed) =>
+      'Done: $ok succeeded, $failed failed';
+  @override
+  String manageLoadFailed(String reason) => 'Could not load: $reason';
+  @override
+  String manageActionFailed(String reason) => 'Action failed: $reason';
+  @override
+  String manageNotebook(bool has) => has ? 'Notes · Yes' : 'Notes · No';
+  @override
+  String manageKind(bool group) => group ? 'Group' : 'Direct';
+  @override
+  String manageRelAgreements(int count) => 'Agreements: $count';
+  @override
+  String manageRelObservations(int chars) => 'Observation: $chars chars';
+  @override
+  String manageRelVersion(int seq) => 'Version $seq';
+  @override
+  String manageRelUpdatedAt(String at) => 'Updated $at';
+  @override
+  String manageRelChars(int chars, int limit) => 'Body $chars/$limit chars';
+  @override
+  String get manageBindBook => 'Bind relationship book';
+  @override
+  String get manageBindBookHint => 'Bind this conversation to a relationship book. A conversation or account belongs to one book, so it is moved out of any old book.';
+  @override
+  String get manageBindBookPick => 'Choose a relationship book';
+  @override
+  String get manageBindBookNone => 'No matching relationship book to bind.';
 }
 
 /// 按具体语言取文案表。[AppLanguage.system] 必须先经 [AppLanguage.resolve]。

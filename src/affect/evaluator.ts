@@ -12,7 +12,22 @@ export const AFFECT_APPRAISER_INSTRUCTIONS = [
 ].join('\n');
 export const AFFECT_JSON_SCHEMA={type:'object',additionalProperties:false,required:['r','s','u','g','b','n','z','c','q'],properties:Object.fromEntries(['r','s','u','g','b','n','z','c','q'].map(k=>[k,{type:'number',minimum:['s','u','g'].includes(k)?-1:0,maximum:1}]))};
 /** Provider-neutral light LLM port, so appraiser logic is fully unit testable. */
-export interface AffectLightClient {generate(req:{lane:'light';instructions?:string;input:string;text:{type:'json_schema';name:string;schema:Record<string,unknown>};reasoning:{effort:'low'};signal?:AbortSignal}):Promise<{outputItems:readonly {type:string;text?:string}[];usage?:{inputTokens:number;outputTokens:number;cachedTokens:number};model?:string;protocol?:string}>}
+export interface AffectLightClient {
+  generate(req: {
+    lane: 'light';
+    instructions?: string;
+    input: string;
+    text: { type: 'json_schema'; name: string; schema: Record<string, unknown> };
+    reasoning: { effort: 'low' };
+    signal?: AbortSignal;
+  }): Promise<{
+    outputItems: readonly { type: string; text?: string }[];
+    usage?: { inputTokens: number; outputTokens: number; cachedTokens: number; reasoningTokens?: number };
+    usageMissing?: true;
+    model?: string;
+    protocol?: string;
+  }>;
+}
 function parsed(json:string):AffectAppraisal|null{
   try{const x:unknown=JSON.parse(json);if(!x||typeof x!=='object'||Array.isArray(x))return null;const obj=x as Record<string,unknown>;const keys=['r','s','u','g','b','n','z','c','q'];if(Object.keys(obj).length!==keys.length||keys.some(k=>!Object.hasOwn(obj,k)||typeof obj[k]!=='number'))return null;const a=obj as unknown as AffectAppraisal;assertAppraisal(a);for(const k of keys){const v=(obj[k] as number)*20;if(Math.abs(v-Math.round(v))>1e-7)return null;}return a;}catch{return null;}
 }

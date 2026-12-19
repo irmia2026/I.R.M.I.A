@@ -209,6 +209,71 @@ export function scoreBm25(corpus: Bm25Corpus, query: string): ScoredDoc[] {
   return out;
 }
 
+/** Full-note search keeps only query-term counts for one document at a time. */
+export function scoreBm25Texts(
+  docs: readonly string[] | { length: number; textAt: (index: number) => string },
+  query: string,
+  retainFrequentCjk = false,
+): ScoredDoc[] {
+  const textAt = 'textAt' in docs ? docs.textAt : (index: number): string => docs[index]!;
+  const meaningful = (token: string): boolean => /[A-Za-z0-9\u3400-\u9fff]/u.test(token);
+  const conversational = new Set('我你他她它的了是在也这那什么吗呢啊吧与和及就都还很把被着过'.split(''));
+  const wanted = new Set(tokenizeBm25(query).filter(token => meaningful(token) && !conversational.has(token)));
+  if (!docs.length || !wanted.size) return [];
+  const df = new Map<string, number>();
+  const lengths = new Float64Array(docs.length);
+  const stats = (text: string): { length: number; terms: Map<string, number> } => {
+    const terms = new Map<string, number>();
+    let length = 0;
+    const add = (token: string): void => {
+      if (!meaningful(token)) return;
+      length++;
+      if (wanted.has(token)) terms.set(token, (terms.get(token) ?? 0) + 1);
+    };
+    const matcher = new RegExp(TOKEN_RUN_RE.source, 'gu');
+    for (const match of text.matchAll(matcher)) {
+      const run = match[0];
+      if (CJK_RE.test(run[0]!)) {
+        for (let i = 0; i < run.length; i++) {
+          add(run[i]!);
+          if (i + 1 < run.length) add(run.slice(i, i + 2));
+        }
+      } else {
+        const word = run.toLowerCase(); add(word);
+        if (/[/\\._-]/u.test(word)) for (const part of word.split(/[/\\._-]+/u)) if (part) add(part);
+      }
+    }
+    return { length, terms };
+  };
+  let total = 0;
+  for (let index = 0; index < docs.length; index++) {
+    const measured = stats(textAt(index)); lengths[index] = measured.length; total += measured.length;
+    for (const term of measured.terms.keys()) df.set(term, (df.get(term) ?? 0) + 1);
+  }
+  const average = total / docs.length || 1;
+  const scored: ScoredDoc[] = [];
+  for (let index = 0; index < docs.length; index++) {
+    const measured = stats(textAt(index));
+    let score = 0;
+    const matched: string[] = [];
+    for (const [term, frequency] of measured.terms) {
+      const count = df.get(term)!;
+      // Repeated notes can make a real CJK name common in a small corpus.
+      // Keep its natural low IDF and let the caller evaluate the combined evidence.
+      const keep = retainFrequentCjk && /^[\u3400-\u9fff]{2}$/u.test(term);
+      if (!keep && docs.length >= 3 && count > docs.length * BM25_MAX_DF_RATIO) continue;
+      const idf = Math.log(1 + (docs.length - count + 0.5) / (count + 0.5));
+      score += idf * frequency * (BM25_K1 + 1)
+        / (frequency + BM25_K1 * (1 - BM25_B + BM25_B * lengths[index]! / average));
+      matched.push(term);
+    }
+    if (score > 0) scored.push({ index, score, matched });
+  }
+  const strong = (token: string): boolean => /[A-Za-z0-9]/u.test(token)
+    || (token.length > 1 && /^[\u3400-\u9fff]+$/u.test(token));
+  return scored.some(hit => hit.matched.some(strong)) ? scored.filter(hit => hit.matched.some(strong)) : scored;
+}
+
 /**
  * 排序：分数降序，**同分按 `路径:行号` 升序**（确定性那一层，见文件头）。
  *

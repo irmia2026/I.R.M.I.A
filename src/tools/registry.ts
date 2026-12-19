@@ -51,14 +51,25 @@ export const CATALOG_TOKEN_REFERENCE = 2000;
  * 零依赖 token 估算（design §4.12）：中文约 1.5 字/token，英文约 4 字符/token。
  * 不引 tokenizer：这个数只用于预算门与观测，几成误差由软阈值机制吸收。
  */
-const CJK_RE = /[\u2e80-\u9fff\u3000-\u303f\uff00-\uffef]/;
+const NON_ASCII = /[^\x00-\x7f]/u;
 
 export function estimateTokens(text: string): number {
+  if (!NON_ASCII.test(text)) return Math.ceil(text.length / 4);
   let cjk = 0;
-  let other = 0;
-  for (const ch of text) {
-    if (CJK_RE.test(ch)) cjk += 1;
-    else other += 1;
+  let other = text.length;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x2e80 && code <= 0x9fff) || (code >= 0xff00 && code <= 0xffef)) {
+      cjk++;
+      other--;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        // Match the original code-point iteration, including malformed lone surrogates.
+        other--;
+        i++;
+      }
+    }
   }
   return Math.ceil(cjk / 1.5 + other / 4);
 }

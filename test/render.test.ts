@@ -16,20 +16,19 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
-  INSTRUCTION_RULES, LAYER_RULES, NOW_LAYER_BANNER, NOW_LAYER_FIELD_LABELS, NOW_MUST_KEEP_LABELS,
+  INSTRUCTION_RULES, LAYER_RULES, NOW_LAYER_BANNER, NOW_LAYER_FIELD_LABELS,
   RENDER_VERSION, SECTION_RULE, TURN_BLOCK_BANNER, assertGroupToolCallContiguity, historyAppendCheckOf,
-  maintenanceWindowOf, render, renderWake, stateBudgetReminder, stateBytesOf,
+  render, renderWake, stateBudgetReminder, stateBytesOf,
 } from '../src/model/render.ts';
 import type {
-  AssistantGroup, InputItem, MachineFacts, MaintenanceWindowNote, RenderImageRef, RenderInput, RenderPersona,
-  RenderedRequest, UsageFacts, WindowRewrite,
+  AssistantGroup, InputItem, RenderImageRef, RenderInput, RenderPersona,
+  RenderedRequest, WindowRewrite,
 } from '../src/model/render.ts';
 // 装置自述是常量：测试断言「它在不在、在什么位置」，不重抄它的正文（抄一份就等于维护两份）
 import { SELF_BRIEF, renderMentionNote, type ContactFacts, type OpenAskFacts } from '../src/model/self-brief.ts';
 import { INJECTION_WARN_WINDOW_MS, type InjectionWarnFacts } from '../src/channel/injection.ts';
 import { defaultVisibility } from '../src/log/types.ts';
 import type { ContextImageChosen } from '../src/log/types.ts';
-import type { BalanceFacts } from '../src/model/deepseek-balance.ts';
 // 提醒的长度是成本口径的一部分（用户的钱包）：用例按仓库自己的估算器量它的量级
 import { estimateTokens } from '../src/tools/registry.ts';
 import type {
@@ -111,6 +110,8 @@ const DEFAULT_TOOLS: Array<{ name: string; description: string; parameters: Reco
   { name: 'read_file', description: '读文件', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
 ];
 
+const NOW_LOOKUP_TOOLS = ['todo', 'read_channel'].map(name => ({name, description: name, parameters: {}}));
+
 /**
  * v30 的两份素材：**技能目录**留在长期记忆层（头部），**记忆索引**搬进本轮固定块。
  * 它们放一起才有意义——"头部还剩什么"与"索引去了哪儿"是同一件事的两面。
@@ -135,8 +136,6 @@ interface RenderOverrides {
   contact?: ContactFacts | null;
   /** v28：提及那一轮的框架通知（`{messageId, text}`；运行期由 deriveRequest 算好） */
   mentionNotice?: { messageId: string; text: string } | null;
-  machine?: MachineFacts | null;
-  usage?: UsageFacts | null;
   asks?: readonly OpenAskFacts[] | null;
   injection?: readonly InjectionWarnFacts[] | null;
   loadImage?: ((ref: RenderImageRef) => ContextImageChosen | null) | null;
@@ -172,19 +171,12 @@ interface RenderOverrides {
   affectLine?: string | null;
   intimacyLine?: string | null;
   /**
-   * 维护窗口那一行（v70 起 2/3 档也带行首 `维护窗口：` 标签）。缺省 null = 不是窗口 ⇒ 整行不出现。
-   * 生产里由宿主在轮首算好递进来（`maintenanceWindowOf`），这里显式给是为了让用例**不读时钟**。
-   */
-  maintenanceWindow?: MaintenanceWindowNote | null;
-  /**
    * v76：**本轮通道消息的显示名**（`RenderInput.channelRender`）。
    * 判据只在这一格上：它**只喂本轮钉住的那条唤醒**，历史段一个字节都不吃它。
    */
   channelRender?: RenderInput['channelRender'];
   /** v76：本轮新输入的钉住位置（与运行期同一个形状：`turn/start` 的 seq 之前） */
   pinnedWake?: RenderInput['pinnedWake'];
-  /** DeepSeek 余额事实（此刻层余额行）；缺省 null = 非 DeepSeek / 尚未取到。 */
-  balance?: BalanceFacts | null;
 }
 
 function renderOnce(
@@ -213,9 +205,6 @@ function renderOnce(
     contact: o.contact ?? null,
     // v28：提及那一轮的框架通知（运行期由 deriveRequest 从 contact 算出来递进来）
     mentionNotice: o.mentionNotice ?? null,
-    machine: o.machine ?? null,
-    usage: o.usage ?? null,
-    balance: o.balance ?? null,
     asks: o.asks ?? null,
     injection: o.injection ?? null,
     loadImage,
@@ -231,7 +220,6 @@ function renderOnce(
     previousNowLayer: o.previousNowLayer ?? null,
     affectLine: o.affectLine ?? null,
     intimacyLine: o.intimacyLine ?? null,
-    maintenanceWindow: o.maintenanceWindow ?? null,
     // v76：本轮那条通道消息的名字（只喂钉住的那条；历史一律裸 openid）
     channelRender: o.channelRender ?? null,
     ...(o.pinnedWake === undefined ? {} : { pinnedWake: o.pinnedWake }),
@@ -630,45 +618,6 @@ describe('铁律 1 · 渲染确定性', () => {
 
 // ──────────────── 此刻层 · 声明式字段（v23：段头 + 标签：值） ────────────────
 
-const GB = 1024 ** 3;
-
-/** 本机事实样本（真实世界里由 real-loop 读 os/fs 算好；渲染层只格式化） */
-const MACHINE_A: MachineFacts = {
-  platform: 'Windows 10.0.26200 x64',
-  uptimeMs: 3 * 3_600_000 + 12 * 60_000,
-  workspaceRoot: 'C:\\path\\to\\workspace',
-  disk: { path: 'C:\\path\\to\\workspace', freeBytes: Math.round(41.8 * GB), totalBytes: 800 * GB },
-};
-
-/** 另一组本机事实：只在"换了事实就换字节"那一条里用 */
-const MACHINE_B: MachineFacts = {
-  ...MACHINE_A,
-  uptimeMs: 5 * 60_000,
-  disk: { path: MACHINE_A.disk!.path, freeBytes: Math.round(0.3 * GB), totalBytes: 800 * GB },
-};
-
-/** 用度事实样本（投影折叠结论 + 生效日上限）：**一切正常**——所以 `用度：` 那一行不出现 */
-const USAGE_A: UsageFacts = {
-  tokensToday: 128_400,
-  dailyLimit: 2_000_000,
-  cacheHitTokens: 92_300,
-  cacheMissTokens: 7_700,
-  failStreak: 0,
-  failStreakMax: 5,
-};
-
-/** 另一组：日预算越线 + 命中率崩 + **失败到上限** → 三条告警同时成立（`用度：` 出现） */
-const USAGE_B: UsageFacts = {
-  ...USAGE_A,
-  tokensToday: 1_900_000,
-  cacheHitTokens: 1_000,
-  cacheMissTokens: 9_000,
-  failStreak: 5,
-};
-
-/** 只触发一条（连续失败到上限）——用来验"告警时才出现"不是"三条齐了才出现" */
-const USAGE_FAILMAX: UsageFacts = { ...USAGE_A, failStreak: 5 };
-
 /** 联络事实样本：两扇门一张清单 + 一条 @ 提示（把「通道」「会话」「点名」三行都点到） */
 const CONTACT_A: ContactFacts = {
   qqOfficial: true,
@@ -766,9 +715,7 @@ function fieldLine(r: RenderedRequest, label: string): string {
 
 describe('此刻层 · 声明式字段（v23）', () => {
   test('以段头两行开头（逐字），其后是 `标签：值` 的字段表', () => {
-    // v24 起这一条用"一切正常"的用度事实：`用度：` 应当整行不出现（它只在告警时出现，
-    // 另有「此刻层 · 用度只在告警时出现（v24）」那一组专测）
-    const r = renderOnce({ contact: CONTACT_A, machine: MACHINE_A, usage: USAGE_A, asks: ASKS_A });
+    const r = renderOnce({ contact: CONTACT_A, asks: ASKS_A });
     const lines = envLayer(r).split('\n');
 
     // 段头两行（**v56 起第一行是统一分割线** `────【此刻】────`；用户 2026-10-02 那 51 字符的
@@ -787,34 +734,17 @@ describe('此刻层 · 声明式字段（v23）', () => {
 
     // 字段：标签稳定 → 断言按标签取行
     assert.equal(lines[2], `时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`);
-    assert.equal(
-      lines[3],
-      '本机：Windows 10.0.26200 x64 · 进程已运行 3 小时 12 分钟'
-      + ' · 工作根 C:\\path\\to\\workspace · 磁盘剩余 41.8 GB（可用 5.2%）',
-    );
-    assert.equal(lines[4], '通道：', '通道那一行的值是整段联络方式（多行），所以标签单独占一行');
+    assert.equal(lines[3], '通道：');
     assert.equal(fieldLine(r, '会话：'), '会话：1 个群聊、1 个单聊；未读 12 条');
     assert.equal(fieldLine(r, '在等你答复：'), '在等你答复：');
     assert.ok(fieldLine(r, '点名：').includes('技术群'), '点名那一行接着标签给正文');
 
-    // 顺序：段头 → 时刻 → 本机 → 用度（告警才出现）→ 通道 → 会话 → 在等你答复 → 点名
-    const head = fieldLines(r);
-    const order = ['时刻：', '本机：', '用度：', '通道：', '会话：', '在等你答复：', '点名：'];
-    const indexes = order.map(label => head.findIndex(line => line.startsWith(label)));
-    for (const [i, index] of indexes.entries()) {
-      if (order[i] === '用度：') {
-        assert.equal(index, -1, 'v24：正常情况下 `用度：` 整行不出现');
-        continue;
-      }
-      assert.ok(index >= 0, `字段「${order[i]}」必须在：\n${head.join('\n')}`);
-    }
-    // 告警时它出现在"本机"与"通道"之间（顺序不变）
-    const alertHead = fieldLines(renderOnce({ contact: CONTACT_A, machine: MACHINE_A, usage: USAGE_B, asks: ASKS_A }));
-    const alertOrder = ['时刻：', '本机：', '用度：', '通道：']
-      .map(label => alertHead.findIndex(line => line.startsWith(label)));
-    for (const [i, index] of alertOrder.entries()) {
-      assert.ok(index >= 0, `告警时字段「${['时刻：', '本机：', '用度：', '通道：'][i]}」必须在：\n${alertHead.join('\n')}`);
-      if (i > 0) assert.ok(index > alertOrder[i - 1]!, '字段顺序错位');
+    const ordered = ['时刻：', '通道：', '会话：', '在等你答复：', '点名：'];
+    let previous = -1;
+    for (const label of ordered) {
+      const index = lines.findIndex(line => line.startsWith(label));
+      assert.ok(index > previous, '此刻层字段缺失或错序：' + label);
+      previous = index;
     }
 
     // 状态与关系档案（长、且已有测试锁着）一字未改——v29 起它们在**本轮固定块**里，
@@ -823,7 +753,7 @@ describe('此刻层 · 声明式字段（v23）', () => {
   });
 
   test('原 renderAskNote / renderMentionNote 的正文逐字保留，且各自只出现一次', () => {
-    const now = envLayer(renderOnce({ contact: CONTACT_A, machine: MACHINE_A, usage: USAGE_A, asks: ASKS_A }));
+    const now = envLayer(renderOnce({ contact: CONTACT_A, asks: ASKS_A }));
     // 提问小结：措辞是 design §6.1 的口径，一个字都不许改
     assert.ok(now.includes('[你问出去的事] 下面 1 条还没有得到答复：'), '小结的表头照旧');
     assert.ok(now.includes('· 「要清空备份目录吗？」（turn 3 问出，已经过去 12 分钟）'), '等待时长照旧用此刻层的时刻算');
@@ -843,186 +773,44 @@ describe('此刻层 · 声明式字段（v23）', () => {
     const events = buildMixedLog();
     const wake = lastEvent(events);
     const base: RenderOverrides = {
-      events, wakeEvent: wake, contact: CONTACT_A, machine: MACHINE_A, usage: USAGE_A, asks: ASKS_A,
+      events, wakeEvent: wake, contact: CONTACT_A, asks: ASKS_A,
       taskCard: { title: '搬日志', turn: 3, step: 4, todoOpen: ['补测'] },
     };
     const a = renderOnce(base);
     const b = renderOnce({
       ...base,
       contact: structuredClone(CONTACT_A),
-      machine: structuredClone(MACHINE_A),
-      usage: structuredClone(USAGE_A),
     });
     assert.equal(bytes(a), bytes(b), '同一份事件 + 同一组事实，任何时刻渲染成同一字节串');
     // 相对时间全是"格式化传入的数"，没有一处读时钟：把话再说一遍也一样
     assert.equal(bytes(renderOnce(base)), bytes(renderOnce(base)));
   });
 
-  test('换成另一组 now / 本机 / 用度事实：只有此刻层变，冻结前缀与历史逐字节不变', () => {
+  test('换成另一个时刻：只有此刻层变，冻结前缀与历史逐字节不变', () => {
     const events = buildMixedLog();
     const wake = lastEvent(events);
-    const a = renderOnce({ events, wakeEvent: wake, now: NOW_A, machine: MACHINE_A, usage: USAGE_A, contact: CONTACT_A, asks: ASKS_A });
-    const b = renderOnce({ events, wakeEvent: wake, now: NOW_B, machine: MACHINE_B, usage: USAGE_B, contact: CONTACT_A, asks: ASKS_A });
+    const a = renderOnce({ events, wakeEvent: wake, now: NOW_A, contact: CONTACT_A, asks: ASKS_A });
+    const b = renderOnce({ events, wakeEvent: wake, now: NOW_B, contact: CONTACT_A, asks: ASKS_A });
 
     assert.equal(a.instructions, b.instructions, 'instructions 是冻结前缀：与这些事实无关');
     assert.equal(withoutNow(a), withoutNow(b), '此刻层之外的一切（记忆层 + 事件流）逐字节不变');
 
     // 变的只能是字段区那几行（外加"等了多久"那一行——它本来就随 now 走，这是 design §6.1
     // 要她领会的事实）；状态/关系/任务卡三段（同在一个 item 里但属"状态层"内容）不许动。
-    // v24：A 一切正常（`用度：` 不出现）、B 三条告警齐发（`用度：` 出现）——所以这里
-    // 除时刻/本机之外还多了"`用度：` 那一行被插进来"，行数不再一一对应，故按集合比对。
     const la = envLayer(a).split('\n');
     const lb = envLayer(b).split('\n');
-    const changed = lb.filter(line => !la.includes(line));
-    assert.ok(changed.every(line =>
-      line.startsWith('时刻：') || line.startsWith('本机：') || line.startsWith('用度：')
-      || line.includes('已经过去')), `不该有别的行随事实漂移：\n${changed.join('\n')}`);
-    assert.ok(!la.some(line => line.startsWith('用度：')), 'A 一切正常 → 不该有 `用度：`');
-    assert.ok(lb.some(line => line.startsWith('用度：⚠ ')), `B 三条都告警 → 该有带 ⚠ 的用度行：\n${lb.join('\n')}`);
+    const changed = [...la.filter(line => !lb.includes(line)), ...lb.filter(line => !la.includes(line))];
+    assert.ok(changed.every(line => line.startsWith('时刻：') || line.includes('已经过去')));
     assert.ok(lb.some(line => line === `时刻：2020-06-02 05:30:00（周二 · ${TZ} · UTC+08:00）｜UTC ${NOW_B}`));
-    assert.ok(lb.some(line => line.includes('进程已运行 5 分钟')));
-    assert.ok(lb.some(line => line.includes('连续失败 5/5 次')));
     assert.ok(lb.some(line => line.includes('已经过去 12 小时 42 分钟')), '等了多久用当轮的时刻算');
     const tail = (s: string): string => s.slice(s.indexOf('\n\n'));
     assert.equal(tail(lb.join('\n')), tail(la.join('\n')), '状态 / 关系档案 / 任务卡三段一字不动');
   });
 
-  test('缺省路径：取不到的事实写"未知"或整项省略，不抛、不出现 NaN', () => {
-    const bare = envLayer(renderOnce());
-    // 本机（2026-10-16 改判）：**整项都没有 ⇒ 整行不写**，与 `用度：` 同一条口径。
-    // 旧口径是写 `本机：未知`——它不提供事实却要每次调用付费，而运行期那条路
-    // （real-loop 的 machineFacts）总是给全值，所以"未知"只在没接线的装配里出现。
-    assert.ok(!bare.includes('本机：'), `没给本机事实就整项不写（不再写"未知"）：\n${bare}`);
-    assert.ok(!bare.includes('用度：'), 'v24：连"未知"都不写——这一行默认整个不出现');
-    assert.ok(!bare.includes('NaN'));
-
-    // 磁盘读不到（宿主给 null）：只少这一项，其余照旧
-    const noDisk = envLayer(renderOnce({ machine: { ...MACHINE_A, disk: null } }));
-    assert.ok(noDisk.includes('本机：Windows 10.0.26200 x64 · 进程已运行 3 小时 12 分钟'), noDisk);
-    assert.ok(!noDisk.includes('磁盘剩余'), '读不到磁盘就不写磁盘那一项');
-    // 一项都给不出（空对象）⇒ 同样整行不写（**部分**缺省才写"未知"，见 machineLine）
-    assert.ok(
-      !envLayer(renderOnce({ machine: {} })).includes('本机：'),
-      '一项都给不出时整行不写（不再写"本机：未知"）',
-    );
-
-    // 坏值（NaN / total 为 0 / 负数）不许渲染成磁盘信息，更不许出现 NaN
-    for (const disk of [
-      { path: 'x', freeBytes: Number.NaN, totalBytes: 800 * GB },
-      { path: 'x', freeBytes: 100, totalBytes: 0 },
-      { path: 'x', freeBytes: -1, totalBytes: 800 * GB },
-    ]) {
-      const text = envLayer(renderOnce({ machine: { ...MACHINE_A, disk } }));
-      assert.ok(!text.includes('NaN'), text);
-      assert.ok(!text.includes('磁盘剩余'), `坏值不该被渲染成磁盘余量：${text}`);
-    }
-
-    // 用量只有一半（不知道上限 / 还没有样本）且**没到告警线**：整行不出现
-    const partial = envLayer(renderOnce({
-      usage: { tokensToday: 1200, dailyLimit: null, cacheHitTokens: 0, cacheMissTokens: 0, failStreak: 2 },
-    }));
-    assert.ok(!partial.includes('用度：'), `没到告警线就不出现：${partial}`);
-
-    // now / timezone 给坏了也不抛：星期几整项省略，时刻原样写出
+  test('无效的时刻和时区按原样显示', () => {
     const bad = envLayer(renderOnce({ now: '不是时间', timezone: 'Not/AZone' }));
-    assert.ok(bad.includes('时刻：不是时间（Not/AZone）'), bad);
-    assert.ok(!bad.includes('NaN'));
-  });
-
-  test('相对时间只在此刻层：本机事实变了，冻结前缀与整段历史一个字节都不动', () => {
-    const events = buildMixedLog();
-    const a = renderOnce({ events, machine: { ...MACHINE_A, uptimeMs: 60_000 } });
-    const b = renderOnce({ events, machine: { ...MACHINE_A, uptimeMs: 2 * 86_400_000 + 3 * 3_600_000 } });
-    assert.equal(withoutNow(a), withoutNow(b), '相对时间不许进冻结前缀 / 记忆层 / 事件流');
-    assert.ok(!withoutNow(a).includes('已运行'), '除此刻层外任何地方都不许出现"已运行多久"');
-    assert.ok(envLayer(a).includes('进程已运行 1 分钟'));
-    assert.ok(envLayer(b).includes('进程已运行 2 天 3 小时'));
-  });
-});
-
-// ──────────────────────────────── 此刻层 · `用度：` 只在告警时出现（v24） ────────────────────────────────
-
-/**
- * 用户 2026-10-02 的口径：
- *
- *   > "这个默认不出现，在作为告警信息时出现。"
- *
- * 所以这一组的前两条是**这一版的核心断言**：正常情况下渲染出来的此刻层里
- * **一个 `用度` 字样都没有**（不是"显示 0%"、不是"显示未知"）；构造出告警条件之后才有。
- *
- * 第三、四条守的是纪律：它仍然留在**此刻层（请求尾部）**，而且**只有此刻层变**——
- * 前缀与事件流逐字节不变（照「换成另一组事实」那条既有用例的写法）。
- */
-describe('此刻层 · `用度：` 只在告警时出现（v24）', () => {
-  test('正常情况：整行不出现（不是 0%、不是"未知"）', () => {
-    for (const [name, usage] of [
-      ['样本 A（6.4% / 92.3% / 0 次失败）', USAGE_A],
-      ['完全没有用度事实', null],
-      ['上限未知、无缓存样本、2 次失败', { tokensToday: 1200, dailyLimit: null, cacheHitTokens: 0, cacheMissTokens: 0, failStreak: 2 }],
-      ['坏值（NaN / 上限 0）', { tokensToday: Number.NaN, dailyLimit: 0, cacheHitTokens: Number.NaN, cacheMissTokens: Number.NaN, failStreak: Number.NaN }],
-      ['失败 4/5（未到上限）', { ...USAGE_A, failStreak: 4 }],
-      ['缓存 50% 但样本只有 10（不够判）', { ...USAGE_A, cacheHitTokens: 5, cacheMissTokens: 5 }],
-      ['缓存整 60%（不算低）', { ...USAGE_A, cacheHitTokens: 60, cacheMissTokens: 40 }],
-    ] as Array<[string, UsageFacts | null]>) {
-      const now = envLayer(renderOnce({ machine: MACHINE_A, usage }));
-      assert.ok(!now.includes('用度'), `${name}：不该出现用度那一行：\n${now}`);
-      assert.ok(!now.includes('⚠'), `${name}：也不该出现告警记号`);
-    }
-  });
-
-  test('告警条件成立时：带 ⚠ 出现，三个数一并给出', () => {
-    // ① 日预算到软阈值（0.85）
-    const overBudget = envLayer(renderOnce({ machine: MACHINE_A, usage: { ...USAGE_A, tokensToday: 1_700_000 } }));
-    assert.ok(overBudget.includes('用度：⚠ 日预算已到软阈值 · '), overBudget);
-    assert.ok(overBudget.includes('今日非缓存 1,700,000 tok（占每日预算 2,000,000 的 85.0%）'), overBudget);
-
-    // ② 连续失败已达上限
-    const failMax = envLayer(renderOnce({ machine: MACHINE_A, usage: USAGE_FAILMAX }));
-    assert.ok(failMax.includes('用度：⚠ 连续失败已达上限 · '), failMax);
-    assert.ok(failMax.includes('连续失败 5/5 次'), failMax);
-
-    // ③ 缓存命中率异常低（样本要够）
-    const lowHit = envLayer(renderOnce({
-      machine: MACHINE_A,
-      usage: { ...USAGE_A, cacheHitTokens: 50, cacheMissTokens: 50 },
-    }));
-    assert.ok(lowHit.includes('用度：⚠ 缓存命中率异常低 · '), lowHit);
-    assert.ok(lowHit.includes('缓存命中 50.0%'), lowHit);
-
-    // 三条同时成立：按 ①②③ 顺序都列出来，后面接三个数
-    const all = envLayer(renderOnce({ machine: MACHINE_A, usage: USAGE_B }));
-    assert.ok(all.includes('用度：⚠ 日预算已到软阈值 · 连续失败已达上限 · 缓存命中率异常低 · 今日'), all);
-  });
-
-  test('出现时仍在此刻层（请求尾部），不在冻结前缀里', () => {
-    const r = renderOnce({ contact: CONTACT_A, machine: MACHINE_A, usage: USAGE_B, asks: ASKS_A });
-    // 注意：instructions 里本来就有"拎着用度"那句装置自述（那是人格层，不是这一行）——
-    // 这里要断言的是**渲染出来的字段行**不进去。
-    assert.ok(!r.instructions.includes('用度：'), 'instructions 是冻结前缀：用度那一行不许进去');
-    assert.ok(!r.instructions.includes('⚠'), '冻结前缀里不许出现告警记号');
-    const now = envLayer(r);
-    assert.ok(now.includes('用度：⚠ '), '告警要出现在此刻层那一 item 里');
-    // 此刻层是最后一条 developer（判层按段头认）
-    const last = r.input[r.input.length - 1];
-    assert.ok(last !== undefined);
-    assert.equal(last.type, 'message');
-    const done = r.input.filter(i => i.type === 'message' && String(i.content).startsWith(NOW_LAYER_BANNER));    assert.equal(done.length, 1, '此刻层只有一个 item');
-    assert.equal(last.content, now, '此刻层就是最后一条');
-  });
-
-  test('只有此刻层变：前缀与事件流逐字节不变（同一份事件，换用度事实）', () => {
-    const events = buildMixedLog();
-    const wake = lastEvent(events);
-    const quiet = renderOnce({ events, wakeEvent: wake, machine: MACHINE_A, usage: USAGE_A, contact: CONTACT_A, asks: ASKS_A });
-    const alarmed = renderOnce({ events, wakeEvent: wake, machine: MACHINE_A, usage: USAGE_B, contact: CONTACT_A, asks: ASKS_A });
-
-    assert.equal(quiet.instructions, alarmed.instructions, 'instructions 一个字节都不许动');
-    assert.equal(withoutNow(quiet), withoutNow(alarmed), '此刻层之外的一切（记忆层 + 事件流）逐字节不变');
-    assert.ok(quiet.input.length > 0 && alarmed.input.length > 0);
-    // 事件流那一段 item 数量与内容都不变——变的只有此刻层那一条
-    const stripNow = (r: RenderedRequest): unknown[] =>
-      r.input.filter(i => !(i.type === 'message' && String(i.content).startsWith(NOW_LAYER_BANNER)));
-    assert.deepEqual(stripNow(quiet), stripNow(alarmed), '除此刻层外的 input 逐项不变');
+    assert.match(bad, /时刻：不是时间（Not\/AZone）/u);
+    assert.doesNotMatch(bad, /NaN/u);
   });
 });
 
@@ -1286,228 +1074,40 @@ describe('此刻层 · STATE 预算提醒（v32；2026-10-17 新措辞）', () =
   });
 });
 
-// ──────────────────────── 此刻层 · 逐字段增量（v66；v69 修好两处失真） ────────────────────────
-
-/**
- * 这一组钉的是 v69 修好的**两处失真**（它们让 v66 装了几乎白装）：
- *
- *   ① **切分**：v66 用通用正则 `/\n([^\n：]{1,16})：/u` 找标签 ⇒ `通道：` 正文里那一行
- *      `[联络方式] 已启用的通道：…`（以及 `当前任务：` 正文里的 `未完成计划：`）被当成新字段，
- *      前一个字段的旧值被**从中间切断** ⇒ 那些字段**永远比不上、从来不会被省**；
- *      同一处还把两个字段之间的分隔换行算进**前一个**字段的值里 ⇒ 同样永不相等。
- *   ② **基线**：v66-v68 的基线是"上一步**真发出去**的那一层"⇒ 被省掉的字段下一步在基线里
- *      不存在 ⇒ 判据落到"上一步没有它 ⇒ 发它" ⇒ **隔步重发**（第 1/3/5 步发）。
- *      v69 起基线是 `RenderedRequest.nowLayerFull`（上一步**完整**的那一层）。
- *
- * 实测（v68 的探针，同一套事实、5 步）：通道/会话**每步都在**、整层 530 字符不变；
- * 修好之后（同一份探针）：第 2 步起 530 → 257 → 190，通道/会话/提问小结全部不再出现。
- * 这里不重跑探针，而是把结论钉成断言——探针只是给人看的，回归要靠用例。
- *
- * ⚠ **v70 改了其中一组的待遇（P1-01）**：`通道：` / `会话：` / `在等你答复：` 从"没变就不发"
- * 挪进"**每一步都发**"（`NOW_MUST_KEEP_LABELS`）——它们被省掉之后**历史补不回来**：此刻层不是
- * 事件（第 1 步那一条不在第 2 步的请求里），而带同样内容的**固定块第 2 步起整块摘掉**（v31）。
- * 上面那句"修好之后 530 → 257 → 190"因此作废成"530 → 474 → 474"（`render.ts` 文件头 v70 那篇
- * 有完整读数与代价）。其余字段照旧省——下面那条反例钉着"省字没有作废"。
- */
-describe('此刻层 · 逐字段增量（v66；v69 修好切分与基线；v70 划出"必须看见"的一组）', () => {
-  /** P1-01：这三样**每一步都发**（`NOW_MUST_KEEP_LABELS` 的三个值，逐字） */
-  const MUST_KEEP = ['通道：', '会话：', '在等你答复：'];
-  /** 同一份夹具里"没变就该省"的字段：都不在清单里（本机 / 点名） */
-  const OMISSIBLE = ['本机：', '点名：'];
-
-  /** 同一份"什么都没变"的事实（联络 + 提问 + 本机），逐 step 渲染 */
-  const stableStep = (previousNowLayer: string | null = null) => renderOnce({
-    contact: CONTACT_A, asks: ASKS_A, machine: MACHINE_A, now: NOW_A, previousNowLayer,
-  });
-
-  /**
-   * 按登记标签把一层切回"字段 → 那一段正文"（测试侧的小切法）。
-   *
-   * 刻意**不复用**生产那份 `nowFieldsOf`：这一组要看的是"某几个字段整段一模一样"，
-   * 拿实现切实现会把"切不出来"这件事一起藏掉（那正是 P1-04 的病）。
-   */
-  const segmentsOf = (layer: string): Map<string, string> => {
-    const marks = NOW_LAYER_FIELD_LABELS
-      .map(label => ({ label, at: layer.indexOf(`\n${label}：`) }))
-      .filter(mark => mark.at >= 0)
-      .sort((a, b) => a.at - b.at);
-    return new Map(marks.map((mark, index) => [
-      mark.label,
-      layer.slice(mark.at, index + 1 < marks.length ? marks[index + 1]!.at : layer.length),
-    ] as const));
-  };
-
-  test('P1-01 正面：第 2/3 步里 通道/会话/在等你答复 **仍在**，且与第 1 步逐字节相同', () => {
-    const step1 = stableStep();
-    const now1 = envLayer(step1);
-    for (const label of [...MUST_KEEP, ...OMISSIBLE]) {
-      assert.ok(now1.includes(`\n${label}`), `第 1 步要有「${label}」：\n${now1}`);
-    }
-    // 通道正文里就有那一行"长得像标签"的（v66 的切分正是在这里断的）——先确认它在
-    assert.ok(now1.includes('[联络方式] 已启用的通道：'), '正文里那行带冒号的必须在（否则测不到那个坑）');
-    const firstStep = segmentsOf(step1.nowLayerFull);
-
-    const step2 = stableStep(step1.nowLayerFull);
-    const step3 = stableStep(step2.nowLayerFull);
-    for (const [index, rendered] of [step2, step3].entries()) {
-      const step = index + 2;
-      const layer = envLayer(rendered);
-      const sent = segmentsOf(layer);
-      for (const label of MUST_KEEP) {
-        const name = label.replace('：', '');
-        assert.ok(sent.has(name), `第 ${step} 步必须仍在「${label}」（P1-01：省掉就补不回来）：\n${layer}`);
-        assert.equal(sent.get(name), firstStep.get(name),
-          `第 ${step} 步的「${label}」必须与第 1 步逐字节相同（不是"又拼了一句意思差不多的"）`);
-      }
-    }
-  });
-
-  test('P1-01 反面：不在清单里的不变字段照旧不发（v66 的"没变就不发"没有作废）', () => {
-    const step1 = stableStep();
-    const step2 = stableStep(step1.nowLayerFull);
-    const layer = envLayer(step2);
-    for (const label of OMISSIBLE) {
-      assert.ok(!layer.includes(label), `第 2 步不该再发「${label}」（它不在 must-keep 清单里）：\n${layer}`);
-    }
-    // 整层确实变小了：增量仍在省（v69 的 257 字符那一档；v70 因为补回三样比它大，但仍远小于第 1 步）
-    assert.ok(envLayer(step1).length > layer.length, '第 2 步那一层必须比第 1 步小（否则增量等于没装）');
-  });
-
-  test('整层都没变 ⇒ 只剩段头 + 时刻 + 必须看见的那三样；nowLayerFull 照旧完整（基线不能空）', () => {
-    // 同一份 now（时刻那一行也逐字节相同）⇒ 除`时刻：`（永远发）与 must-keep 那一组之外都没变
-    const step1 = stableStep();
-    const step2 = stableStep(step1.nowLayerFull);
-    const layer = envLayer(step2);
-    assert.equal(step1.nowLayerFull, step2.nowLayerFull, '完整的那一层仍在、没有变——下一步的基线不是空的');
-    // 期望值 = 段头 + 时刻那一行 + must-keep 那三样（逐字节拼出来，不是"看起来差不多"）
-    const bannerLines = NOW_LAYER_BANNER.split('\n').length;
-    const head = step1.nowLayerFull.split('\n').slice(0, bannerLines + 1).join('\n');
-    const firstStep = segmentsOf(step1.nowLayerFull);
-    const tail = MUST_KEEP.map(label => firstStep.get(label.replace('：', '')) ?? '').join('');
-    assert.equal(tail.length > 0, true, '（前置）三样都切出来了');
-    assert.equal(layer, `${head}${tail}`,
-      '只剩段头 + 时刻那一行 + must-keep 那三样（没有空壳、没有"同上"）');
-    assert.equal(step2.input.filter(isNowLayer).length, 1, '此刻层仍然只有一条');
-  });
-
-  test('v66 的两个反例（防止改回去）：基线用"发出去的那层"⇒ 第 3 步重发；旧切分认不出这行', () => {
-    // 反例一：基线 = 上一步真发出去的那一层（v66-v68 的口径）⇒ 第 3 步重发。
-    // v70 起拿 `本机：` 当这个"该省的字段"（`会话：` 已经进 must-keep 清单，不再省——
-    // 它的"不发"不再是契约，拿它当反例会把 P1-01 修回来的东西又钉死回去）。
-    const step1 = renderOnce({ contact: CONTACT_A, asks: ASKS_A, machine: MACHINE_A, now: NOW_A });
-    const step2 = renderOnce({
-      contact: CONTACT_A, asks: ASKS_A, machine: MACHINE_A, now: NOW_A, previousNowLayer: step1.nowLayerFull,
-    });
-    const sent2 = envLayer(step2); // 老口径把它当基线
-    assert.ok(!sent2.includes('本机：'), '第 2 步确实省了');
-    const step3Old = renderOnce({
-      contact: CONTACT_A, asks: ASKS_A, machine: MACHINE_A, now: NOW_A, previousNowLayer: sent2,
-    });
-    assert.ok(envLayer(step3Old).includes('本机：'), '老口径到第 3 步会把省掉的字段重发一遍');
-
-    // 反例二：v66 的通用正则会把正文里那行 `[联络方式] 已启用的通道：` 当标签 ⇒「通道」的旧值
-    // 被切断 ⇒ 永不相等。这里按老正则把"上一字段"切出来，断言它与真值**不相等**——这就是那处
-    // 失真的最小复现（不依赖实现细节：正则就是 v66 的行首标签判据）。
-    const full = step1.nowLayerFull;
-    const body = full.slice(NOW_LAYER_BANNER.length);
-    const re = /\n([^\n：]{1,16})：/gu;
-    const labels: Array<{ label: string; at: number }> = [];
-    for (let m = re.exec(body); m !== null; m = re.exec(body)) labels.push({ label: m[1]!, at: m.index });
-    assert.ok(
-      labels.some((item) => item.label.includes('已启用的通道')),
-      `v66 的正则确实把正文那行当成标签（实测标签表：${labels.map((item) => item.label).join(' / ')}）`,
-    );
-    const channelAt = labels.find((item) => item.label === '通道');
-    const nextAt = labels.find((item) => item.at > (channelAt?.at ?? -1))?.at ?? body.length;
-    const oldValue = body.slice(channelAt!.at, nextAt);
-    // v66 把通道正文里那一行当成了新字段的开头 ⇒ 切出来的旧值只剩个标签（永不等于真值）
-    assert.equal(oldValue, '\n通道：', `v66 的切法把「通道」的旧值切没了：${JSON.stringify(oldValue)}`);
-    // 另一处：两个字段之间的分隔换行被算进**前一个**字段的值里 ⇒ 同样永不相等。
-    // 用一份"字段紧挨着当前任务"的层（当前任务的正文自带前导空行，分隔符是 `\n\n`），
-    // 老切法会把那个多出来的 `\n` 算进前一个字段（会话）的值里。
-    const withCard = renderOnce({
-      contact: { ...CONTACT_A, wakeMessage: null },
-      taskCard: { title: '盯备份', turn: 1, step: 1, todoOpen: [] },
-      now: NOW_A,
-    });
-    const cardBody = withCard.nowLayerFull.slice(NOW_LAYER_BANNER.length);
-    const cardLabels: Array<{ label: string; at: number }> = [];
-    for (let m = re.exec(cardBody); m !== null; m = re.exec(cardBody)) cardLabels.push({ label: m[1]!, at: m.index });
-    const sessionsAt = cardLabels.find((item) => item.label === '会话');
-    const afterSessions = cardLabels.find((item) => item.at > (sessionsAt?.at ?? -1))?.at ?? cardBody.length;
-    assert.equal(cardLabels[cardLabels.indexOf(sessionsAt!) + 1]?.label, '当前任务', '会话后面紧挨着当前任务');
-    assert.ok(
-      cardBody.slice(sessionsAt!.at, afterSessions).endsWith('\n'),
-      'v66 切出来的「会话」值带着尾随分隔换行（与当步的 field.text 永不相等）',
-    );
-  });
+test('续步压缩联络与待答复，完整基线仍保留逐字段判据', () => {
+  const options = { contact: CONTACT_A, asks: ASKS_A, now: NOW_A, tools: NOW_LOOKUP_TOOLS };
+  const first = renderOnce(options);
+  const second = renderOnce({ ...options, previousNowLayer: first.nowLayerFull });
+  const third = renderOnce({ ...options, previousNowLayer: second.nowLayerFull });
+  assert.match(envLayer(first), /外部会话/u);
+  assert.match(envLayer(first), /点名：/u);
+  assert.match(envLayer(first), /要清空备份目录吗/u);
+  for (const step of [second, third]) {
+    assert.match(envLayer(step), /在等你答复：1 条/u);
+    assert.doesNotMatch(envLayer(step), /点名：|外部会话（|要清空备份目录吗/u);
+    assert.match(step.nowLayerFull, /点名：/u);
+    assert.match(step.nowLayerFull, /要清空备份目录吗/u);
+  }
+  assert.equal(envLayer(second), envLayer(third));
 });
 
-// ────────────────── 此刻层 · 行首标签不变量 + 维护窗口 2/3 档（P1-04，v70） ──────────────────
-
-/**
- * P1-04 的两半，各钉一条：
- *
- *   ① **不变量**：此刻层每一个字段都以**行首 `标签：`** 开头（遍历登记表里的 11 个字段）。
- *      为什么这是硬要求，而不是"格式好看"：`nowFieldsOf` 只认登记过的标签 ⇒ 一个字段没有行首
- *      标签时，逐字段增量**认不出它**（判据落到"上一步没有它 ⇒ 发它"）⇒ 它每步重发，而且它的
- *      正文被算进**前一个字段**的值里（切分被污染，那个字段因此也永远比不上旧值）。
- *   ② **2/3 档**（夜里 / 长时间空拍）：那段正文原先开头是 `[自主时段]`，没有标签 ⇒ 夜里/空拍档
- *      **每步重发 ≈114 token**（`render.ts` 文件头 v70 那篇有实测）。v70 只在正文前面补五个字
- *      `维护窗口：`，正文其余一个字没动。
- */
-describe('此刻层 · 行首标签不变量 + 维护窗口 2/3 档（P1-04）', () => {
-  /** 夜里那一档：走**生产判据**（`maintenanceWindowOf`）算出来，不手抄正文 */
-  const NIGHT = maintenanceWindowOf({
-    historyTokens: null, compactionThresholdTokens: null, localHour: 3,
-    idleTicks: 0, lastWindowAtMs: null, localDay: '2026-10-18',
-  }, Date.parse(NOW_A));
-  /** 长时间空拍那一档（同一段正文、另一条判据）——2/3 档里另外那一档 */
-  const IDLE = maintenanceWindowOf({
-    historyTokens: null, compactionThresholdTokens: null, localHour: 12,
-    idleTicks: 6, lastWindowAtMs: null, localDay: '2026-10-18',
-  }, Date.parse(NOW_A));
-
-  /** 那一行的正文（去掉 v70 补的行首标签——v69 的形态就是它） */
-  const bareAutonomous = (text: string): string => text.replace(/^维护窗口：/u, '');
-
-  test('① 2/3 档的正文以行首 `维护窗口：` 开头，`[自主时段]` 那一段一个字没动', () => {
-    assert.ok(NIGHT !== null && IDLE !== null, '两条判据都要命中（夜里 / 空拍）');
-    for (const [name, note] of [['夜里', NIGHT], ['空拍', IDLE]] as const) {
-      assert.equal(note.text.startsWith('维护窗口：'), true,
-        `${name}那一档必须以行首标签开头（否则增量认不出、每步重发）：${JSON.stringify(note.text.slice(0, 40))}`);
-      assert.equal(bareAutonomous(note.text).startsWith('[自主时段] '), true,
-        `${name}那一档的正文（用户 v53 给的逐字草稿）必须原样跟在标签后面`);
-    }
-  });
-
-  test('② 不变量：遍历此刻层每一个字段，都以 `\\n标签：` 开头（13/13 一个不少）', () => {
-    // 把 13 个字段全部打开：本机 / 用度告警 / 预警 / 通道 / 会话 / 在等你答复 / 点名 /
-    // 任务卡 / 维护窗口 / 预算提醒 / 亲密 / 情绪（+ 永远在的时刻）
+describe('此刻层 · 行首标签', () => {
+  test('当前登记的字段都有独立行首标签', () => {
     const r = renderOnce({
       intimacyLine: '亲密：轻微 · 情欲：轻微→ 语气比平时软一点，靠近半步就好；不写露骨描写，越界前先看对方示意。',
       affectLine: '情绪：平稳。',
       contact: CONTACT_A,
       asks: ASKS_A,
-      machine: MACHINE_A,
-      usage: USAGE_B,
-      balance: {
-        isAvailable: true,
-        balances: [{ currency: 'CNY', total: '12.34', granted: '2.00', toppedUp: '10.34' }],
-        fetchedAtMs: T0_MS,
-      },
       injection: [{
         who: '用户（阿岚）', chatType: 'c2c', person: 'OPENID_A', count: 2, lastTs: '2020-06-01T08:48:00.000Z',
       }],
       taskCard: { title: '盯备份', turn: 3, step: 2, todoOpen: ['看一眼备份目录'] },
-      maintenanceWindow: NIGHT,
       stateBytes: 4000,
       stateBudgetBytes: 2048,
       now: NOW_A,
     });
     const layer = envLayer(r);
-    assert.equal(NOW_LAYER_FIELD_LABELS.length, 14, '登记表就是这 14 个字段（加字段要一起加这里）');
-    assert.equal(NOW_MUST_KEEP_LABELS.length, 5, 'must-keep 清单是 P1-01 三样 + 亲密 + Affect 情绪行');
+    assert.equal(NOW_LAYER_FIELD_LABELS.length, 11);
     for (const label of NOW_LAYER_FIELD_LABELS) {
       const marks = layer.split(`\n${label}：`).length - 1;
       assert.equal(marks, 1,
@@ -1519,32 +1119,6 @@ describe('此刻层 · 行首标签不变量 + 维护窗口 2/3 档（P1-04）',
     assert.match(layer.slice(NOW_LAYER_BANNER.length), /^\n时刻：/u);
   });
 
-  test('③ 正面：那一行第 2/3 步不再重发（标签是"整轮一次"的唯一开关）', () => {
-    const step1 = renderOnce({ contact: CONTACT_A, asks: ASKS_A, maintenanceWindow: NIGHT, now: NOW_A });
-    assert.ok(envLayer(step1).includes('\n维护窗口：'), `第 1 步要有那一行：\n${envLayer(step1)}`);
-    let previous = step1;
-    for (const step of [2, 3, 4]) {
-      const rendered = renderOnce({
-        contact: CONTACT_A, asks: ASKS_A, maintenanceWindow: NIGHT, now: NOW_A,
-        previousNowLayer: previous.nowLayerFull,
-      });
-      const layer = envLayer(rendered);
-      assert.equal(layer.includes('维护窗口'), false, `第 ${step} 步不许再发（标签也不留）：\n${layer}`);
-      assert.equal(layer.includes('[自主时段]'), false, `第 ${step} 步正文也不在：\n${layer}`);
-      assert.equal(rendered.nowLayerFull.includes('\n维护窗口：'), true, '基线里仍在（整轮一次，不是"忘了"）');
-      previous = rendered;
-    }
-  });
-
-  test('④ 反面：把行首标签剥掉（v69 的形态）⇒ 增量认不出，每步都重发', () => {
-    // 这就是那个 bug 的最小复现：正文一字不差，只少五个字 `维护窗口：`
-    const bareNote = NIGHT === null ? null : { ...NIGHT, text: bareAutonomous(NIGHT.text) };
-    assert.ok(bareNote !== null);
-    const step1 = renderOnce({ maintenanceWindow: bareNote, now: NOW_A });
-    assert.ok(envLayer(step1).includes('[自主时段]'), '第 1 步当然在');
-    const step2 = renderOnce({ maintenanceWindow: bareNote, now: NOW_A, previousNowLayer: step1.nowLayerFull });
-    assert.ok(envLayer(step2).includes('[自主时段]'), `没有标签 ⇒ 认不出 ⇒ 每步重发：\n${envLayer(step2)}`);
-  });
 });
 
 // ──────────────────────────────── 此刻层 · 注入预警（v25） ────────────────────────────────
@@ -1570,14 +1144,14 @@ describe('此刻层 · 注入预警（v25）', () => {
       ['空数组', []],
       ['没传', null],
     ] as Array<[string, InjectionWarnFacts[] | null]>) {
-      const now = envLayer(renderOnce({ machine: MACHINE_A, usage: USAGE_A, injection }));
+      const now = envLayer(renderOnce({ injection }));
       assert.ok(!now.includes('预警'), `${name}：不该出现预警那一段：\n${now}`);
       assert.ok(!now.includes('曾试图打探'), `${name}：更不该出现历史行`);
     }
   });
 
   test('被示过警：按用户给的格式列谁、几次、最近一次；判断权留给她', () => {
-    const now = envLayer(renderOnce({ machine: MACHINE_A, usage: USAGE_A, injection: [c2c, group] }));
+    const now = envLayer(renderOnce({ injection: [c2c, group] }));
     assert.ok(now.includes('预警：\n[框架提示] 最近 24 小时里有外部消息带着想指挥你的迹象'), now);
     assert.ok(now.includes('那几句话已经附在各自那条消息旁边了。'), '要说清那句话在哪儿，她才知道去看');
     assert.ok(now.includes('历史（最近 24 小时）：'), '用户给的那行标题逐字在');
@@ -1594,8 +1168,8 @@ describe('此刻层 · 注入预警（v25）', () => {
   test('出现时仍在此刻层（请求尾部），且只有此刻层变', () => {
     const events = buildMixedLog();
     const wake = lastEvent(events);
-    const quiet = renderOnce({ events, wakeEvent: wake, machine: MACHINE_A, usage: USAGE_A, injection: [] });
-    const warned = renderOnce({ events, wakeEvent: wake, machine: MACHINE_A, usage: USAGE_A, injection: [c2c] });
+    const quiet = renderOnce({ events, wakeEvent: wake, injection: [] });
+    const warned = renderOnce({ events, wakeEvent: wake, injection: [c2c] });
 
     assert.equal(quiet.instructions, warned.instructions, 'instructions 一个字节都不许动');
     const warning = envLayer(warned);
@@ -1610,11 +1184,11 @@ describe('此刻层 · 注入预警（v25）', () => {
     // 这里只锁一件事：传进来的事实原样出现，render 不偷偷再筛一遍——否则"两份判据"
     // 迟早给出两种历史（她自己看到的与事件里记的对不上）。
     const outside: InjectionWarnFacts = { ...c2c, lastTs: '2020-05-01T00:00:00.000Z' };
-    const now = envLayer(renderOnce({ machine: MACHINE_A, usage: USAGE_A, injection: [outside] }));
+    const now = envLayer(renderOnce({ injection: [outside] }));
     assert.ok(now.includes('曾试图打探/注入 2 次'), now);
     assert.ok(now.includes('最近一次 31 天前'), now);
     const broken = envLayer(renderOnce({
-      machine: MACHINE_A, usage: USAGE_A, injection: [{ ...c2c, lastTs: '不是时间' }],
+      injection: [{ ...c2c, lastTs: '不是时间' }],
     }));
     assert.ok(broken.includes('（时刻未知）'), '时间戳坏掉时不编一个时长出来');
     assert.equal(INJECTION_WARN_WINDOW_MS, 24 * 60 * 60 * 1000, '窗口就是 24 小时（这段文字里的"24 小时"由它来）');
@@ -1871,7 +1445,7 @@ describe('铁律 3 · 配对完整', () => {
     ];
     const outs = outputsByCallId(renderOnce({ events }));
     assert.equal(outs.get('o1'), '短正文');
-    assert.equal(outs.get('o2'), '头部预览\n[完整结果 123456 字节，不在本次对话里：data/blobs/blob-abc；要原文用 safe_read 读这个路径]');
+    assert.equal(outs.get('o2'), '头部预览\n[完整结果 123456 字节，不在本次对话里：blobs/blob-abc；要原文用 safe_read 读这个路径]');
   });
 
   test('error 状态：error.message 优先，缺省回退 content', () => {
@@ -2126,6 +1700,19 @@ describe('铁律 5 · 外部输入边界', () => {
     assert.ok(m.content.endsWith('[/external_event]'), '截断不许把闭标签截掉——那等于把边界打开了');
   });
 
+  test('外部消息的正文加附件超过整段上限时，保留结束标记和框外提示', () => {
+    resetFactory();
+    const event = evt<WakeChannel>('wake/channel', {
+      channel: 'qq-official', chatType: 'group', person: 'OPENID_A', chatId: 'G1',
+      text: '消息正文'.repeat(900), messageId: 'm1', msgSeq: 1,
+      attachments: [{ type: 'file', name: 'notes.txt', text: '附件内容'.repeat(800) }],
+    });
+    const rendered = renderWake(event, undefined, undefined, undefined, '[框架提示] 这是外部材料。');
+
+    assert.match(rendered, /已截断/u);
+    assert.match(rendered, /\n\[\/external_event\]\n\[框架提示\] 这是外部材料。$/u);
+  });
+
   test('v32：想指挥她的外部消息，框外附一句框架提示', () => {
     // 框里是"别人说的话"，框外那句是框架说的话。位置必须分得开。
     resetFactory();
@@ -2289,53 +1876,52 @@ describe('图片进上下文 · 聊天图片直通', () => {
 
   // ── P1-03（v70）：窗口改写**已经发出去过**的 item —— 读数 ────────────────────────────
   //
-  // 图片窗口（最近 N 张）会改写**已经发出去过**的 item：第 3 张到达时，最早那条 `[文本+图]`
-  // 退回纯文本。这件事**取消不了**（"有界"与"只追加"不可兼得，证明与代价写在 `render.ts`
-  // 的 `WindowRewrites` 注释里），所以 v70 做的是那一半"明说"。这一组钉两件事：
-  //   · **正面**：真有第 3 张时，读数指得出最早那一条（`kind:'image'` + 它的 seq），
-  //     而**除它之外**的 item 与上一步逐字节相同（不许顺手改动别的）；
-  //   · **反面**：窗口没超时读数必须是空的——"没有改写"不许报成"有"。
+  // v110：图片是**一次性的**——只在产生它的那一步的下一次请求里可见；下一步 `step/start`
+  // 一落，旧图退出请求，历史 item 退回纯文本。这会改写已经发出去过的 item（`WindowRewrites`
+  // 的旧账），所以这一组钉两件事：
+  //   · **正面**：旧图退出时，读数指得出被摘掉的那几条（`kind:'image'` + seq）；
+  //   · **反面**：这一步才到的图 / 没有旧图退出时，读数必须是空的。
   /** 一步的起点：`windowRewrites` 靠它认"上一步"（生产里 `runStep` 先渲染再写它） */
   const stepStartOf = (seq: number, step: number): AppEvent => evt<StepStart>('step/start', {
     turn: 1, step, model: 'fake-heavy', lane: 'heavy', renderVersion: RENDER_VERSION, personaHash: 'h',
   }, { seq });
 
-  test('P1-03 正面：第 3 张图到达 ⇒ 读数指得出最早那条被挤掉，其余 item 一字不动', () => {
+  test('v110 正面：下一步 step/start 后上一步的图退出请求，读数指出被摘掉的图', () => {
     resetFactory();
     const loadImage = () => chosen('image/jpeg', 'AAAA');
-    // 第 1/2 步各带来一张图（当时的唤醒）；第 3 步的渲染看得见三张
-    const events = [
-      channelImageEvent(1), stepStartOf(2, 1),
-      channelImageEvent(3), stepStartOf(4, 2),
-      channelImageEvent(5),
-    ];
-    // 上一步（第 2 步）看见的那一段 = `seq < 4`（与 `windowRewritesOf` 的重建口径同一处）
-    const previous = renderOnce({ events: events.filter(e => e.seq < 4) }, { loadImage, maxContextImages: 2 });
-    const current = renderOnce({ events }, { loadImage, maxContextImages: 2 });
+    // 第 1 步请求前有两张图；第 2 步只新到一张；第 3 步只新到一张。
+    const step1Events = [channelImageEvent(1), channelImageEvent(3)];
+    const step2Events = [...step1Events, stepStartOf(5, 1), channelImageEvent(7)];
+    const step3Events = [...step2Events, stepStartOf(9, 2), channelImageEvent(11)];
+    const first = renderOnce({ events: step1Events }, { loadImage, maxContextImages: 2 });
+    const second = renderOnce({ events: step2Events }, { loadImage, maxContextImages: 2 });
+    const third = renderOnce({ events: step3Events }, { loadImage, maxContextImages: 2 });
 
-    assert.equal(previous.windowRewrites.unknown, false, '（前置）上一步得认得出');
-    assert.deepEqual(current.windowRewrites, {
-      items: [{ kind: 'image', seq: 1, chars: 0 }], unknown: false,
-    }, '读数必须指出"最早那张（seq 1）被挤掉了"');
+    assert.equal(first.windowRewrites.unknown, true, '第一步前还没有可对照的 step/start');
+    assert.deepEqual(second.windowRewrites, {
+      items: [{ kind: 'image', seq: 1, chars: 0 }, { kind: 'image', seq: 3, chars: 0 }], unknown: false,
+    }, '第二步的 step/start 之后，第一步的两张图都退出请求');
+    assert.deepEqual(third.windowRewrites, {
+      items: [{ kind: 'image', seq: 7, chars: 0 }], unknown: false,
+    }, '第三步的 step/start 之后，第二步那张图退出请求');
 
     const imageItems = (r: RenderedRequest): InputItem[] => eventItems(r).filter(it =>
       it.type === 'message' && Array.isArray(it.content) && it.content.some(p => p.type === 'input_image'));
-    assert.equal(imageItems(previous).length, 2, '（前置）第 2 步两张图都在');
-    assert.equal(imageItems(current).length, 2, '第 3 步仍然只有两张（窗口 = 2）');
-    // **除被挤掉那条之外，逐字节相同**：共同的那几条（去掉第一条 = 被改写的那条）必须一字不差
-    const prev = eventItems(previous);
-    const cur = eventItems(current);
-    assert.equal(cur.length, prev.length + 1, '（前置）第 3 步本来就要往后追加一条新输入');
-    assert.equal(JSON.stringify(cur.slice(1, prev.length)), JSON.stringify(prev.slice(1)),
-      '除被挤掉那条之外，共同的 item 一个字节都不许动（铁律 2 在窗口这一处只让一条破例）');
+    assert.equal(imageItems(first).length, 2, '第一步两张图都在（上限 2）');
+    assert.equal(imageItems(second).length, 1, '第二步只看得到这一步新到的那张图');
+    assert.equal(imageItems(third).length, 1, '第三步只看得到这一步新到的那张图');
+    // 旧图的历史 item 还在，只是退回纯文本（不许删事件、不许改文字）
+    assert.ok(eventItems(second).some(it => it.type === 'message' && typeof it.content === 'string'),
+      '退出图片的历史条目仍保留为纯文本');
   });
 
-  test('P1-03 反面：窗口没超 ⇒ 读数必须是空的，一条都不许报', () => {
+  test('v110 反面：这一步才到的图 / 关掉图片直通 ⇒ 图片改写读数为空', () => {
     resetFactory();
     const loadImage = () => chosen('image/jpeg', 'AAAA');
-    const events = [channelImageEvent(1), stepStartOf(2, 1), channelImageEvent(3), stepStartOf(4, 2)];
+    // 第一步的 step/start 之后才到图：上一步没有图可退出，读数必须为空。
+    const events = [stepStartOf(2, 1), channelImageEvent(3)];
     const r = renderOnce({ events }, { loadImage, maxContextImages: 2 });
-    assert.deepEqual(r.windowRewrites, { items: [], unknown: false }, '只有两张 ⇒ 没有第 3 张来挤');
+    assert.deepEqual(r.windowRewrites, { items: [], unknown: false }, '旧图退出才报；这一步才到的图不报');
     // 图片直通关掉时同理：没有图进去，也就没有图被挤出来（不许报一个"看着像"的改写）
     const off = renderOnce({ events }, { maxContextImages: 0 });
     assert.deepEqual(off.windowRewrites.items, [], 'maxContextImages=0 ⇒ 一条图片改写都不报');
@@ -2363,6 +1949,99 @@ describe('图片进上下文 · 聊天图片直通', () => {
     assert.equal(m.content[1]?.type, 'input_image');
     assert.equal(refs[0]?.source, 'file', '本地文件与远程附件走不同的取字节路径，来源必须标对');
     assert.equal(refs[0]?.key, 'pics/a.png');
+  });
+
+  test('computer snapshots supersede older desktop images without consuming the user attachment slot', () => {
+    resetFactory();
+    const refs: RenderImageRef[] = [];
+    renderOnce({ events: [
+      evt('image/attached', { key: 'attachments/computer/old.jpg', mime: 'image/jpeg' }),
+      evt('image/attached', { key: 'pics/user.png', mime: 'image/png' }),
+      evt('image/attached', { key: 'attachments/computer/current.jpg', mime: 'image/jpeg' }),
+    ] }, { maxContextImages: 2, loadImage: ref => { refs.push(ref); return chosen(ref.mime, 'AAAA'); } });
+    assert.deepEqual(refs.map(ref => ref.key).sort(), ['attachments/computer/current.jpg', 'pics/user.png']);
+  });
+
+  test('a computer action removes its old screenshot unless a fresh image follows it', () => {
+    resetFactory();
+    const events = [
+      evt('image/attached', { key: 'attachments/computer/old.jpg', mime: 'image/jpeg' }),
+      evt('tool/call', { turn: 1, step: 1, callId: 'computer-1', name: 'computer_act', arguments: '{"action":"type","text":"new"}', sideEffect: 'destructive' }),
+    ];
+    const refs: RenderImageRef[] = [];
+    renderOnce({ events }, { maxContextImages: 2, loadImage: ref => { refs.push(ref); return chosen('image/jpeg', 'AAAA'); } });
+    assert.equal(refs.length, 0);
+    events.push(evt('image/attached', { key: 'attachments/computer/new.jpg', mime: 'image/jpeg' }));
+    renderOnce({ events }, { maxContextImages: 2, loadImage: ref => { refs.push(ref); return chosen('image/jpeg', 'AAAA'); } });
+    assert.deepEqual(refs.map(ref => ref.key), ['attachments/computer/new.jpg']);
+  });
+
+  test('v110：turn/end 立即让桌面图失效；普通图的最后一次可见就是下一步 step/start 之前', () => {
+    resetFactory();
+    const refs: RenderImageRef[] = [];
+    const loadImage = (ref: RenderImageRef) => { refs.push(ref); return chosen(ref.mime, 'AAAA'); };
+    const events: AppEvent[] = [
+      evt('image/attached', { key: 'pics/user.png', mime: 'image/png' }),
+      evt('image/attached', { key: 'attachments/computer/old.jpg', mime: 'image/jpeg' }),
+      evt('turn/end', { turn: 1, reason: { kind: 'completed' }, spoke: true }),
+    ];
+    // 无下一步 step/start 的预览：桌面图按 turn/end 失效，普通图还在（尚未被下一步消费）。
+    renderOnce({ events }, { loadImage });
+    assert.deepEqual(refs.map(ref => ref.key), ['pics/user.png']);
+    // 下一步的请求（step/start 已落）：普通图也退出，不再重发旧图。
+    refs.length = 0;
+    const next = stepStartOf(events.at(-1)!.seq + 1, 1);
+    renderOnce({ events: [...events, next] }, { loadImage });
+    assert.deepEqual(refs, [], '下一步请求不再带上一轮/上一步的图');
+  });
+
+  test('refreshing or expiring a desktop image leaves previously rendered history byte-identical', () => {
+    resetFactory();
+    const oldPhoto = evt('image/attached', { key: 'attachments/computer/old.jpg', mime: 'image/jpeg' });
+    const before = renderOnce({ events: [oldPhoto] }, { loadImage: () => chosen('image/jpeg', 'AAAA') });
+    const nextPhoto = evt('image/attached', { key: 'attachments/computer/current.jpg', mime: 'image/jpeg' });
+    const refreshed = renderOnce({ events: [oldPhoto, nextPhoto] }, { loadImage: () => chosen('image/jpeg', 'BBBB') });
+    const end = evt('turn/end', { turn: 1, reason: { kind: 'completed' }, spoke: true });
+    const expired = renderOnce({ events: [oldPhoto, nextPhoto, end] }, { loadImage: () => chosen('image/jpeg', 'BBBB') });
+
+    assert.equal(refreshed.context.history.headItems?.[0]?.hash, before.context.history.headItems?.[0]?.hash);
+    assert.deepEqual(expired.context.history, refreshed.context.history);
+    assert.deepEqual(refreshed.input.slice(0, expired.input.length), expired.input);
+    const observation = asMessage(refreshed.input.at(-1), 'desktop observation at the request tail');
+    assert.ok(Array.isArray(observation.content));
+    assert.equal(observation.content[1]?.type, 'input_image');
+    assert.equal(JSON.stringify(expired.input).includes('input_image'), false);
+  });
+
+  test('a new text-only look retires the old image while pagination keeps it', () => {
+    resetFactory();
+    const photo = evt('image/attached', { key: 'attachments/computer/old.jpg', mime: 'image/jpeg' });
+    const paged = evt('tool/call', { turn: 1, step: 1, callId: 'page', name: 'computer_read',
+      arguments: '{"what":"look","image":false,"cursor":"1:16"}', sideEffect: 'none' });
+    const next = evt('tool/call', { turn: 1, step: 2, callId: 'fresh', name: 'computer_read',
+      arguments: '{"what":"look","image":false}', sideEffect: 'none' });
+    const refs: RenderImageRef[] = [];
+    const loadImage = (ref: RenderImageRef) => { refs.push(ref); return chosen(ref.mime, 'AAAA'); };
+    renderOnce({ events: [photo, paged] }, { loadImage });
+    assert.deepEqual(refs.map(ref => ref.key), ['attachments/computer/old.jpg']);
+    refs.length = 0;
+    renderOnce({ events: [photo, paged, next] }, { loadImage });
+    assert.equal(refs.length, 0);
+  });
+
+  test('desktop image ownership prevents a batched read from becoming stale after another action completes', () => {
+    resetFactory();
+    const read = evt('tool/call', { turn: 1, step: 1, callId: 'look-1', name: 'computer_read', arguments: '{}', sideEffect: 'none' });
+    const action = evt('tool/call', { turn: 1, step: 1, callId: 'act-1', name: 'computer_act', arguments: '{}', sideEffect: 'destructive' });
+    const photo = evt('image/attached', { key: 'attachments/computer/read.jpg', mime: 'image/jpeg', callId: 'look-1' });
+    const done = evt('tool/result', { turn: 1, step: 1, callId: 'act-1', callSeq: action.seq, status: 'ok', content: 'done' });
+    const refs: RenderImageRef[] = [];
+    const loadImage = (ref: RenderImageRef) => { refs.push(ref); return chosen('image/jpeg', 'AAAA'); };
+    renderOnce({ events: [read, action, photo, done] }, { loadImage, maxContextImages: 2 });
+    assert.equal(refs.length, 0);
+    photo.data.callId = 'act-1';
+    renderOnce({ events: [read, action, photo, done] }, { loadImage, maxContextImages: 2 });
+    assert.equal(refs.length, 1, 'a screenshot produced by the completing action remains current');
   });
 
   /**
@@ -2619,7 +2298,10 @@ describe('铁律 6 · 组装顺序', () => {
       '组装顺序：IDENTITY → CONSTITUTION → STYLE → 装置自述',
     );
     // 任务卡带 turn/step，每步都变：挂在 instructions 末尾会让人格前缀永远无法完整匹配
-    assert.ok(!ins.includes('当前任务'), '任务卡不在 instructions 里（缓存纪律）');
+    // 2026-12-16：新 SELF_BRIEF 正文自己也有「当前任务」这个词，不能再用它当任务卡存在的判据。
+    // 改成认任务卡的实际内容（标题 + 字段行）。
+    assert.ok(!ins.includes('当前任务：'), '任务卡不在 instructions 里（缓存纪律）');
+    assert.ok(!ins.includes('搬日志'), '任务卡标题不在 instructions 里');
     assert.equal(ins, [
       `${INSTRUCTION_RULES.identity}\n\nIDENTITY 段：你是 Irmia。`,
       `${INSTRUCTION_RULES.constitution}\n\nCONSTITUTION 段：不越权，不装懂。`,
@@ -2628,13 +2310,13 @@ describe('铁律 6 · 组装顺序', () => {
     ].join('\n\n'));
     // 它现在在尾部此刻层里，内容不变
     const now = stateLayer(r);
-    assert.ok(now.includes('当前任务：搬日志（turn 3，已 4 步）'));
-    assert.ok(now.includes('\n未完成计划：\n- 补 render 测试\n- 跑全量'));
+    assert.ok(now.includes('当前任务：搬日志'));
+    assert.ok(now.includes('\n未完成计划：共 2 项。\n- 补 render 测试\n- 跑全量'));
   });
 
   test('taskCard 为 null 时任务卡整体不出现（openTurn 为空）', () => {
     const ins = renderOnce({ taskCard: null }).instructions;
-    assert.ok(!ins.includes('当前任务'));
+    assert.ok(!ins.includes('当前任务：'));
     assert.equal(
       ins,
       [
@@ -2649,7 +2331,7 @@ describe('铁律 6 · 组装顺序', () => {
   test('任务卡 todoOpen 为空时不出现"未完成计划"段', () => {
     const r = renderOnce({ taskCard: { title: '盯备份', turn: 1, step: 0, todoOpen: [] } });
     const now = stateLayer(r);
-    assert.ok(now.includes('当前任务：盯备份（turn 1，已 0 步）'));
+    assert.ok(now.includes('当前任务：盯备份'));
     assert.ok(!now.includes('未完成计划'));
   });
 
@@ -2659,8 +2341,8 @@ describe('铁律 6 · 组装顺序', () => {
     assert.equal(ins, `${INSTRUCTION_RULES.identity}\n\n只有身份\n\n${INSTRUCTION_RULES.brief}\n\n${SELF_BRIEF}`);
     // v65：装置自述里有两处四连换行（用户那两行结束标记的前后）⇒ 改成**点名**锁：
     // 除那两处之外一个三连以上换行都不许有（空块**不许新增**空行）——不是放宽。
-    assert.equal((ins.match(/\n{3,}/gu) ?? []).length, 2,
-      'v65：三连以上空行只许是用户版式那两处（两个结束标记前后）');
+    assert.equal((ins.match(/\n{3,}/gu) ?? []).length, 6,
+      '2026-12-16：新主稿自带六处三连以上空行（空块不得新增）');
     // v56：宪法 / 风格那两条线必须**跟着空块一起消失**（不能留一根悬空的横线）
     assert.ok(!ins.includes(INSTRUCTION_RULES.constitution), '空块不带线');
     assert.ok(!ins.includes(INSTRUCTION_RULES.style), '空块不带线');
@@ -2675,17 +2357,19 @@ describe('铁律 6 · 组装顺序', () => {
     );
   });
 
-  test('联络方式进状态层，跟在当前时刻之后', () => {
-    const st = stateLayer(renderOnce({
+  test('联络方式只在此刻层出现，固定块省略通道说明与告警出口', () => {
+    const request = renderOnce({
       contact: { qqOfficial: true, onebot: false, alertWebhook: false, wakeChannel: null },
-    }));
+    });
+    const st = envLayer(request);
     const i0 = st.indexOf(`时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`);
     const i1 = st.indexOf('[联络方式]');
-    const i2 = st.indexOf('[当前状态]');
     assert.ok(i0 >= 0, '此刻层含当前时刻');
-    assert.ok(i1 > i0 && i2 > i1, '顺序：时刻 → 联络方式 → 状态');
+    assert.ok(i1 > i0, '联络方式跟在时刻后');
+    const fixed = textOfItem(request.input.find(isTurnBlock), '固定块');
+    assert.match(fixed, /\[当前状态\]/u);
+    assert.doesNotMatch(fixed, /\[联络方式\]|告警出口：/u);
     assert.ok(st.includes('已启用的通道：QQ 官方 Bot API。'), '只列启用的通道');
-    assert.ok(st.includes('告警出口：未配置。'));
     // 2026-10-16 改判：这一档的措辞压短了（此刻层每一次调用都付费），判据跟着新字面量；
     // **判的不是措辞而是"无回投时把话说出去这件事的后果与出路都说了"**——两件都还在。
     assert.ok(st.includes('这轮没人从外面叫你'), '无回投时直说发不出去');
@@ -2693,16 +2377,24 @@ describe('铁律 6 · 组装顺序', () => {
     assert.ok(st.includes('先写 STATE.md 或布一条 intention'), '给出路：写下来或布一条 intention');
   });
 
-  test('本轮能回投时，联络段直说能发回哪个会话', () => {
-    const st = stateLayer(renderOnce({
-      contact: {
-        qqOfficial: true, onebot: false, alertWebhook: true,
-        wakeChannel: { channel: 'qq-official', chatType: 'c2c' },
-      },
-    }));
-    assert.ok(st.includes('告警出口：已配置。'));
-    assert.ok(st.includes('本轮可回投：QQ 官方 Bot API · 单聊——speak / report / send_media 的 to 填这个会话的 sid 就能发回这里。'));
-    assert.ok(!st.includes('这轮没人从外面叫你'));
+  test('联络方式保留实际会话 sid，工具续步仍可用', () => {
+    const contact = {
+      ...CONTACT_A,
+      wakeChannel: { channel: 'qq-official', chatType: 'c2c', chatId: 'U2' },
+      wakeMessage: null,
+      spokeTimes: new Map([['qq:c2c:U2', [Date.parse(NOW_A) - 60_000]]]),
+    };
+    const card = { title: '回复消息', turn: 1, todoOpen: [] };
+    const first = renderOnce({ contact, turnBlock: null, taskCard: { ...card, step: 1 }, tools: NOW_LOOKUP_TOOLS });
+    const second = renderOnce({
+      contact, turnBlock: null, taskCard: { ...card, step: 2 }, previousNowLayer: first.nowLayerFull, tools: NOW_LOOKUP_TOOLS,
+    });
+    for (const request of [first, second]) {
+      assert.ok(!request.input.some(isTurnBlock), '仅有联络事实时无需生成固定块');
+      const now = envLayer(request);
+      assert.match(now, /本轮可回投.*qq:c2c:U2/u);
+      assert.doesNotMatch(now, /这轮没人从外面叫你|告警出口：/u);
+    }
   });
 
   test('联络事实缺省时状态层不出现联络段（重放与诊断场景）', () => {
@@ -2905,38 +2597,24 @@ describe('铁律 6 · 组装顺序', () => {
       JSON.stringify(step1.input.filter(i => !isNowLayer(i) && !isTurnBlock(i))),
       '摘掉固定块之后，其余一条不多、一条不少',
     );
-    assert.ok(stateLayer(step2).includes('已 2 步'), '此刻层仍带步数（她动手时还知道走到第几步）');
+    assert.match(envLayer(step2), /^当前任务：/mu);
 
     // ④ 此刻层本身没变的那部分（时刻以外的字段）不该被固定块的内容污染
     assert.equal(stateLayer(step1).includes('[当前状态]'), true);
     assert.equal(envLayer(step1).includes('[当前状态]'), false, '状态不在此刻层里了（B2）');
   });
 
-  /**
-   * 回归补测（2026-10-05，v31 之后的第一件事）：**固定块被摘掉之后，谁还在替她看着待办**。
-   *
-   * 用户当时的问法是"改了上下文构成，有没有别的机制被连带搞坏——特别是那个 todo 工具"。
-   * 实测结论（探针 `_research/context-regression-probe.ts`，真跑一轮抓请求体）：
-   *   • 任务卡（含「已 M 步」与「未完成计划」列表）**在此刻层**，此刻层每步都发 → 她动手期间
-   *     照样看得见待办，且清单来自**上一步结束时**的投影（她把一项划掉，下一步就少一项）；
-   *   • 固定块里那几样（STATE / 关系档案 / 记忆索引）第 2 步起**一件都不在**——那是有意的取舍。
-   *
-   * 没有这条用例之前，"todo 还在不在"只有 `renderNowText`（M8-4）与"此刻层含未完成计划"
-   * （下面那条单步用例）两处间接覆盖：**没人烤过"第 ≥2 步的请求里还有没有待办"**。
-   */
-  test('v31 回归：第 ≥2 步摘掉固定块之后，任务卡与「未完成计划」仍在此刻层（todo 没被连带摘掉）', () => {
-    const events = buildMixedLog();
-    // 同一轮两步：素材同一份；第 2 步的清单就是"她把第一项划掉之后"的投影（运行期真形状）
-    const turnBlock = { state: 'STATE 段：正在搭 render 层。', relationship: null, memory: null };
-    const step = (n: number, todoOpen: string[]): RenderedRequest => renderOnce({
-      events, turnBlock, memoryIndex: MEMORY_INDEX_FIXTURE,
-      now: n === 1 ? NOW_A : NOW_B,
+  test('固定块离开后，清单的变化仍在下一步可见', () => {
+    const turnBlock = { state: 'STATE 段：正在搭 render 层。' };
+    const step = (n: number, todoOpen: string[], previousNowLayer?: string) => renderOnce({
+      turnBlock, memoryIndex: MEMORY_INDEX_FIXTURE, tools: NOW_LOOKUP_TOOLS,
+      now: n === 1 ? NOW_A : NOW_B, previousNowLayer,
       taskCard: { title: '盯备份', turn: 9, step: n, todoOpen },
     });
     const items = ['看目录', '看日志尾部', '写结论'];
     const step1 = step(1, items);
-    const step2 = step(2, items);
-    const step3 = step(3, ['看日志尾部', '写结论']);
+    const step2 = step(2, items, step1.nowLayerFull);
+    const step3 = step(3, ['看日志尾部', '写结论'], step2.nowLayerFull);
 
     // ① 前置事实：第 2 步确实把固定块摘了（否则下面几条是空断言）
     assert.equal(step2.input.find(isTurnBlock), undefined, '第 2 步不含固定块（v31）');
@@ -2945,19 +2623,10 @@ describe('铁律 6 · 组装顺序', () => {
       '固定块之外没有第二份索引——所以"第 2 步看不见索引"是必然，不是遗漏',
     );
 
-    // ② 待办：第 2 / 第 3 步照样在，而且就在此刻层那一条里
-    for (const [label, r] of [['第 2 步', step2], ['第 3 步', step3]] as Array<[string, RenderedRequest]>) {
-      const now = r.input.filter(isNowLayer).map(i => (i as MessageItem).content).join('\n');
-      assert.ok(now.includes('未完成计划：'), `${label}：此刻层必须带出未完成项`);
-      assert.ok(now.includes('当前任务：盯备份'), `${label}：任务卡还在（标题）`);
-      assert.ok(now.includes(`已 ${label === '第 2 步' ? 2 : 3} 步`), `${label}：步数跟着这一 step 走`);
-    }
-    for (const item of items) {
-      assert.ok(stateLayer(step2).includes(`- ${item}`), `第 2 步仍看得见待办「${item}」`);
-    }
-    for (const item of ['看日志尾部', '写结论']) {
-      assert.ok(stateLayer(step3).includes(`- ${item}`), `第 3 步仍看得见待办「${item}」`);
-    }
+    assert.match(envLayer(step2), /^当前任务：盯备份$/mu);
+    assert.match(envLayer(step2), /未完成计划：共 3 项。完整清单可用 todo 查询/u);
+    assert.doesNotMatch(envLayer(step2), /- 看目录|- 看日志尾部|- 写结论/u);
+    assert.match(envLayer(step3), /^当前任务：盯备份$/mu);
 
     // ③ 清单来自**上一步结束时**的投影：第 3 步里已经划掉的那一项不再出现
     const now3 = stateLayer(step3);
@@ -3434,17 +3103,48 @@ describe('可见性单向承诺与固定模板', () => {
   });
 });
 
-test('DeepSeek 余额事实只进此刻层，并在关闭/未取到时整行消失', () => {
-  const withBalance = renderOnce({
-    balance: {
-      isAvailable: true,
-      balances: [{ currency: 'CNY', total: '12.34', granted: '2.00', toppedUp: '10.34' }],
-      fetchedAtMs: Date.parse(NOW_A),
-    },
+test('工具续步保留当前地址和活跃任务，清单或答复状态变化时才重发详细内容', () => {
+  const contact: ContactFacts = {
+    ...CONTACT_A,
+    wakeChannel: { channel: 'qq-official', chatType: 'c2c', chatId: 'CURRENT' },
+    wakeMessage: null,
+    spokeTimes: new Map([['qq:c2c:U2', [Date.parse(NOW_A) - 60_000]]]),
+  };
+  const taskCard = { title: '看构建日志', turn: 4, step: 1, todoOpen: ['看构建日志', '跑回归'] };
+  const asks = [{ question: '是否批准归档？', turn: 3, askedAt: NOW_A, expiredAt: null }];
+  const affectLine = '情绪：轻微担忧 → 留心异常。';
+  const first = renderOnce({ contact, taskCard, asks, affectLine, now: NOW_A, tools: NOW_LOOKUP_TOOLS });
+  const next = (previous: RenderedRequest, options: RenderOverrides = {}) => renderOnce({
+    contact, taskCard: { ...taskCard, step: 2 }, asks, affectLine, tools: NOW_LOOKUP_TOOLS,
+    now: '2020-06-01T09:03:00.000Z', previousNowLayer: previous.nowLayerFull, ...options,
   });
-  assert.match(dumpInput(withBalance), /DeepSeek API 余额：CNY 12\.34（赠金 2\.00 · 充值 10\.34）/u);
-  const without = renderOnce({});
-  assert.equal(dumpInput(without).includes('DeepSeek API 余额：'), false);
+  const second = next(first);
+  assert.match(envLayer(first), /sid qq:c2c:U2/u, '轮首显示其他会话地址');
+  assert.match(envLayer(first), /跑回归/u);
+  const slim = envLayer(second);
+  assert.match(slim, /qq:c2c:CURRENT/u, '当前会话没进清单时仍有回投地址');
+  assert.match(slim, /^当前任务：看构建日志$/mu);
+  assert.doesNotMatch(slim, /qq:c2c:U2|跑回归|是否批准归档|已经过去|已 2 步/u);
+  assert.match(slim, /在等你答复：1 条/u);
+  assert.match(slim, /情绪：留心异常。/u);
+  const noLookup = envLayer(next(first, { tools: [] }));
+  assert.match(noLookup, /sid qq:c2c:U2/u);
+  assert.match(noLookup, /跑回归/u);
+  const changed = next(second, {
+    taskCard: { ...taskCard, step: 3, todoOpen: ['看构建日志', '重试安装'] },
+    asks: [{ ...asks[0]!, expiredAt: NOW_A }],
+  });
+  assert.match(envLayer(changed), /重试安装/u);
+  assert.match(envLayer(changed), /是否批准归档.*超时/u);
+  const cleared = next(changed, { taskCard: { ...taskCard, step: 4, todoOpen: [] }, asks: [] });
+  assert.match(envLayer(cleared), /^未完成计划：已清空。/mu);
+  assert.match(envLayer(cleared), /^在等你答复：暂无待答复。/mu);
+});
+
+test('此刻层省略已移除的字段，仍显示 STATE 预算提醒', () => {
+  const layer = envLayer(renderOnce({ stateBytes: 16_384, stateBudgetBytes: 8192 }));
+  assert.doesNotMatch(layer, /^(?:本机|用度|DeepSeek API 余额|维护窗口)：|^\[自主时段\]/mu);
+  assert.match(layer, /^预算提醒：/mu);
 });
 
 test('情绪/亲密规范在 SELF_BRIEF，动态行只进此刻层而不改系统前缀', () => {
@@ -3461,3 +3161,18 @@ test('情绪/亲密规范在 SELF_BRIEF，动态行只进此刻层而不改系�
     && typeof item.content === 'string' && item.content.includes('亲密：平稳')));
 });
 
+test('notice/visible：余额不足的紧急通知回显进下一轮上下文（不改 instructions）', () => {
+  const off = renderOnce({});
+  const visible = renderOnce({
+    events: [{
+      seq: 1, ts: '2020-06-01T01:00:00.000Z', type: 'notice/visible', visibility: 'model',
+      data: {
+        category: 'budget-exhausted', ok: true, targetSids: ['qq:c2c:OWNER'],
+        text: '模型余额不足，已通知主人（1 个会话）：预算耗尽（任务 token）',
+      },
+    } as unknown as AppEvent],
+  });
+  assert.equal(visible.instructions, off.instructions, '系统通知只进历史，不改冻结前缀');
+  assert.ok(visible.input.some((item) => item.type === 'message' && item.role === 'developer'
+    && typeof item.content === 'string' && item.content.includes('[系统通知] 模型余额不足，已通知主人')));
+});

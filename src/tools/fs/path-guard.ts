@@ -85,7 +85,7 @@ export { comparisonKey, isInside } from '../boundary.ts';
  * 这是"人读一眼就能核对"的东西，宁可列出来、代码评审时看得见。
  */
 export interface PathAlias {
-  /** 相对路径的首段（大小写不敏感），如 `'MEMORIES'` */
+  /** 具名路径前缀（大小写不敏感），如 'MEMORIES' 或 '.agents/skills'。 */
   prefix: string;
   /** 别名根的绝对路径，如 `<dataDir>/workspace/MEMORIES` */
   root: string;
@@ -101,8 +101,12 @@ export interface PathAlias {
    * 并重新确认之后，模型照旧读到旧正文（读到的是下一版安装包的内容）。所以"数据目录里有
    * 这一份"就压过"工作根里有这一份"；数据目录里没有时才退回主根（老安装/开发目录里
    * data 被清过的那种现场，读得到总比读不到强）。
+   *
+   *   · `'always'` —— 无条件用别名根（`data/`、`workspace/` 这两个**根名**用它）：
+   *     数据目录搬到安装目录外之后，模型写 `data/browser/...`、`workspace/CHECK.md`
+   *     指的就是这两个根，不能因为主根下碰巧还有一个同名目录就落回工作根。
    */
-  mode?: 'primary-first' | 'alias-first';
+  mode?: 'primary-first' | 'alias-first' | 'always';
 }
 
 /** 相对路径的首段（`MEMORIES/facts.md` → `MEMORIES`）；没有分隔符时就是整串 */
@@ -110,13 +114,6 @@ export function firstSegmentOf(input: string): string {
   const normalized = input.replaceAll('\\', '/');
   const end = normalized.indexOf('/');
   return end === -1 ? normalized : normalized.slice(0, end);
-}
-
-/** 首段之后的剩余部分（`MEMORIES/facts.md` → `facts.md`）；只有首段时返回 '' */
-function restAfterFirstSegment(input: string): string {
-  const normalized = input.replaceAll('\\', '/');
-  const end = normalized.indexOf('/');
-  return end === -1 ? '' : normalized.slice(end + 1);
 }
 
 /**
@@ -140,11 +137,17 @@ export function expandAliases(
   if (typeof input !== 'string' || input === '' || isAbsolute(input)) return input;
   const head = firstSegmentOf(input);
   if (head === '' || head === '.' || head === '..') return input;
-  const lowered = head.toLowerCase();
-  const alias = aliases.find((candidate) => candidate.prefix.toLowerCase() === lowered);
+  const normalized = input.replaceAll('\\', '/');
+  const lowered = normalized.toLowerCase();
+  const alias = aliases.find((candidate) => {
+    const prefix = candidate.prefix.toLowerCase();
+    return lowered === prefix || lowered.startsWith(`${prefix}/`);
+  });
   if (alias === undefined) return input;
-  const rest = restAfterFirstSegment(input);
+  const rest = normalized.slice(alias.prefix.length).replace(/^\//u, '');
   const aliased = rest === '' ? alias.root : resolve(alias.root, rest);
+  // `always`：根名（`data/`、`workspace/`）没有"主根碰巧也有"这一说，直接按别名根落。
+  if (alias.mode === 'always') return aliased;
   // `alias-first`：别名根里真有这一份 ⇒ 用它，主根里有没有都不看（理由见 PathAlias 的注释）
   if (alias.mode === 'alias-first') return existsSync(aliased) ? aliased : input;
   if (existsSync(resolve(primaryRoot, input))) return input;
@@ -414,4 +417,14 @@ export async function resolveInsideRoot(
 /** 目标是否落在给定的多个允许根之内（blob 目录等第二白名单用） */
 export function insideAny(roots: readonly string[], p: string): boolean {
   return roots.some((root) => isInside(root, p));
+}
+
+/** Match an already resolved target against configured paths, including their filesystem aliases. */
+export async function insideAnyResolved(roots: readonly string[], path: string): Promise<boolean> {
+  if (insideAny(roots, path)) return true;
+  const canonical = await Promise.all(roots.map(async (root) => {
+    const { base, rest } = await deepestExisting(root);
+    return join(base, ...rest);
+  }));
+  return insideAny(canonical, path);
 }

@@ -1,6 +1,6 @@
 import { prepareAffectStep } from '../affect/adapter.ts';
 import { chooseCandidates,shouldAppraise } from '../affect/triage.ts';
-import { evaluateCandidate } from '../affect/evaluator.ts';
+import { evaluateCandidate, type AffectEvaluation } from '../affect/evaluator.ts';
 import { hasAppraised } from '../affect/engine.ts';
 import type { StickerRuntime } from '../stickers/runtime.ts';
 import { replyUrlForWake } from '../tools/admin.ts';
@@ -41,8 +41,7 @@ import { replyUrlForWake } from '../tools/admin.ts';
  * 并写 `snapshot/checkpoint` 事件；恢复时 runtime/recover.ts 从最近快照起算（M5-9）。
  */
 
-import { existsSync, readFileSync, readdirSync, statfsSync, unlinkSync, openSync, readSync, closeSync, statSync } from 'node:fs';
-import { arch, platform as osPlatform, release as osRelease } from 'node:os';
+import { existsSync, readFileSync, readdirSync, unlinkSync, openSync, readSync, closeSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { getHeapStatistics } from 'node:v8';
 
@@ -62,9 +61,9 @@ import {
 } from '../channel/injection.ts';
 import { TopicSummarizer, isUnattendedGroup } from '../channel/topic.ts';
 import type { WakeEmission } from '../wake/sources.js';
+import { settleMessageBurst, userInputSession } from '../channel/user-input.ts';
 import type { EventLog } from '../log/event-log.js';
 import type { DsClient } from '../model/ds-client.js';
-import type { DeepSeekBalanceService } from '../model/deepseek-balance.ts';
 import type { ToolRegistry } from '../tools/registry.js';
 import {
   DEFAULT_ASK_HUMAN_TIMEOUT_MIN,
@@ -78,7 +77,7 @@ import { readEventTypes } from '../state/event-snapshot.ts';
 import { applyOne, finalizePressure, wakeSourceOf } from '../state/fold.ts';
 import { saveProjectionCache } from '../state/projection-cache.ts';
 import { writeSnapshot } from '../state/snapshot.ts';
-import { runTurn, isHeartbeatTurn, compactionCoveredUpToSeq, handoffOptionsOf, mentionNoticeOf, contactWithWakeStamp, STEP_PREWARM_TIMEOUT_MS, type AgentLoopBudget, type AgentLoopDeps, type CompactionWarning, type TurnTiming } from './agent-loop.ts';
+import { runTurn, isHeartbeatTurn, compactionCoveredUpToSeq, handoffOptionsOf, mentionNoticeOf, contactWithWakeStamp, priceTierOf, STEP_PREWARM_TIMEOUT_MS, type AgentLoopBudget, type AgentLoopDeps, type CompactionWarning, type TurnTiming } from './agent-loop.ts';
 // 回投能力的唯一判据在 tools/admin（speak 第三路用它）：这里读同一个函数，
 // 免得「提示词告诉她能发」与「实际能不能发」变成两套口径。
 import {
@@ -101,7 +100,7 @@ import { gifMatrixPath, isGifFile } from '../channel/gif-matrix.ts';
 import { deliveredToSid, replyableWakeChannel, type ChannelSessionRow } from '../tools/admin.ts';
 // 频次窗口那一个数：会话清单用它数条数（渲染层），这里用它剪掉窗口外的素材（内存）——同一个常量
 import { SESSION_FREQ_WINDOW_MS, type ContactFacts } from '../model/self-brief.ts';
-import type { MachineFacts, MaintenanceWindowNote, RenderChannelContext, RenderImageRef, TurnBlockFacts, UsageFacts } from '../model/render.ts';
+import type { MaintenanceWindowNote, RenderChannelContext, RenderImageRef, TurnBlockFacts } from '../model/render.ts';
 import {
   compactionSoonNote,
   compactionWarningRowsOf,
@@ -130,14 +129,16 @@ import {
   ASK_HUMAN_BLOCKED_BY, DEFAULT_HUMAN_TIMEOUT_MS, PlanMode,
   humanTimeoutElapsed, scanSuspension, type Suspension,
 } from './plan-mode.ts';
-import { relationshipForWake } from '../persona/relationship.ts';
-import type { RelationshipNote } from '../persona/relationship.ts';
+import { externalKeyOf, type ExternalConversations } from '../channel/external-conversations.ts';
 import { BudgetGuard, DEFAULT_STALL_MS, stallOf, type StallInfo } from './budget-guard.ts';
 import { createNotifier, fingerprintOf, type AlertNotifier } from '../alert/notifier.ts';
 import {
   backfillCandidates, backfillResolvedAlarms, pausedLayers, raisedLayers, unresolvedCategories,
 } from '../alert/startup.ts';
-import { Heartbeat, HeartbeatSource, type HeartbeatFiring } from '../wake/heartbeat.ts';
+import {
+  HEARTBEAT_NIGHT_END_HOUR, HEARTBEAT_NIGHT_MULTIPLIER, HEARTBEAT_NIGHT_START_HOUR,
+  Heartbeat, HeartbeatSource, type HeartbeatFiring,
+} from '../wake/heartbeat.ts';
 import { holdsGroupBatch } from './group-batch.ts';
 import type { SkillManager } from '../skill/skills.js';
 // `skill/index` 的**唯一写入实现**：循环（三条判据成立时）与人工归集（`irmia skill reindex`）
@@ -145,7 +146,7 @@ import type { SkillManager } from '../skill/skills.js';
 import { writeSkillIndexSnapshot } from '../skill/index-snapshot.ts';
 import type { HookRunner } from '../hook/hooks.js';
 import type { TimerStore } from '../wake/timer-store.js';
-import { trustOfBatch, isOwnerLabel, ownerIdsFrom, type TurnTrust } from './trust.ts';
+import { trustOfBatch, trustOfWake, strictest, isOwnerLabel, ownerIdsFrom, type TurnTrust } from './trust.ts';
 import { createAuthzGate, type Scenario } from './authz.ts';
 import { GroupMemberBook } from '../channel/group-members.ts';
 // 「我自己是谁」的判据实现（**全仓唯一一处**）：群成员登记那一档与宿主的落库口共用它
@@ -168,13 +169,14 @@ import {
   MCP_INDEX_DESC_CLAUSE_VERSION, mcpIndexView, probeOnPath, type AssetFactSource,
 } from '../persona/assets.ts';
 import {
-  buildMemoryIndex, emptyMemoryIndex, ensureMemoryIndex, applyIndexBudget, memoryIndexNeighbors,
+  buildMemoryIndex, emptyMemoryIndex, ensureMemoryIndex, applyIndexBudget,
   type MemoryIndex, type MemoryIndexEntry,
 } from '../persona/memory-injection.ts';
 import { formatScore } from '../persona/bm25.ts';
+import { memoryView, pinMemoryTurn } from '../persona/memory-references.ts';
 import {
   MEMORY_QUERY_INPUT_COUNT, MEMORY_RECOMMEND_TOP_N, buildMemoryQuery, renderMemoryRecommendation,
-  selectMemoryRecommendation,
+  selectAutomaticMemoryRecommendation, selectMemoryRecommendation,
   type MemoryIndexNeighbors, type MemoryQueryFingerprint, type MemoryQueryInput,
   type MemoryRecommendation, type MemoryRecommendationItem,
 } from '../persona/memory-select.ts';
@@ -188,12 +190,15 @@ import {
   TOPUP_FILE_PREFIX, TOPUP_WATCH_DIR_NAME, type TopUpTotals,
 } from './topup.ts';
 import {
-  COMPACT_EMPTY_RECEIPT, COMPACT_RECEIPT, HANDOFF_EMPTY_RECEIPT, HANDOFF_RECEIPT,
+  COMPACT_EMPTY_RECEIPT, COMPACT_HANDOFF_RECEIPT, COMPACT_RECEIPT,
   STOP_IDLE_RECEIPT, STOP_RECEIPT,
   isFrameworkCommandEvent, isSlashCommandEvent, isStopCommandText, parseSlashCommand,
   unknownCommandReply, type SlashCommand,
 } from './slash-commands.ts';
 import { mechanicalSummaryText, renderHandoffNote } from '../persona/handoff-note.ts';
+import {
+  RelationshipBookStore, formatGroupInjection, formatPrivateInjection, identityOf,
+} from '../persona/relationship-book.ts';
 import { sha256Hex } from '../persona/versions.ts';
 import { formatTempSweepLine, tempSweptPayload, type TempSweepReport } from '../util/temp-sweep.ts';
 import type { TaskLoopRuntimeDeps } from '../tools/catalog.js';
@@ -260,7 +265,7 @@ const BATCH_LIMIT = 8;
  * 「分区七：系统」那张卡）：人拿着告警去设置里找，标签差一个字就等于没说。
  *
  * `scope` 是这一档"数的是什么"的口径。token 那两档用的是仓库里既有的那句话
- * （与界面字段说明、`BUDGET_METRIC_NOTE`、此刻层 `用度：` 那一行同一个口径）：数的是
+ * （与界面字段说明、`BUDGET_METRIC_NOTE`同一个口径）：数的是
  * **真花钱的那部分**——输入里没命中缓存的 + 输出；缓存命中的那一大截**不算**
  *（2026-10-05 用户换的口径，逐字原话与唯一定义在 `state/fold.ts` 的 `budgetTokensOf`）。
  * 措辞刻意用大白话**不写术语**：这句话是撞刹车时给人看的，人要知道的是"这数是不是我花的钱"，
@@ -979,6 +984,51 @@ async function forEachBounded<T>(
  * 真不够时**少于是多少条就多少条**（聚合那侧本来就允许不足 5 条），绝不为此把整份日志翻掉。
  */
 const RECENT_USER_INPUT_SCAN = 2000;
+const MEMORY_FOLLOWUP_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+function memoryQueryMessage(event: AppEvent): { scope: string; text: string } | null {
+  if (event.type === 'wake/channel') {
+    const { channel, chatType, chatId, text } = event.data;
+    return { scope: chatId ? sidOf(channel, chatType, chatId) : `wake:${event.seq}`, text: (text ?? '').trim() };
+  }
+  if (event.type === 'wake/manual' && event.data.via === undefined) {
+    return { scope: `gui:${event.data.person ?? ''}`, text: (event.data.note ?? '').trim() };
+  }
+  if (event.type === 'wake/webhook') {
+    return { scope: `wake:${event.seq}`, text: (event.data.message ?? event.data.body ?? '').trim() };
+  }
+  return null;
+}
+
+/** Only a referential follow-up borrows earlier messages from the same conversation. */
+export function collectMemoryQueryInputs(
+  wakes: readonly AppEvent[], lastSeq: number, readEvent: (seq: number) => AppEvent | null,
+): MemoryQueryInput[] {
+  const messages = wakes.flatMap(event => {
+    const message = memoryQueryMessage(event);
+    return message === null ? [] : [{ event, ...message }];
+  }).sort((a, b) => b.event.seq - a.event.seq);
+  const anchor = messages[0];
+  if (anchor === undefined) return [];
+  const current = messages.filter(message => message.scope === anchor.scope && message.text !== '')
+    .slice(0, MEMORY_QUERY_INPUT_COUNT);
+  if (current.length === 0) return [];
+  const inputs = current.map(({ event, text }) => ({ seq: event.seq, text }));
+  const newest = current[0]!;
+  const followup = /^(?:那个|那件|那条|那份|上次|之前|刚才|这个|这件|这条|它|后来|然后呢|还有呢|继续|what about\b|and then\b|that\b|it\b)/iu;
+  if (current.length !== 1 || newest.text.length > 80 || !followup.test(newest.text)) return inputs.reverse();
+
+  const since = Date.parse(newest.event.ts) - MEMORY_FOLLOWUP_MAX_AGE_MS;
+  const from = Math.max(1, newest.event.seq - RECENT_USER_INPUT_SCAN);
+  for (let seq = Math.min(lastSeq, newest.event.seq - 1); seq >= from && inputs.length < 3; seq -= 1) {
+    const event = readEvent(seq);
+    if (!event) continue;
+    if (Date.parse(event.ts) < since) break;
+    const previous = memoryQueryMessage(event);
+    if (previous?.scope === anchor.scope && previous.text !== '') inputs.push({ seq, text: previous.text });
+  }
+  return inputs.reverse();
+}
 
 /**
  * **可见历史**的读取上限（字符；阶段二 ③，2026-10-19）。
@@ -1076,7 +1126,7 @@ export function recallRecommendation(
   /** **整段可见历史**（③ 的判据）：宿主一轮取一次递进来；缺省 = 退化成"最近几次输入" */
   visibleText = '',
 ): MemoryRecommendation {
-  const query = buildMemoryQuery(inputs);
+  const query = buildMemoryQuery(inputs, true);
   /**
    * **一份词典、两个视图**（第三轮）+ **反向索引**（第四轮）：
    *   · 指针层用**全词典**（凡被命名过就摆进目录）；
@@ -1468,25 +1518,6 @@ export function userSpokeEventTextOf(type: string, data: unknown): string | null
 
 // ──────────────────────────────── 对外类型 ────────────────────────────────
 
-/** 平台显示名：她自己就跑在这上面，给一个读得懂的名字比给 `win32` 强 */
-const PLATFORM_LABELS: Record<string, string> = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' };
-
-/**
- * 读一个路径所在卷的剩余空间。**任何失败都返回 null**（卷没挂上、路径不存在、权限不够）：
- * 此刻层据此写"未知"，而不是替她判断"磁盘没事"——那是两件完全不同的事。
- */
-function readDiskFacts(path: string): { path: string; freeBytes: number; totalBytes: number } | null {
-  try {
-    const fs = statfsSync(path);
-    const freeBytes = fs.bsize * fs.bavail;
-    const totalBytes = fs.bsize * fs.blocks;
-    if (!Number.isFinite(freeBytes) || !Number.isFinite(totalBytes) || totalBytes <= 0 || freeBytes < 0) return null;
-    return { path, freeBytes, totalBytes };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 一次 `/stop` 的结局（回给消息入口那一层用）。
  *
@@ -1506,13 +1537,13 @@ export interface StopOutcome {
 }
 
 export interface RealLoopDeps {  log: EventLog;
+  externalConversations?: ExternalConversations;
   dataDir: string;
   projection: Projection;
   now: () => Date;
   timezone: string;
   ds: DsClient;
   /** DeepSeek 余额服务；非 DeepSeek 端点不构造，此刻层不出现余额行。 */
-  balance?: DeepSeekBalanceService | null;
   registry: ToolRegistry;
   persona: PersonaAssets;
   config: AppConfig;
@@ -1987,17 +2018,7 @@ export class RealLoop {
   private warningState = compactionWarningStateOf([]);
   private organizeTrace = selfOrganizeTraceOf([]);
 
-  /**
-   * **本轮的维护窗口信号**（2026-10-11）：轮首算一次，deps 那一格整轮原样转手。
-   *
-   * 为什么必须在轮首算、且**一轮只算一次**：
-   *   · 此刻层那条 `维护窗口：` 是**逐 step 发**的（与 v32 的 STATE 提醒同一层）——它若每个 step
-   *     现算，同一轮里就会随时刻/空拍数抖动，前缀从那一行起每一步都失配；
-   *   · 判据要的四样材料里有两样是"读日志"（上一条 `compaction/decision` 的 historyTokens 与
-   *     上一次窗口的时刻），逐 step 读一遍是白花。
-   *
-   * 它是**纯观测 + 一句提示**：不改任何判据、不动任何文档（用户的红线："框架只给信号"）。
-   */
+  /** 轮首判定一次，供本轮的 compaction/decision 留痕。 */
   private maintenanceWindowNow: MaintenanceWindowNote | null = null;
 
   /**
@@ -2057,6 +2078,15 @@ export class RealLoop {
    * `ConfigWatcher` 的重载是串行的（互斥锁 + 去抖），不会有第二条覆盖第一条。
    */
   private pendingConfigReload: ConfigReloadOutcome | null = null;
+
+  /**
+   * 她通过统一命令触发的上下文边界操作（compact/reset）。
+   * 不能在 tool step 中间直接改写当前请求的 coveredUpToSeq；先入队，等这一轮结束、
+   * 下一拍空闲时由 {@link drainAgentBoundaryCommands} 在安全边界执行。
+   */
+  private agentBoundaryQueue: Array<
+    { kind: 'compact'; handoff?: string; reason?: string } | { kind: 'reset'; reason?: string }
+  > = [];
 
   /**
    * 这一刻的**遮蔽点**（`compaction/summary` 的 `coveredUpToSeq`，取最大者；没有就是 0）。
@@ -2198,8 +2228,12 @@ export class RealLoop {
   /** sid → 上次跑话题概括的时刻（毫秒）：节流用，防止连着几拍重复花 light */
   private topicAt = new Map<string, number>();
 
+  /** 文件化关系本（2026-12-15）：注入、自动建绑、跨群提醒的唯一来源。 */
+  private readonly relationshipBooks: RelationshipBookStore;
+
   constructor(deps: RealLoopDeps) {
     this.deps = deps;
+    this.relationshipBooks = new RelationshipBookStore(deps.dataDir);
     this.write = deps.out ?? ((line) => console.log(line));
     this.pollMs = deps.pollMs ?? 1000;
     this.stallMs = deps.stallMs ?? DEFAULT_STALL_MS;
@@ -2284,7 +2318,8 @@ export class RealLoop {
       + `（命中概率随安静上升，均值约 ${Math.round(dist.meanMs / 60_000)} 分钟`
       + `${dist.targetMeanMs === null
         ? ''
-        : `；目标均值 ${Math.round(dist.targetMeanMs / 60_000)} 分钟 ⇒ 解出 α = ${dist.alpha.toFixed(4)}`}）`,
+        : `；目标均值 ${Math.round(dist.targetMeanMs / 60_000)} 分钟 ⇒ 解出 α = ${dist.alpha.toFixed(4)}`}`
+      + `；凌晨 ${HEARTBEAT_NIGHT_START_HOUR}:00–${HEARTBEAT_NIGHT_END_HOUR}:00 间隔 ×${HEARTBEAT_NIGHT_MULTIPLIER}）`,
     );
     void this.tick();
   }
@@ -2304,7 +2339,8 @@ export class RealLoop {
 
   /** 已知会话（会话簿）：`list_sessions` 与 `speak`/`report` 的 `to` 都读它 */
   sessions(): readonly KnownSession[] {
-    return this.sessionBook;
+    const store = this.deps.externalConversations;
+    return store === undefined ? this.sessionBook : this.sessionBook.filter(entry => !store.policy(externalKeyOf(entry)).blocked);
   }
 
   /**
@@ -2320,7 +2356,7 @@ export class RealLoop {
    * 空话题**缺席**（不是空串）：`?? ''` 之后判一次，免得给出去一个空占位。
    */
   sessionRows(): readonly ChannelSessionRow[] {
-    return this.sessionBook.map((entry) => {
+    return this.sessions().map((entry) => {
       const topic = this.channelTopicOf(entry.sid) ?? '';
       const label = this.resolveChannelName(entry.sid);
       return {
@@ -2385,6 +2421,12 @@ export class RealLoop {
       this.handleStopCommandOwn(stop);
       return;
     }
+    // 平台重投应在落库前去重。仅在 fold 中挡住 pending 会留下第二条 model 可见消息，
+    // 仍可能诱发模型重复回应；复用持久投影的有界键窗口，不额外维护一份去重状态。
+    if (emission.type === 'wake/channel') {
+      const key = (emission.data as { dedupeKey?: unknown }).dedupeKey;
+      if (typeof key === 'string' && key !== '' && this.deps.projection.dedupeKeys.includes(key)) return;
+    }
     // seq 在这里先取（原来是 `appendSync` 里取的）：`msgSeq` 的兜底要用它，
     // 而"分配即消耗"的 seq 只能取一次——所以先取、再把同一个数交给写入口。
     const seq = this.deps.log.nextSeq();
@@ -2435,6 +2477,8 @@ export class RealLoop {
     const person = typeof data['person'] === 'string' ? data['person'] : '';
     const text = typeof data['text'] === 'string' ? data['text'] : '';
     if (!isStopCommandText('wake/channel', text)) return null;
+    const binding = this.deps.externalConversations?.binding(externalKeyOf({ channel, chatType: 'c2c', chatId })) ?? null;
+    if (binding !== null) return binding.personId && binding.role === 'owner' ? { where: channel, text: text.trim() } : null;
     const contacts = this.deps.config.persona.contacts;
     const label = contacts[normalizeSid(sidOf(channel, 'c2c', chatId))];
     const declared = label !== undefined && isOwnerLabel(label, this.deps.config.persona.owner);
@@ -2750,6 +2794,103 @@ export class RealLoop {
     saveProjectionCache(this.deps.dataDir, p, p.lastSeq);
   }
 
+  /** 她的 `command compact`：排队到本轮结束后的安全边界执行，不在 tool step 中间改上下文。 */
+  enqueueAgentCompact(input: { handoff?: string; reason?: string }): void {
+    this.agentBoundaryQueue.push({ kind: 'compact', ...(input.handoff === undefined ? {} : { handoff: input.handoff }), ...(input.reason === undefined ? {} : { reason: input.reason }) });
+  }
+
+  /** 她的 `command reset`：同上，等安全边界再写遮蔽摘要。 */
+  enqueueAgentReset(input: { reason?: string }): void {
+    this.agentBoundaryQueue.push({ kind: 'reset', ...(input.reason === undefined ? {} : { reason: input.reason }) });
+  }
+
+  /**
+   * 她的 `command dream`：排一条与界面 /dream 同形的 wake/manual（via='dream' 的框架指令）。
+   * 用普通 turn 走，所以她真的会醒、会读素材、会写日记——不是纯后台静默。
+   * 幂等键带 5 秒时间片（连点两下算一条，与界面 /dream 一致）。
+   */
+  enqueueAgentDream(): { seq: number; queued: boolean } {
+    const note = [
+      '该做梦了（她主动触发的）。',
+      '把今天过一遍：今天的事写进 `MEMORIES/episodes/<今天>.md`（没有就现在补写；按日期一文件），',
+      '再写一篇 `diary/<今天>.md`（第一人称，别写成报告），',
+      '顺手把值得长期记住的、或者已经过期的，按你自己的判断处理。',
+      '做完想跟用户说一句就说——这条与平时说话一样，用 speak 才发得出去。',
+    ].join('');
+    const stamp = Math.floor(this.deps.now().getTime() / 5000);
+    const event = this.appendSync('wake/manual', {
+      note,
+      via: 'dream',
+      person: this.deps.config.persona.owner,
+      dedupeKey: sha256Hex(`agent-dream:${stamp}:${note}`),
+    }, 'model');
+    const queued = this.deps.projection.pending.some((item) => item.wakeSeq === event.seq);
+    return { seq: event.seq, queued };
+  }
+
+  /**
+   * 新实例启动时（main 读到 `data/agent-restart.json` 后调用）：她主动 /restart 成功后，
+   * 写一条 `via:'restart'` 的真唤醒，让她知道重启已发生、接着做没做完的活。
+   */
+  enqueueAgentRestartWake(reason = ''): void {
+    const why = reason.trim();
+    const note = [
+      '【框架通报 · 进程重启】你通过 /restart 主动重启了实例，重启已完成（现在这是在重启之后的新进程）。',
+      why === '' ? '- 你当时没有写重启原因。' : `- 你写的原因：${why}`,
+      '- 重启前正在进行的回复/工具调用被中断：先看看刚才做到哪一步，把没做完的活接着做。',
+      '- 重启不影响你的记忆与日志：盘上的记忆、STATE、事件日志都还在，一个字都没少。',
+    ].join('\n');
+    this.appendSync('wake/manual', {
+      note,
+      via: 'restart',
+      dedupeKey: sha256Hex(`agent-restart:${this.deps.now().getTime()}:${why}`),
+    }, 'model');
+  }
+
+  /**
+   * 在安全边界（本轮结束、无并发 turn）执行她排队的 compact/reset。
+   * compact 复用 planSlashCompaction（同一份遮蔽点/机检），reset 沿用人工 reset 的
+   * internal 摘要形状；两者都不遮蔽 pending 里尚未处理的输入（slashCoverFloor）。
+   */
+  private async drainAgentBoundaryCommands(): Promise<void> {
+    if (this.agentBoundaryQueue.length === 0) return;
+    const queued = this.agentBoundaryQueue.splice(0);
+    for (const item of queued) {
+      const why = typeof item.reason === 'string' ? item.reason.trim() : '';
+      if (item.kind === 'compact') {
+        const plan = await this.planSlashCompaction(item.handoff);
+        if (plan !== null) {
+          this.appendSync('compaction/summary', { ...plan, ...(why === '' ? {} : { reason: why }) }, 'model');
+          this.deps.log.flush();
+          this.write(`[指令] 她主动 compact（交接${item.handoff === undefined ? '默认' : '自定义'}${why === '' ? '' : `；原因：${why}`}）→ 遮蔽至 seq ${plan.coveredUpToSeq}`);
+        } else {
+          this.write('[指令] 她主动 compact：没有可压缩的历史，未写空摘要');
+        }
+        continue;
+      }
+      const events: AppEvent[] = [];
+      for await (const event of this.deps.log.readAll()) {
+        if (contextEventFilter(event)) events.push(event);
+      }
+      const covered = compactionCoveredUpToSeq(events, null, this.slashCoverFloor());
+      let previous = 0;
+      for (const event of events) {
+        if (event.type === 'compaction/summary' && event.data.coveredUpToSeq > previous) previous = event.data.coveredUpToSeq;
+      }
+      if (covered <= previous) {
+        this.write('[指令] 她主动 reset：没有新的可遮蔽历史，未写空摘要');
+        continue;
+      }
+      this.appendSync('compaction/summary', {
+        coveredUpToSeq: covered,
+        summary: '（她主动清空了上下文；此前往来不再进入上下文，原文仍在事件日志里。）',
+        ...(why === '' ? {} : { reason: why }),
+      }, 'internal');
+      this.deps.log.flush();
+      this.write(`[指令] 她主动 reset${why === '' ? '' : `（原因：${why}）`} → 遮蔽至 seq ${covered}`);
+    }
+  }
+
   /**
    * 跑一拍。定时器回调与测试/宿主的手工驱动走的是同一份逻辑（不查 running），顺序不可调换：
    * 跨天记账 → 拾取加注 → 健康检查（含失败暂停置位）→ 快照判定 → 唤醒门 → 处理输入。
@@ -2843,13 +2984,17 @@ export class RealLoop {
     //    "这一拍跳过了认领、输入还在队列里"这种漏接。）
     if (this.busy) return;
     this.busy = true;
+    const admissionSignal = this.stopController.signal;
     try {
       // 快照判定放在输入处理之前：空转拍也能落每日快照
       await this.maybeSnapshot();
       // 人审挂起（design §4.21）：答复到位就把挂起时认领的输入送回队列（本拍就能接着跑），
       // 超过时限则按预算耗尽同等语义进入可恢复暂停。
       await this.settleHumanSuspension();
+      // 上一拍她通过 command 排队的 compact/reset：只在没有 turn 在跑的这一刻执行。
+      await this.drainAgentBoundaryCommands();
       const p = this.deps.projection;
+      this.discardBlockedInputs();
       if (p.pending.length === 0) return;
       // ── 人打的指令（B1 第二步：`/compact` 与 `/handoff`）──
       // 放在攒批门与唤醒门**之前**：指令是框架自己就能办的事（收紧她的上下文 / 写一份交接笔记），
@@ -2861,13 +3006,42 @@ export class RealLoop {
       if (p.pending.length === 0) return;
       // 群消息攒批（design §4.24）：单聊每句都看，群聊攒够窗口再一起看
       if (this.holdsGroupBatch(p)) return;
+      const firstInput = this.deps.log.get(p.pending[0]!.wakeSeq);
+      const inputSession = firstInput === null ? null : userInputSession(firstInput);
+      const collectingSignal = admissionSignal;
+      await settleMessageBurst({
+        settings: { quietMs: this.deps.config.wake.messageDebounceMs, maxWaitMs: this.deps.config.wake.messageDebounceMaxMs },
+        signal: collectingSignal,
+        latest: () => {
+          if (inputSession === null) return null;
+          for (let i = p.pending.length - 1; i >= 0; i -= 1) {
+            const event = this.deps.log.get(p.pending[i]!.wakeSeq);
+            if (event !== null && userInputSession(event) === inputSession) return event;
+          }
+          return null;
+        },
+      });
+      // /stop 走同步入口，等待期间会清空 pending；不能拿等待前的批次继续运行。
+      // /stop 会同时换上新的 controller；必须检查本次收集持有的旧信号。
+      if (collectingSignal.aborted) { this.stoppedByOwner = false; return; }
+      this.discardBlockedInputs();
+      if (p.pending.length === 0) return;
       if (!(await this.admitWake())) return;
+      if (admissionSignal.aborted) return;
       // 空拍第二拍 ⇒ 提醒一次"可以进行自我整理"（2026-10-20 用户裁决）。
       // **必须落在下面取 `batch` 之前**：这样那条 note 与这一拍的心跳被**同一轮**认领，
       // 不额外多花一次请求（理由见 `remindSelfOrganizeIfDue` 的方法头）。
       this.remindSelfOrganizeIfDue();
 
-      const batch = p.pending.slice(0, BATCH_LIMIT);
+      // 用户消息开轮时只绑定同一会话。框架唤醒开轮保留原有混批语义（包括心跳+用户的记忆注入）。
+      const batch: PendingInput[] = inputSession === null ? p.pending.slice(0, BATCH_LIMIT) : [];
+      if (inputSession !== null) {
+        for (const item of p.pending) {
+          const event = this.deps.log.get(item.wakeSeq);
+          if (event !== null && userInputSession(event) === inputSession) batch.push(item);
+          if (batch.length >= BATCH_LIMIT) break;
+        }
+      }
       // 本批开跑前的位置：挂起因时用它把「刚刚落库的 turn/start」读回来（编号不靠猜）
       const beforeSeq = p.lastSeq;
       // 每日记忆整理：机制动作，不走模型 turn（design §4.17）
@@ -2904,7 +3078,7 @@ export class RealLoop {
       //
       // 本拍已增量同步维护窗口所需的事实。
       this.maintenanceWindowNow = this.maintenanceWindowFor();
-      let reason: TurnEndReason;
+      let reason: TurnEndReason | undefined;
       // 慢拍刻度（BUG-4）：先把上一轮的读数清掉，再量这一轮。**存的是"这一轮"**，
       // 所以 `runtime/slow-tick` 里那几格永远对得上它自己那一段（见 lastTurnTiming 的注释）。
       this.lastTurnTiming = null;
@@ -2912,9 +3086,10 @@ export class RealLoop {
       const turnStartedAt = Date.now();
       const turnStartCursor = this.deps.log.latestSeq();
       try {
+        if (admissionSignal.aborted) return;
         reason = await runTurn(this.agentDeps(wakeEvents), wakeEvents);
       } finally {
-        if (this.deps.stickerRuntime !== undefined) {
+        if (reason?.kind !== 'deferred' && reason?.kind !== 'aborted' && this.deps.stickerRuntime !== undefined) {
           const events = await readEventTypes(this.deps.log, ['turn/start', 'tool/result'], undefined, turnStartCursor + 1);
           let turnStart: Extract<AppEvent, { type: 'turn/start' }> | undefined;
           for (const event of events) {
@@ -2923,16 +3098,22 @@ export class RealLoop {
           if (turnStart !== undefined) {
             const turn = turnStart.data.turn;
             const wake = this.wakeChannelData;
+            const url = wake === null ? null : replyUrlForWake(wake);
+            const session = url === null ? null : normalizeSid(url);
+            const canSend = (): boolean => !admissionSignal.aborted && (session === null || !p.pending.some(({ wakeSeq }) => {
+              const event = this.deps.log.get(wakeSeq);
+              return event !== null && userInputSession(event) === session;
+            }));
             try {
               await this.deps.stickerRuntime.passive({
                 turn,
                 chatType: wake?.chatType ?? 'manual',
                 channel: wake?.channel ?? '',
-                target: wake === null ? null : { url: replyUrlForWake(wake), idempotencyKey: `sticker-passive-${turn}` },
+                target: url === null ? null : { url, idempotencyKey: `sticker-passive-${turn}` },
                 toolFailure: events.some((event) => event.type === 'tool/result'
                   && event.data.turn === turn
                   && ['error', 'timeout', 'denied'].includes(event.data.status)),
-              });
+              }, canSend);
             } catch {
               this.appendSync('sticker/skipped', { reason: 'media-failed' }, 'internal');
             }
@@ -2991,6 +3172,7 @@ export class RealLoop {
         this.write(`[插件] turn 边界应用失败：${error instanceof Error ? error.message : String(error)}`);
       }
       this.busy = false;
+      if (admissionSignal.aborted) this.stoppedByOwner = false;
     }
   }
 
@@ -3235,35 +3417,7 @@ export class RealLoop {
    *
    * 返回"这一拍定下的文本"，便于测试直接断言（生产调用点不需要它）。
    */
-  /**
-   * **本轮那条维护窗口信号**（2026-10-11）——判据在 `render.ts` 的 `maintenanceWindowOf`（纯函数），
-   * 这里只负责把**四样材料**凑齐（时钟、事件、投影、时区都在宿主手上，渲染层一样都拿不到）。
-   *
-   * ## 四样材料，各自为什么从这里取
-   *
-   *   ① **压缩临近**：读**上一条 `compaction/decision`** 的 `historyTokens` / `thresholdTokens`
-   *      （`lastCompactionReading`）——它与压缩判定**同源**（同一个 `estimateHistoryTokens` 的
-   *      结论），所以"她说 79%、框架说 81%"这种两套数不会出现。
-   *      ⚠ **刻意不在这里现算一遍**（那要把整份事件快照扫一次）：那位用户点名要治的毛病就是
-   *      "反复读已经知道的东西"，而 `historyTokens` 每轮收尾**已经算过一次并落了账**。
-   *      代价是它读数最多旧一轮（那一轮之后新长出来的历史还没计入）——这是**保守**的那一侧：
-   *      只会让窗口晚一拍出现，不会让它提前。
-   *   ② **凌晨**：`localHourOf(deps.now(), timezone)` ——与此刻层 `时刻：` 那一行**同一把尺子**
-   *      （同一个 `Intl` 口径），"现在几点"与"现在是凌晨"不会各说一套。
-   *   ③ **长时间空拍**：`projection.idleTicks`（每命中一拍心跳 +1，任何外部事件到达即归零）。
-   *   ④ **上一次窗口是什么时候**：从增量状态取上次窗口时间，
-   *      不是记在内存里（重启后内存那份就没了，而那道 6 小时的闸恰恰要跨重启成立）。
-   *
-   * ## 它不是每拍都算（一次都不多算）
-   *
-   * 它**一轮只算一次**（在装配 deps 之前那一行），而且那两处日志扫描（`lastCompactionReading` /
-   * `lastMaintenanceWindowAt`）都是**顺着本拍已经读进来的那份快照走一遍**——不额外读盘、不额外
-   * 全量扫（`mcpIndexSync` 每拍已经付过那一次）。与"反复读已经知道的东西"这条毛病正相反：
-   * `historyTokens` 本来就是每轮收尾算过一次的结论，这里只把它**读回来**。
-   *
-   * 失败方向：任何一样材料读不出来（`now` 非法、时区名坏掉）⇒ 少一条窗口，绝不抛错
-   * ——它是提示，不是判据，不该有能力打断一轮。
-   */
+  /** 从增量状态读取压缩读数、空拍和上次窗口，按配置的本地时区判定。 */
   private maintenanceWindowFor(): MaintenanceWindowNote | null {
     try {
       const now = this.deps.now();
@@ -3283,8 +3437,7 @@ export class RealLoop {
         lastWindowAtMs: this.maintenanceAt,
       }, nowMs);
     } catch {
-      // 提示算不出来就**当没有窗口**（不抛）：它与 `usageAlert` / `machineLine` 同一条纪律——
-      // 此刻层宁可少一行，也不许把这一层搞脏。
+      // 缺少判据时只省略内部观测。
       return null;
     }
   }
@@ -3931,7 +4084,7 @@ export class RealLoop {
        * ⚠ 摘除载体**不在这里补**：`dropStopInput` 已经在做（`web/server.ts` 的 `wake` 动作里、
        * 投影折完之后那一句）。这里再摘一次会与它各写一条 `input/claimed`。
        */
-      if (command.kind !== 'compact' && command.kind !== 'handoff' && command.kind !== 'unknown') continue;
+      if (command.kind !== 'compact' && command.kind !== 'unknown') continue;
       await this.runSlashCommand(command, item);
       handled += 1;
     }
@@ -3958,15 +4111,15 @@ export class RealLoop {
     }, 'internal');
 
     // ② 真办事。`unknown` 什么都不做；两条真指令共用**同一条落库路径**（见 planSlashCompaction）
-    const plan = command.kind === 'unknown' ? null : await this.planSlashCompaction();
+    const plan = command.kind === 'unknown' ? null : await this.planSlashCompaction(command.argument);
     const outcome = command.kind === 'unknown' ? 'rejected' : plan === null ? 'empty' : 'compacted';
     // 回执在落账**之前**定下来：它要逐字进 `slash/handled`（日志是唯一真相源，
     // 回执不能只活在告警文件里），同时也要发给用户（见下面③）。
     const receipt = command.kind === 'unknown'
       ? unknownCommandReply(command.name)
       : plan === null
-        ? (command.kind === 'compact' ? COMPACT_EMPTY_RECEIPT : HANDOFF_EMPTY_RECEIPT)
-        : (command.kind === 'compact' ? COMPACT_RECEIPT : HANDOFF_RECEIPT);
+        ? COMPACT_EMPTY_RECEIPT
+        : (command.argument.trim() === '' ? COMPACT_RECEIPT : COMPACT_HANDOFF_RECEIPT);
     const trace = this.appendSync('slash/handled', {
       kind: command.kind,
       name: command.name,
@@ -4017,7 +4170,7 @@ export class RealLoop {
    * 往来遮蔽掉"，区别只在**人按它的理由**：一个是"接下来要干长活，先把上下文收紧"，
    * 一个是"我要关机器了，把交接写下来"。收据文案按这个事实写（见 slash-commands.ts）。
    */
-  private async planSlashCompaction(): Promise<{ coveredUpToSeq: number; summary: string } | null> {
+  private async planSlashCompaction(handoff?: string): Promise<{ coveredUpToSeq: number; summary: string } | null> {
     // 全量读日志。笔记的条目来自**全部**事件，所以这一次读是必要的——它与
     // `runMemoryMaintain` 的 `maxTurnInLog` 同一个量级，而且只在人真的按下指令时发生。
     // 自动压缩那条路用的是 turn 内的增量快照，因为它本来就每步同步一次；这里没有那个快照。
@@ -4043,6 +4196,14 @@ export class RealLoop {
     // 拿自动口径卡他，卡掉的恰好是他想压的那一段。
     //
     // 代价照旧由人承担（一次前缀 miss），收据里写清了；`/compact` 的 receipt 一直就是这么说的。
+
+    // 2026-12-15：/compact 可以带她自己写的交接内容；有内容时它就是摘要（不替她改写），
+    // 留空才走原来的自动交接笔记。没有可遮蔽历史时仍不写空摘要。
+    const custom = (handoff ?? '').trim();
+    if (custom !== '') {
+      if (this.countMasked(events, 0, covered) === 0) return null;
+      return { coveredUpToSeq: covered, summary: custom };
+    }
 
     const note = renderHandoffNote(events, handoffOptionsOf({
       budgetTokens: this.deps.config.persona.handoffBudgetTokens,
@@ -4158,7 +4319,7 @@ export class RealLoop {
       title: `模型连续失败 ${actual} 次：已暂停唤醒`,
       body: `连续 ${actual} 次模型调用失败（阈值 ${this.failStreakMax}）。单次调用的退避重试由模型客户端负责，`
         + `这里按刹车语义暂停唤醒：冷却 ${Math.round(this.failCooldownMs / 60_000)} 分钟后自动试探一次。`,
-      params: { actual },
+      // 指纹只放稳定字段：actual 会变，放进去会让同一轮连续失败绕开 30 分钟限流重复通知。
     });
   }
 
@@ -4258,11 +4419,10 @@ export class RealLoop {
     await this.notifier.fail({
       category: 'reasoning-echo',
       level: 'warn',
-      title: '模型拒绝请求：思维链没有回传（这一轮走不完）',
-      body: '思考模式要求把上一轮的 reasoning_text 原样回传，而我们的 message/reasoning 是 internal '
-        + '⇒ 一个 reasoning item 都没回过，这一步被 http_400 拒掉。这一轮以 error 收尾、输入退回队列'
-        + '（同一条输入最多认领 3 次后进死信），并且**不会**进模型失败刹车：每一轮第 1 步是成功的，'
-        + '会把 failStreak 归零。'
+      title: '模型拒绝请求：思维链回传校验失败（本轮未完成）',
+      body: '服务端拒绝了思考模式请求：可能缺少原始思维内容，或内容与对应工具调用的关联被打断。'
+        + '这不代表所有思维内容都未回传；请结合 model/reject-record 和 reasoning_echo_fallback 记录核对。'
+        + '本轮以 error 收尾；输入按恢复与重试规则处理，达到重试上限的输入会进入待处理的失败记录。'
         + `服务端原话：${detail}`,
       // ⚠ 指纹 = 类别 + params：这里只放稳定的一格（见本方法那段注释）
       params: { code: reason.code },
@@ -5255,6 +5415,7 @@ export class RealLoop {
       const result = await maintainMemory(this.deps.dataDir, {
         ds: this.deps.ds,
         now: this.deps.now,
+        timezone: this.deps.timezone,
         log: this.deps.log,
         projection: p,
         turn,
@@ -5262,7 +5423,12 @@ export class RealLoop {
         ...(requestedByHuman ? { force: true } : {}),
       });
       this.write(`[记忆整理] ${result.reason}`);
-      if (result.diaryFile !== null) this.write(`[记忆整理] 日记：${result.diaryFile}`);
+      for (const diary of result.diaries) {
+        this.write(`[记忆整理] 日记所属日期 ${diary.date}，${diary.status}；来源：${diary.sources.join('、') || '—'}`);
+        if (diary.file !== null) this.write(`[记忆整理] 日记：${diary.file}`);
+      }
+      // 2026-12-15：关系本已文件化，旧的“light 自动维护事件本”停用；文件关系本的约定维护
+      // 先由她通过 write_persona 显式修改（文件校验/版本/审计），后续再设计文件版 light 复核。
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       reason = { kind: 'error', message, code: 'memory-maintain-failed' };
@@ -5367,34 +5533,28 @@ export class RealLoop {
     // 本轮固定块的素材（B2）：**在这里读一次**，整轮共用同一份（见 turnBlockFacts）。
     // 读一次是这段代码的全部要点：`deriveRequest` 每步都会重新读 deps，而 deps 里的这份
     // 是**轮首快照**——一轮之内它逐字节不变，"不必每步重新编码"才成立。
+    const relationshipScope = this.externalRelationshipScope(wakeEvents);
     const turnBlock = this.turnBlockFacts();
-    // 记忆索引（B2）：也在这里建/读一次。账目与注入用的是**同一份**索引——两处各读一次盘，
-    // 就可能在"记忆刚好被改动"的那一拍记下与注进去的版本对不上的指纹。
-    //
-    // 关掉框架代管记忆时**不建也不读**（v32，docs/persona.md §3.1）：`memoryIndexPlan` 给一份空索引，
-    // 于是注入的那段自然为空、账目如实记成"0 条、空指纹"——两处仍然同源，不需要在两侧各加一个
-    // if（那样才有"账上说注入了、请求里却没有"的空间）。判据与理由都收在那个函数里。
-    //
-    // 阶段一（2026-10-15）：注入的那一段**不再是整张指针表**，而是"按最近话题挑的 top-6"
-    // （用户原话那一版）。查询 = **最近 5 次用户输入的聚合** —— 那 5 条在这里一次取好，
-    // 下面"注入"与"账目"两处**共用同一份**（两处各取一次就会漂成"挑的是一批、账上写的是另一批"）。
-    const recentInputs = this.collectRecentUserInputs(wakeEvents);
+    // 首步注入和 memory/selected 共用同一份会话查询及索引快照。
+    const heartbeatTurn = isHeartbeatTurn(wakeEvents);
+    const recentInputs = collectMemoryQueryInputs(wakeEvents, d.projection.lastSeq, seq => d.log.get(seq));
     // 阶段二 ③（2026-10-19）：**整段可见历史**（不是最近 5 次输入）才是"在上下文里"的判据。
     // 只在开关打开时取（关着时一个字节都不该多读），一轮一次，下面注入与账目共用。
-    const visibleHistory = d.config.persona.recallEnabled === true ? this.visibleHistoryText() : '';
-    const { index, text: indexText, recommendation } = memoryIndexPlan(
-      d.config,
-      d.dataDir,
-      this.ensureMemoryIndexSafely,
-      ({ entries }) => (d.config.persona.recallEnabled === true
-        ? recallRecommendation(entries, recentInputs, d.dataDir, visibleHistory)
-        : selectMemoryRecommendation(entries, recentInputs)),
-      // 兜底行那半句"索引之外还有什么"（2026-10-15 裁决②）：**宿主数一次**（只 readdirSync），
-      // 渲染层不读盘。数不到就是 null ⇒ 文案写"若干"，绝不编。
-      memoryIndexNeighbors(d.dataDir),
-    );
+    const visibleHistory = recentInputs.length > 0 && memoryHostingEnabled(d.config)
+      && d.config.persona.recallEnabled === true ? this.visibleHistoryText() : '';
+    const { text: indexText, recommendation } = heartbeatTurn || recentInputs.length === 0
+      ? { text: '', recommendation: null }
+      : memoryIndexPlan(
+        d.config,
+        d.dataDir,
+        this.ensureMemoryIndexSafely,
+        ({ entries }) => (d.config.persona.recallEnabled === true
+          ? recallRecommendation(entries, recentInputs, d.dataDir, visibleHistory)
+          : selectAutomaticMemoryRecommendation(entries, recentInputs)),
+      );
     // 查询指纹：**一次算好**（下面注入账那一格与用例都要它）。空查询（最近 5 次都是空消息）
     // 记空串——"没有查询"与"查询是空串"在这里同义，而空串比一个假哈希诚实。
+    const memoryReferences = recommendation === null ? null : memoryView(d.dataDir);
     const memoryQuery: MemoryQueryFingerprint = (() => {
       const built = recommendation?.query ?? { text: '', seqs: [], texts: 0, truncated: false };
       return { ...built, hash: built.text === '' ? '' : sha256Hex(built.text) };
@@ -5402,7 +5562,6 @@ export class RealLoop {
     // 心跳轮**不注入**（2026-10-04 用户的口径：只有用户输入时才注入）：索引那一段整段不出现。
     // 判据与注入账用的是同一个 `isHeartbeatTurn`——两处各写一个判据迟早会漂成
     // "账上说没注入、请求里却有"。
-    const heartbeatTurn = isHeartbeatTurn(wakeEvents);
     const authzGate = createAuthzGate({
       scenario,
       hardRefusal: d.config.tools.groupSceneHardRefusal === true,
@@ -5426,6 +5585,8 @@ export class RealLoop {
     return {
       log: d.log,
       ds: d.ds,
+      // 与媒体投递口同源，不依赖 GUI/命令行从哪个目录启动。
+      workspaceRoot: join(d.dataDir, DEFAULT_WORKSPACE_DIR_NAME),
       affectRulesEnabled: d.config.affect.enabled,
       intimacyRulesEnabled: d.config.intimacy.enabled,
       // 思维链不设独立字符帽；何时压缩仍只看用户配置的可见历史线。
@@ -5455,25 +5616,7 @@ export class RealLoop {
               if(hasAppraised(d.projection.affect,candidate.sourceSeq)||!shouldAppraise(candidate))continue;
               const started=Date.now();
               const result=await evaluateCandidate({candidate,nowMs:started,client:d.ds,...(args.signal ? { signal: args.signal } : {}),timeoutMs:4000});
-              const u=result.response?.usage;
-              // Every actual light response is accounted, including invalid structured output.
-              if(result.response && u) {
-                const hit=Math.max(0,Math.min(u.cachedTokens??0,u.inputTokens));
-                this.appendSync('budget/consumed',{turn:args.turn,step:args.step,lane:'light',affectEvaluation:true,
-                  model:result.response.model??d.ds.modelFor('light'),inputTokens:u.inputTokens,outputTokens:u.outputTokens,
-                  cacheHitTokens:hit,cacheMissTokens:Math.max(0,u.inputTokens-hit),reasoningTokens:0,
-                  outputTextTokens:0,outputToolArgTokens:0,durationMs:Date.now()-started,retryCount:0,
-                  finishReason:result.status==='aborted'?'aborted':result.status==='failed'?'failed':'completed',
-                  tokensTodayAccum:d.projection.budget.tokensToday+u.inputTokens+u.outputTokens,
-                },'internal');
-              }
-              if(!result.response && (result.status==='failed'||result.status==='aborted')) {
-                this.appendSync('budget/consumed',{turn:args.turn,step:args.step,lane:'light',affectEvaluation:true,
-                  model:d.ds.modelFor('light'),inputTokens:0,outputTokens:0,cacheHitTokens:0,cacheMissTokens:0,
-                  reasoningTokens:0,outputTextTokens:0,outputToolArgTokens:0,durationMs:Date.now()-started,
-                  retryCount:0,finishReason:result.status==='aborted'?'aborted':'failed',tokensTodayAccum:d.projection.budget.tokensToday,
-                },'internal');
-              }
+              this.recordEvaluationUsage('affectEvaluation', args, started, result);
               if(result.data!==null && !args.signal?.aborted) this.appendSync('affect/appraised',result.data,'internal');
             }
           },
@@ -5518,28 +5661,7 @@ export class RealLoop {
             ...(args.signal ? {signal: args.signal} : {}),
             timeoutMs: 4000,
           });
-          const u = result.response?.usage;
-          if (result.response && u) {
-            const hit = Math.max(0, Math.min(u.cachedTokens ?? 0, u.inputTokens));
-            this.appendSync('budget/consumed', {
-              turn: args.turn, step: args.step, lane: 'light', intimacyEvaluation: true,
-              model: result.response.model ?? d.ds.modelFor('light'),
-              inputTokens: u.inputTokens, outputTokens: u.outputTokens,
-              cacheHitTokens: hit, cacheMissTokens: Math.max(0, u.inputTokens - hit), reasoningTokens: 0,
-              outputTextTokens: 0, outputToolArgTokens: 0, durationMs: Date.now() - started, retryCount: 0,
-              finishReason: result.status === 'aborted' ? 'aborted' : result.status === 'failed' ? 'failed' : 'completed',
-              tokensTodayAccum: d.projection.budget.tokensToday + u.inputTokens + u.outputTokens,
-            }, 'internal');
-          } else if (result.status === 'failed' || result.status === 'aborted') {
-            this.appendSync('budget/consumed', {
-              turn: args.turn, step: args.step, lane: 'light', intimacyEvaluation: true,
-              model: d.ds.modelFor('light'), inputTokens: 0, outputTokens: 0,
-              cacheHitTokens: 0, cacheMissTokens: 0, reasoningTokens: 0,
-              outputTextTokens: 0, outputToolArgTokens: 0, durationMs: Date.now() - started, retryCount: 0,
-              finishReason: result.status === 'aborted' ? 'aborted' : 'failed',
-              tokensTodayAccum: d.projection.budget.tokensToday,
-            }, 'internal');
-          }
+          this.recordEvaluationUsage('intimacyEvaluation', args, started, result);
           if (result.judgement === null || (args.signal !== undefined && args.signal.aborted)) return;
           const state = evolveIntimacy(d.projection.intimacy, now.getTime());
           const data = applyIntent({
@@ -5576,7 +5698,6 @@ export class RealLoop {
         get style() { return d.persona.style; },
         get state() { return d.persona.state; },
         get personaHash() { return d.persona.personaHash; },
-        relationship: this.relationshipForCurrentWake(),
       },
       // 进模型清单的工具口径（§4.10 第三级门）：destructive 工具有没有「全开」或进名单，
       // 由配置说了算——以前这里恒为空对象，界面上把 destructive 打开也不会有任何效果。
@@ -5652,6 +5773,7 @@ export class RealLoop {
       // 不是对她说的话——少了这一刀，打错的 `/clear` 会在下一个 turn 的历史里当成一条
       // user 消息出现在她眼前，她就得去猜"用户是不是想清空什么"（B1 写明不许发生的事）。
       eventFilter: contextEventFilter,
+      ...(d.externalConversations === undefined ? {} : { relationshipScope }),
       useCompactedEventHistory: true,
       // 大结果外置（§4.12）：阈值与预览长度走 blob-store 的默认口径（估算 8k token / 2k 字符）
       blobOffload: { dataDir: d.dataDir },
@@ -5704,9 +5826,7 @@ export class RealLoop {
       // 「她的 STATE 有多少字节」不在这里量——deriveRequest 从 `persona.state` 量，
       // 重放与界面预览因此拿到同一个数（三处判据一致，见 agent-loop 的注释）。
       stateBudgetBytes: d.config.persona.stateBudgetBytes,
-      // 维护窗口（2026-10-11）：**轮首算好的那一格**（`maintenanceWindowFor` 在 `prepareTurn`
-      // 里、装配本方法之前算一次），整轮每个 step 原样转手。
-      // 它是纯提示：不进判据、不改任何文件（用户的红线"框架只给信号"）。
+      // 轮首判定的维护窗口，供 compaction/decision 观测。
       maintenanceWindow: this.maintenanceWindowNow,
       // 压缩预警（2026-10-15）：**不是一个值，是一个判据函数**——`TurnRunner.run` 在写
       // `compaction/decision` 之前调它，它当场判、需要时当场发那条真唤醒，并把结论交回来落账。
@@ -5721,18 +5841,12 @@ export class RealLoop {
       // 心跳轮（只有 wake/heartbeat）记 injection:'heartbeat'——那一轮不注入（docs §5）。
       // 阶段一（2026-10-15）：`selected` / `scores` / `query` 三格与那一段**同源**——
       // 它们都由上面同一个 `recommendation` 与同一份 `memoryQuery` 来，不在这里重算。
-      memorySelector: ({ wakeEvents: turnWakes }) => this.planMemorySelection(
-        { recommendation, text: indexText },
-        memoryQuery,
-        turnWakes,
-      ),
+      memorySelector: ({ wakeEvents: turnWakes, turn }) => {
+        if (memoryReferences) pinMemoryTurn(d.dataDir, turn, memoryReferences);
+        return this.planMemorySelection({ recommendation, text: indexText }, memoryQuery, turnWakes);
+      },
       // 联络方式（装置自述的状态层那一半）：配置事实 + 本轮唤醒来源
       contact: this.contactFacts(),
-      // 本机与用度（此刻层 `本机：` / `用度：` 两份素材）：**只能在这里算**——os/fs 与投影都
-      // 在宿主手上，而渲染层是纯函数（不读环境值，缓存铁律 1）。一 turn 算一次。
-      machine: this.machineFacts(),
-      usage: this.usageFacts(),
-      balance: this.deps.balance?.snapshot() ?? null,
       // 豁免判据（显式入参那条路）：渲染层"旧日志现算"的兜底扫描要问它。判据仍是
       // `WarnExemptBook.isExempt` 这一处实现，宿主在这里递一次、每步原样转手（渲染不读盘）。
       // 名单只在本方法开头 refresh 一次——粒度就是"轮"（改完下一轮生效）。
@@ -5767,10 +5881,9 @@ export class RealLoop {
         ? {
           loadImage: (ref: RenderImageRef) => {
             const read = ref.source === 'file'
-              // 工作目录内的文件：与文件工具同源（agent-loop 的 workspaceRoot 默认值就是 cwd）。
-              // 等"工作根该是什么"定下来之后，这里跟工具一起收口成同一个显式配置。
+              // 文件工具回执中的相对路径以生效数据目录的 workspace 为基准。
               ? readFileImage(
-                isAbsolute(ref.key) ? ref.key : resolve(process.cwd(), ref.key),
+                isAbsolute(ref.key) ? ref.key : resolve(d.dataDir, DEFAULT_WORKSPACE_DIR_NAME, ref.key),
                 ref.mime,
                 CONTEXT_IMAGE_HARD_BYTES,
               )
@@ -5838,13 +5951,15 @@ export class RealLoop {
       qqOfficial: config.channels.qqOfficial.enabled,
       onebot: config.channels.onebot.enabled,
       alertWebhook: (config.alerts.webhookUrl ?? '').trim() !== '',
-      wakeChannel: replyableWakeChannel(this.wakeChannelData),
+      wakeChannel: this.wakeChannelData !== null
+        && this.deps.externalConversations?.policy(externalKeyOf(this.wakeChannelData)).blocked
+        ? null : replyableWakeChannel(this.wakeChannelData),
       // 外部会话清单：她要指定对象时手里得有 sid，而这是唯一一处告诉她"外面有谁"的地方
-      sessions: this.sessionBook,
+      sessions: [...this.sessions()],
       // 别名每轮现读：那是她自己维护的文件，改完下一轮就该生效（小文件，一 turn 读一次）
       aliases: this.readAliases(),
       // 联系人表：人声明的事实（谁是用户、这个群是什么），优先于她自己的别名
-      contacts: new Map(Object.entries(config.persona.contacts)),
+      contacts: this.externalContactNames(),
       // 发言人 → 名字：**这一个**判据也交给渲染层（v47），此刻层的「预警：」那一行与点名那句
       // 用它写人名。为什么由宿主注入而不是让渲染层自己查表：名字真源的最后一档要读
       // `data/group-members.json`（渲染层不读盘），而少一档就等于第二份判据——两份判据漂移
@@ -5865,44 +5980,30 @@ export class RealLoop {
     };
   }
 
-  /**
-   * 本机事实（此刻层 `本机：`）：系统平台 · 进程已运行多久 · 工作根 · 磁盘剩余。
-   *
-   * 为什么由这里算、而不是在 render 里读：渲染层是纯函数（不读 os、不读 fs，缓存铁律 1），
-   * 这些值只有宿主拿得到。四项里磁盘那一项最要紧——**存续**：日志、快照、记忆都写在 dataDir
-   * 这个卷上，写满就出事，而她得在出事之前看见它。读不到就如实空着，不猜。
-   *
-   * `uptimeMs` 取的是**本进程**的已运行时间（`process.uptime`）：她据此知道自己重启过没有
-   * （重启会打断一个 turn，那是她会困惑的事）。系统开机时长是另一回事，不混进来。
-   */
-  private machineFacts(): MachineFacts {
-    const workspaceRoot = join(this.deps.dataDir, DEFAULT_WORKSPACE_DIR_NAME);
-    return {
-      platform: `${PLATFORM_LABELS[osPlatform()] ?? osPlatform()} ${osRelease()} ${arch()}`,
-      uptimeMs: Math.round(process.uptime() * 1000),
-      workspaceRoot,
-      // 工作根与 dataDir 在同一个卷上（同一棵树），先问工作根；它还没建出来时退回 dataDir
-      disk: readDiskFacts(workspaceRoot) ?? readDiskFacts(this.deps.dataDir),
-    };
+  private discardBlockedInputs(): void {
+    const { externalConversations: store, projection, log } = this.deps;
+    if (store === undefined || !store.hasBlockedConversations()) return;
+    const blocked = projection.pending.filter(item => {
+      const event = log.get(item.wakeSeq);
+      return event?.type === 'wake/channel' && store.policy(externalKeyOf(event.data)).blocked;
+    });
+    if (blocked.length > 0) this.appendSync('input/claimed', {
+      turn: 0, reason: 'conversation-blocked', wakeSeqs: blocked.map(item => item.wakeSeq),
+      claimCounts: blocked.map(item => item.claimCount),
+    }, 'internal');
   }
 
-  /**
-   * 用度事实（此刻层 `用度：`）：今日 token 与生效日上限、缓存命中样本、连续失败数。
-   *
-   * 数全部来自投影（它是日志的折叠结果，不另扫日志）；上限取 `guard.limitOf('daily')`——
-   * 那正是刹车实际用的那个数（配置 + 人工加注），所以"占了多少"与她会不会被拒绝唤醒同源。
-   * 一拍一算（与 contact 同节奏）：这是"今日累计"，不必精确到每一个 step。
-   */
-  private usageFacts(): UsageFacts {
-    const p = this.deps.projection;
-    return {
-      tokensToday: p.budget.tokensToday,
-      dailyLimit: this.guard.limitOf('daily'),
-      cacheHitTokens: p.budget.cacheHitToday,
-      cacheMissTokens: p.budget.cacheMissToday,
-      failStreak: p.failStreak,
-      failStreakMax: this.deps.config.budget?.failStreakMax ?? null,
-    };
+  private externalContactNames(): Map<string, string> {
+    const contacts = new Map(Object.entries(this.deps.config.persona.contacts));
+    const store = this.deps.externalConversations;
+    if (store !== undefined) {
+      for (const entry of this.sessions()) {
+        const name = store.binding(externalKeyOf(entry))?.name;
+        if (name) contacts.set(entry.sid, name);
+      }
+      for (const sid of contacts.keys()) if (store.blockedReply(sid)) contacts.delete(sid);
+    }
+    return contacts;
   }
 
   /**
@@ -6142,12 +6243,10 @@ export class RealLoop {
    * 传的都是 `this.deps.dataDir`，与原来逐字节等价。
    */
   private ensureMemoryIndexSafely(dir: string = this.deps.dataDir, options: { full?: boolean } = {}): MemoryIndex {
-    try {
-      ensureMemoryIndex(dir);
-    } catch {
-      // 写不进去：下面仍按盘上现有内容建索引
-    }
-    return buildMemoryIndex(dir, options);
+    const index = buildMemoryIndex(dir, options);
+    try { ensureMemoryIndex(dir, options.full ? applyIndexBudget(index.entries) : index); }
+    catch { /* A read-only workspace can still supply memory recommendations. */ }
+    return index;
   }
 
   /**
@@ -6194,6 +6293,7 @@ export class RealLoop {
     if (heartbeatTurn) return { injection: 'heartbeat', indexHash: '', entries: 0 };
     const recommendation = plan.recommendation;
     const recall = recommendation?.recall;
+    const queryRecord = { hash: query.hash, seqs: [...query.seqs], texts: query.texts, truncated: query.truncated };
     if (recommendation === null || plan.text === '') {
       // 没有推荐段（她还没写过任何记忆 / 记忆托管关掉 / 老调用点）：这一轮没注入任何东西。
       // **不许**退回"整张指针表"——那正是这一版要省掉的那 890 token。
@@ -6210,6 +6310,7 @@ export class RealLoop {
       // "为什么这一轮没回忆"就永远没人答得上来（与 `idleReason` 同一条做法）。
       return {
         injection: 'human', indexHash: '', entries: 0, injected: '',
+        ...(recommendation === null ? {} : { query: queryRecord }),
         ...(recall === undefined ? {} : { recall }),
       };
     }
@@ -6225,12 +6326,7 @@ export class RealLoop {
       entries: recommendation.items.length,
       selected: recommendation.items.map((item) => item.ref),
       scores: recommendation.items.map((item) => Number(formatScore(item.score))),
-      query: {
-        hash: query.hash,
-        seqs: [...query.seqs],
-        texts: query.texts,
-        truncated: query.truncated,
-      },
+      query: queryRecord,
       ...(recall === undefined ? {} : { recall }),
     };
   }
@@ -6268,52 +6364,7 @@ export class RealLoop {
   }
 
   /**
-   * **最近 5 次用户输入**（阶段一：推荐段的查询来源）。
-   *
-   * 判据 = 用户原话那一版「BM25 挑选应取用户的最近 5 次输入聚合」。所以"用户输入"这三个字
-   * 必须钉在一个**唯一**的实现上：{@link userSpokeEventTextOf}——人开口的那三种唤醒
-   * （`wake/manual` 界面消息 / `wake/channel` 消息适配器 / `wake/webhook` 转发进来的话），
-   * 与"打断 speak"那条判据是**同一份**（`USER_SPOKE_TYPES`）。心跳、定时器、意图、后台任务
-   * 都不是"用户输入"，一个都不算。
-   *
-   * 取法两条路合并（都不新造判据）：
-   *   · **本批唤醒**：手上有现成的对象，也**保证不漏**——本拍刚到的输入在这一格里；
-   *   · **日志里往回看**：更早那几次输入（含上一轮之后没被认领的那些）。
-   * 两路按 seq 去重、按时间序（= seq 升序）。
-   *
-   * 边界都是**有界的常量**：往回最多看 {@link RECENT_USER_INPUT_SCAN} 条事件、
-   * 单条文本最多取 {@link RAW_INPUT_MAX_CHARS} 字（BM25 那侧还有 `MEMORY_QUERY_*` 两道上限）。
-   * 这一步每 turn 做一次，绝不会把 12MB 的活动日志翻一遍。
-   */
-  private collectRecentUserInputs(wakeEvents: readonly AppEvent[]): MemoryQueryInput[] {
-    const found = new Map<number, string>();
-    for (const event of wakeEvents) {
-      const text = userSpokeEventTextOf(event.type, event.data);
-      if (text !== null && text !== '') found.set(event.seq, text);
-    }
-    const latest = this.deps.projection.lastSeq;
-    // 已经凑够 5 条就不翻日志（绝大多数轮次：本批就有输入，而前几次也在本批之前不久）
-    const need = MEMORY_QUERY_INPUT_COUNT - found.size;
-    if (need > 0) {
-      const from = Math.max(1, latest - RECENT_USER_INPUT_SCAN + 1);
-      for (let seq = latest; seq >= from && found.size < MEMORY_QUERY_INPUT_COUNT; seq -= 1) {
-        if (found.has(seq)) continue;
-        const event = this.deps.log.get(seq);
-        if (event === null) continue; // 崩溃留下的空洞：跳过，不猜
-        const text = userSpokeEventTextOf(event.type, event.data);
-        if (text === null || text === '') continue;
-        found.set(seq, text);
-      }
-    }
-    return [...found.entries()]
-      .sort((a, b) => b[0] - a[0]) // 从新往旧取够 5 条
-      .slice(0, MEMORY_QUERY_INPUT_COUNT)
-      .map(([seq, text]) => ({ seq, text }))
-      .sort((a, b) => a.seq - b.seq); // 再按时间升序交给聚合（"按时间拼接"）
-  }
-
-  /**
-   * 本轮固定块的素材（B2）：**这一轮里不会再变**的状态与关系档案。
+   * 本轮固定块的素材（B2）：**这一轮里不会再变**的状态。
    *
    * 这个函数在 `agentDeps()` 里被调用**一次**（一轮一次），返回的是一份**快照**。
    * 循环层每步原样转手，所以：
@@ -6322,17 +6373,15 @@ export class RealLoop {
    *     这是有意的取舍（改前是 getter，同轮立刻可见但每步重发整份 STATE，
    *     实测约 3845 token/步），理由与代价都写在 docs/memory-injection.md §2。
    *
-   * 关系档案与此刻层用的是**同一个判据**（`relationshipForCurrentWake`）：
-   * 一次唤醒一个人，所以"本轮命中谁"在一轮内是常量。
-   *
    * 记忆那一段**不在这里、也不在任何地方**（2026-10-04 用户的口径：只看索引，需要就 heavy
    * 自己去读）：固定块里关于记忆的只有 `memoryIndex` 那份索引（指针表），正文由她 `safe_read`
    * 现取、作为工具结果留在历史里。理由与代价见 docs/memory-injection.md §5。
+   *
+   * 关系本不在这里：新文件关系本走历史里的冻结卡（v113）；旧索引注入路径已摘除。
    */
   private turnBlockFacts(): TurnBlockFacts {
     return {
       state: this.deps.persona.state,
-      relationship: this.relationshipForCurrentWake(),
       memory: null,
     };
   }
@@ -6478,13 +6527,9 @@ export class RealLoop {
    * 放在最前面的理由是它与"有没有判定结论"无关：豁免是**不扫描也不提示**，不是"照扫只是不说"。
    * 已经落库的那些 `injection/noted` / `injection/flagged` 一个字都不动（日志只增不改）。
    *
-   * **中途到达的消息不走这一拍**（2026-10-04 实测，口径见 docs/operations.md §4.3）：她在跑一个
-   * turn 时新来的消息由 agent-loop **中途认领**（`input/claimed`，见 claimDeliveredInputs），
-   * 本方法一次都不会为它跑——用户现场那条就是这样（seq 17263 在 turn 380 中途到达，全日志里
-   * `injection/noted` 一条都没有）。它的预警只剩渲染层现算那一个出口（`renderExternalEvent`）：
-   *   · 豁免的：不扫也不提示；未豁免的：渲染时现算（因此**不进**「最近 24 小时示警 X 次」计数，
-   *     且每次渲染重扫一遍字面——纯函数、无 IO，代价可接受）；
-   *   · 要给它"补一次判定"就得在折叠那一拍做（异步判定与逐步渲染抢时序），目前**有意不做**。
+   * **轮内到达的消息不属本 turn**（v98）：它们留在 pending，下一拍作为新批次认领时会走本方法
+   * （落 `injection/noted`）；本 turn 不扫它们，也不会在中途补一次判定。渲染层的兜底扫描仍是
+   * 旧日志/未落判定的那一个出口。
    */
   private noteInjectionWarnings(wakeEvents: readonly AppEvent[]): void {
     // 判据的唯一实现在 WarnExemptBook；这里与判定层、渲染层问的是同一处
@@ -7083,7 +7128,7 @@ export class RealLoop {
     // 名字表在这里读一次、两段都给它（会话别名 + 群成员别名，同一份 `aliases.md`）。
     const { sessions, members } = this.readAliasTables();
     return channelRenderOf(pinnedWake.data, {
-      contacts: new Map(Object.entries(this.deps.config.persona.contacts)),
+      contacts: this.externalContactNames(),
       aliases: sessions,
       memberAliases: members,
       // 第四档（群成员档案里那个自动占位名）：与 `personNameOf` 的最后一档同源
@@ -7307,6 +7352,24 @@ export class RealLoop {
    */
   private trustOfTurn(wakeEvents: readonly AppEvent[]): TurnTrust {
     const d = this.deps;
+    const store = d.externalConversations;
+    if (store !== undefined) {
+      const contacts = new Map(Object.entries(d.config.persona.contacts));
+      let result: TurnTrust = 'owner';
+      for (const event of wakeEvents) {
+        let trust: TurnTrust;
+        if (event.type !== 'wake/channel') trust = trustOfWake(event, contacts, d.config.persona.owner);
+        else if (event.data.chatType !== 'c2c') trust = trustOfWake(event, contacts, d.config.persona.owner, this.ownerIds());
+        else {
+          const binding = store.binding(externalKeyOf(event.data));
+          trust = binding === null ? trustOfWake(event, contacts, d.config.persona.owner)
+            : binding.personId && binding.role === 'owner' ? 'owner'
+            : binding.personId && binding.role === 'trusted' ? 'trusted' : 'external';
+        }
+        result = strictest(result, trust);
+      }
+      return result;
+    }
     return trustOfBatch(
       wakeEvents,
       new Map(Object.entries(d.config.persona.contacts)),
@@ -7362,6 +7425,7 @@ export class RealLoop {
       ...(ceilMs !== undefined ? { ceilMs } : {}),
       ...(tickMs !== undefined ? { tickMs } : {}),
       ...(targetMeanMs !== undefined ? { targetMeanMs } : {}),
+      timezone: this.deps.config.timezone,
       now: this.deps.now,
       policy: () => this.heartbeatPolicy(),
       onDebug: this.write,
@@ -7429,20 +7493,140 @@ export class RealLoop {
   }
 
   /**
-   * 唤醒路由（persona.md §3）：本拍首个唤醒若「带人」就注入对应关系档案。
+   * 文件化关系本注入（2026-12-15）：
+   *   - 私聊 / 本机：个人本（按 session 或 local-owner 命中）；
+   *   - 群聊：群本 + 当前发言人个人本 + 自动跨群提醒；
+   *   - 同一窗口（cycle）内每个 scope 首次出现时注入一次；之后冻结在历史原位，不随当前 scope 隐藏。
+   * 返回给 render 的 relationshipScope。
    *
-   * 带人的来源有三处：webhook 与 manual 自带 `person` 字段（手动唤醒由 GUI/CLI 填
-   * `config.persona.owner`）；**通道消息**（QQ / OneBot）的 `person` 是发送者标识——
-   * 私聊是 `user_openid`，群里是 `member_openid`（同一个人的两个不同值，所以同一个人
-   * 可能对应两份档案）。文件不存在就当没这个人，不注入也不报错。
+   * v113（用户 2026-12-16 澄清的新关系本设计）：文件化关系本在当前上下文窗口内**冻结累积**——
+   * 窗口内 A 第一次说话时注入 A 卡并固定位置/内容，B 第一次说话时再注入 B 卡，A/B 卡都继续
+   * 留在历史里；渲染层不再按当前 scope 隐藏别的作用域卡。`relationshipScope` 仍传给 render
+   * 用于本轮是否命中与旧 relationship_edit 遮蔽，但不再用来筛掉文件卡。
    *
-   * 判据与事后重放**共用一份实现**（persona/relationship.ts）：两处各写一份的代价不是冗余，
-   * 是重放出来的请求与当时对不上，而重放的全部意义就在"一模一样"。
+   * 2026-12-16：旧事件本/旧索引的关系本注入 fallback 已摘除；没有文件关系本的合格会话
+   * 由下面的文件路径自动建卡。旧数据保留在日志/归档里，供回放与迁移核对。
    */
-  private relationshipForCurrentWake(): RelationshipNote | null {
-    const first = this.deps.projection.pending[0];
-    if (!first) return null;
-    return relationshipForWake(this.deps.log.get(first.wakeSeq), this.deps.dataDir);
+
+  private externalRelationshipScope(wakeEvents: readonly AppEvent[]): string | null {
+    const store = this.deps.externalConversations;
+    if (store === undefined) return null;
+    interface Candidate {
+      wake: AppEvent & { type: 'wake/channel' | 'wake/manual' };
+      kind: 'group' | 'c2c' | 'local';
+      sid: string;
+      identity: string;
+      targetName: string;
+      scopeKey: string;
+    }
+    const candidates: Candidate[] = [];
+    for (const wake of wakeEvents) {
+      if (wake.type === 'wake/channel') {
+        const key = externalKeyOf(wake.data);
+        const policy = store.policy(key);
+        if (!policy.relationship || policy.blocked) return null;
+        const sid = sidOf(wake.data.channel, wake.data.chatType, wake.data.chatId);
+        const isGroup = wake.data.chatType !== 'c2c';
+        const identity = identityOf(wake.data.channel, wake.data.person);
+        const { sessions, members } = this.readAliasTables();
+        const render = channelRenderOf(wake.data, {
+          contacts: this.externalContactNames(), aliases: sessions, memberAliases: members,
+          groupMemberNameOf: (person) => this.groupMemberName(person),
+        });
+        const targetName = (render.sessionLabel ?? '').trim() || wake.data.chatId;
+        candidates.push({
+          wake, kind: isGroup ? 'group' : 'c2c', sid, identity, targetName,
+          // 群本按群注入一次；多个发言人同批时仍注入群本 + 首条 pinned wake 的发言人卡。
+          // （旧 scope 带 speaker 会在多发言人合批时整批 return null，连群隐私规则都不注入。）
+          scopeKey: isGroup ? `group:${sid}` : `session:${sid}`,
+        });
+      } else if (wake.type === 'wake/manual' && wake.data.person?.trim() && wake.data.via === undefined && wake.data.note.trim()) {
+        candidates.push({ wake, kind: 'local', sid: 'local-owner', identity: 'local-owner', targetName: wake.data.person.trim(), scopeKey: 'local-owner' });
+      }
+    }
+    const first = candidates[0];
+    if (first === undefined || candidates.some((item) => item.kind !== first.kind || item.sid !== first.sid)) return null;
+    if (store.displayedRelationship(first.scopeKey) !== null) return first.scopeKey;
+    let text: string;
+    if (first.kind === 'group') {
+      const wake = first.wake;
+      const groupBook = this.relationshipBooks.ensureGroupSession({
+        channel: wake.type === 'wake/channel' ? wake.data.channel : '',
+        chatId: wake.type === 'wake/channel' ? wake.data.chatId : '',
+        sid: first.sid, targetName: first.targetName,
+      });
+      for (const candidate of candidates) {
+        if (candidate.kind !== 'group' || candidate.wake.type !== 'wake/channel') continue;
+        this.relationshipBooks.observeGroupMember({
+          channel: candidate.wake.data.channel,
+          person: candidate.wake.data.person,
+          groupSid: candidate.sid,
+          ...(candidate.wake.data.nickname ? { name: candidate.wake.data.nickname } : {}),
+          groupName: candidate.targetName,
+        });
+      }
+      const speakerBook = this.relationshipBooks.findPersonByIdentityRefreshed(first.identity);
+      const crossMembers = this.relationshipBooks.crossGroupMembers(first.sid);
+      text = formatGroupInjection({
+        sid: first.sid, groupBook, speakerBook, identity: first.identity,
+        ...(crossMembers.length > 0 ? { crossMembers } : {}),
+        groupTitleOf: (sid) => this.relationshipBooks.groupTitle(sid),
+      });
+      if (text.trim() === '') return null;
+      store.recordRelationship(first.scopeKey, 0, first.wake.seq, text, 'file');
+      return first.scopeKey;
+    }
+    if (first.kind === 'c2c') {
+      const wake = first.wake;
+      if (wake.type !== 'wake/channel') return null;
+      const book = this.relationshipBooks.ensurePrivateSession({
+        channel: wake.data.channel, person: wake.data.person, sid: first.sid, targetName: first.targetName,
+      });
+      if (book === null) return null;
+      text = formatPrivateInjection(book, first.sid);
+    } else {
+      const book = this.relationshipBooks.ensurePrivateSession({
+        channel: 'local', person: 'local-owner', sid: 'local-owner', targetName: first.targetName, localOwner: true,
+      });
+      if (book === null) return null;
+      text = formatPrivateInjection(book, 'local-owner');
+    }
+    if (text.trim() === '') return null;
+    store.recordRelationship(first.scopeKey, 0, first.wake.seq, text, 'file');
+    return first.scopeKey;
+  }
+
+  private recordEvaluationUsage(
+    kind: 'affectEvaluation' | 'intimacyEvaluation',
+    call: { turn: number; step: number },
+    started: number,
+    result: Pick<AffectEvaluation, 'status' | 'response'>,
+  ): void {
+    const { status, response } = result;
+    if (!response && status !== 'failed' && status !== 'aborted') return;
+
+    const usage = response?.usage;
+    const inputTokens = usage?.inputTokens ?? 0;
+    const outputTokens = usage?.outputTokens ?? 0;
+    const cacheHitTokens = Math.max(0, Math.min(usage?.cachedTokens ?? 0, inputTokens));
+    const tier = priceTierOf(this.deps.now().toISOString());
+    const protocol = response?.protocol;
+    const outputText = response?.outputItems
+      .filter(item => item.type === 'message').map(item => item.text ?? '').join('') ?? '';
+
+    this.appendSync('budget/consumed', {
+      turn: call.turn, step: call.step, lane: 'light', [kind]: true,
+      model: response?.model ?? this.deps.ds.modelFor('light'),
+      inputTokens, outputTokens, cacheHitTokens, cacheMissTokens: inputTokens - cacheHitTokens,
+      reasoningTokens: usage?.reasoningTokens ?? 0,
+      outputTextTokens: estimateTokens(outputText), outputToolArgTokens: 0,
+      ...(tier === null ? {} : { tier }),
+      ...(protocol === 'responses' || protocol === 'chat-completions' ? { protocol } : {}),
+      ...(!usage || response?.usageMissing === true ? { usageMissing: true } : {}),
+      durationMs: Date.now() - started, retryCount: 0,
+      finishReason: status === 'failed' || status === 'aborted' ? status : 'completed',
+      tokensTodayAccum: this.deps.projection.budget.tokensToday + inputTokens + outputTokens,
+    }, 'internal');
   }
 
   /** 落一条承诺类事件。**返回它**：调用方偶尔要那个 seq（如"有人开口"要记下是哪条唤醒） */

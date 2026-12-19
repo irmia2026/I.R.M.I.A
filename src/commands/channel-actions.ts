@@ -1,0 +1,151 @@
+import { CommandArgsError, type CommandContext, type CommandDefinition, type CommandResult } from './registry.ts';
+import { externalKey, type ExternalConversations } from '../channel/external-conversations.ts';
+
+type Obj = Record<string, unknown>;
+type Target = { kind: string; chatId: string };
+export interface ActionContext {
+  target?: Target;
+  context: CommandContext;
+  // Recheck after async lookups, immediately before a platform side effect.
+  authorize: (target: Target) => void;
+}
+
+export interface ChannelActions {
+  channel: string;
+  writes: readonly string[];
+  supports(id: string, kind?: string): boolean;
+  execute(id: string, args: Obj, context: ActionContext): Promise<CommandResult>;
+}
+
+const text = (maxLength: number, description = '') => ({ type: 'string', maxLength, description });
+const bool = { type: 'boolean' };
+const number = (min: number, max: number, description = '') =>
+  ({ type: 'integer', minimum: min, maximum: max, description });
+const id = { ...number(1, Number.MAX_SAFE_INTEGER), type: ['integer','string'], maxLength: 256,
+  description: '官机传该群 member_openid 字符串（read_channel 传 sid 和 member_ids=true，勿猜昵称或尾号），OneBot 传 QQ 号整数' };
+const sid = text(1200, '目标会话，取自 session.list');
+const group = { sid };
+const member = { ...group, user_id: id };
+const message = { sid, message_id: {...id,minimum:-Number.MAX_SAFE_INTEGER,maxLength:1024,
+  description:'官机从 read_channel 取 ·m 后的原始字符串（不含 ·m），OneBot 传非零整数（可负）'} };
+const cursor = text(2048,'官机分页，续页传 next_cursor，首屏省略');
+const file = { file: text(512, 'file 和 file_id 二选一'), file_id: text(512) };
+const page = { offset: number(0, Number.MAX_SAFE_INTEGER, '从 0 开始'), limit: number(1, 50, '默认 20') };
+const groupPage = {...group,cursor,limit:page.limit};
+const request = { request: text(36, '从 contact.requests 取编号'), approve: bool };
+interface Spec {
+  name: string; scope: 'group' | 'c2c' | 'any' | 'channel'; label: string; fields: Obj; required: string[]; write: boolean;
+}
+const spec = (name: string, scope: Spec['scope'], write: boolean, label: string, fields: Obj = {}, required = Object.keys(fields)): Spec =>
+  ({ name, scope, label, fields, required, write });
+const catalog = [
+  spec('channel.account', 'channel', false, '当前适配器账号'),
+  spec('channel.status', 'channel', false, '在线状态'),
+  spec('channel.version', 'channel', false, '协议端版本'),
+  spec('contact.friends', 'channel', false, '好友列表',page,[]),
+  spec('contact.groups', 'channel', false, '群列表',page,[]),
+  spec('session.group', 'group', false, '群资料',{...group,no_cache:{...bool,description:'仅 OneBot'}},['sid']),
+  spec('session.members', 'group', false, '群成员列表（官机内邀，仅用 cursor，OneBot 用 offset 和 limit）',{...group,...page,cursor},['sid']),
+  spec('group.state', 'group', false, '机器人群角色、权限及消息开关',group),
+  spec('group.announcements', 'group', false, '群公告与入群须知',groupPage,['sid']),
+  spec('group.mutes', 'group', false, '群禁言规则和被禁言成员',{...group,...page},['sid']),
+  spec('group.blacklist', 'group', false, '官机群黑名单（内邀）',groupPage,['sid']),
+  spec('group.blacklistset', 'group', true, '增删群黑名单（加入时须已离群）',{...member,enable:bool}),
+  spec('group.requests', 'group', false, '待审批的入群申请',groupPage,['sid']),
+  spec('group.review', 'group', true, '审批入群申请（从 group.requests 同一条取 member_openid 和 join_request_id）',{...member,request:text(1024,'group.requests 的 join_request_id'),approve:bool,reason:text(200,'仅拒绝时')},['sid','user_id','request','approve']),
+  spec('session.member', 'group', false, '群成员资料',{...member,no_cache:{...bool,description:'仅 OneBot'}},Object.keys(member)),
+  spec('message.get', 'any', false, '消息原文',message),
+  spec('message.forward', 'channel', false, '合并转发',{id:text(512,'转发资源 ID'),...page},['id']),
+  spec('message.image', 'channel', false, '图片信息',file,[]),
+  spec('message.record', 'channel', false, '语音信息',{...file,out_format:{type:'string',enum:['mp3','amr','wma','m4a','spx','ogg','wav','flac']}},[]),
+  spec('contact.requests', 'channel', false, '本次运行收到的申请（最近 100 条）',{...page},[]),
+  spec('message.recall', 'any', true, '撤回消息',message),
+  spec('group.kick', 'group', true, '移出群聊',{...member,reject_add_request:{...bool,description:"仅 OneBot"}},Object.keys(member)),
+  spec('group.mute', 'group', true, '禁言或解禁',{...member,duration:number(0,2592000,'秒，0 解禁')}),
+  spec('group.muteall', 'group', true, '全员禁言开关',{...group,enable:bool}),
+  spec('group.admin', 'group', true, '授予或撤销管理员',{...member,enable:bool}),
+  spec('group.card', 'group', true, '修改群名片',{...member,card:{...text(60,'空串清除'),minLength:0}}),
+  spec('group.rename', 'group', true, '修改群名',{...group,group_name:text(60)}),
+  spec('group.leave', 'group', true, '退出群聊',group),
+  spec('group.title', 'group', true, '修改专属头衔',{...member,special_title:{...text(18,'空串清除'),minLength:0}}),
+  spec('contact.friendrequest', 'channel', true, '处理好友申请',request),
+  spec('contact.grouprequest', 'channel', true, '处理加群或邀请',{...request,reason:text(200)},Object.keys(request)),
+  spec('qq.like', 'c2c', true, '好友点赞',{sid,times:number(1,10)},['sid']),
+  spec('qq.sign', 'group', true, '群签到',group),
+];
+
+function invalid(message: string): never { throw new CommandArgsError(message); }
+function check(def: Spec, args: Obj) {
+  for (const [key, value] of Object.entries(args)) {
+    const field = def.fields[key] as Obj;
+    if (typeof value === 'number' && (!Number.isSafeInteger(value) ||
+        value < Number(field['minimum']) || value > Number(field['maximum']))) invalid(key+' 超出范围');
+    if (typeof value === 'string' && !value.trim() && key !== 'card' && key !== 'special_title') invalid(key+' 不能为空');
+  }
+  if (args['message_id'] === 0) invalid('message_id 不能为 0');
+  if ('file' in def.fields && !!args['file'] === !!args['file_id']) invalid('file 和 file_id 必须且只能传一个');
+}
+
+function enabled(adapter: ChannelActions, spec: Spec) {
+  return adapter.supports(spec.name) && (!spec.write || adapter.writes.includes(spec.name));
+}
+
+function proactiveAction(id: string) {
+  return id === 'qq.like' || id === 'qq.sign';
+}
+
+export function sessionActions(
+  providers: readonly ChannelActions[], channel: string, kind: string,
+  policy: {blocked:boolean; proactive:boolean},
+) {
+  const adapter = providers.find(p => p.channel === channel);
+  if (!adapter || policy.blocked) return [];
+  return catalog.filter(spec => (spec.scope === 'any' || spec.scope === kind) && adapter.supports(spec.name,kind)
+    && enabled(adapter,spec) && (policy.proactive || !proactiveAction(spec.name))).map(spec => spec.name);
+}
+
+export function channelCommands(
+  providers: readonly ChannelActions[],
+  store: Pick<ExternalConversations, 'policy'>,
+  resolve: (sid: string) => Promise<Target & {channel: string}>,
+): CommandDefinition[] {
+  const commands: CommandDefinition[] = [];
+  for (const spec of catalog) {
+    const id = spec.name;
+    const available = providers.filter(p => enabled(p,spec));
+    if (!available.length) continue;
+    const names = available.map(p => p.channel);
+    const scoped = spec.scope !== 'channel';
+    const fields = scoped ? spec.fields : {
+      ...spec.fields, channel: { type: 'string', enum: names, description: '仅一个适配器时可省略' },
+    };
+    const required = !scoped && available.length > 1 ? [...spec.required, 'channel'] : spec.required;
+    const group = id.split('.')[0]!;
+    commands.push({
+      id, group, slash: '/' + id.replace('.', ' '), summary: spec.label,
+      usage: id + ' ' + required.join(' ') + '（支持 ' + names.join('、') + '）',
+      timing:'immediate', agent:'allow', effect: spec.write ? 'destructive' : 'read',
+      args:{type:'object', properties:fields, required, additionalProperties:false},
+      async handler(args, context) {
+        const {channel, sid, ...params} = args;
+        check(spec,params);
+        const target = scoped ? await resolve(String(sid)) : undefined;
+        if (target && target.kind !== 'group' && target.kind !== 'c2c') invalid('不支持此会话类型');
+        if (target && spec.scope !== 'any' && target.kind !== spec.scope)
+          invalid('会话类型不匹配，需要 ' + spec.scope);
+        const name = target?.channel ?? channel ?? names[0];
+        const adapter = available.find(p => p.channel === name);
+        if (!adapter || !adapter.supports(id,target?.kind)) invalid('该会话的适配器不支持或未授权 ' + id);
+        const authorize = (t: Target) => {
+          const policy = store.policy(externalKey(adapter.channel,t.kind,t.chatId));
+          if (policy.blocked) invalid('目标会话已拉黑，操作已拒绝');
+          if (!policy.proactive && proactiveAction(id))
+            invalid('该会话禁止主动联系');
+        };
+        if (target) authorize(target);
+        return adapter.execute(id,params,{context,authorize,...(target ? {target} : {})});
+      },
+    });
+  }
+  return commands;
+}

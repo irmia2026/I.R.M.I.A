@@ -186,6 +186,22 @@ test('① 假后端立刻 ready ⇒ [结束] ok=True port=ready（恰好一行�
   assert.equal(parsed.path, 'self-restart');
 });
 
+test('Linux 后台重启使用原配置文件、数据目录和端口，并保持界面进程', async t => {
+  const backend = await fakeBackend(t, 1);
+  const w = world({ port: backend.port, portWaitMs: 2000 });
+  w.options.preserveInstance = true;
+  w.options.configPath = '/home/user/.config/irmia/custom.json';
+  w.options.dataDir = '/home/user/other-data';
+  w.options.guiExe = '';
+  let args: string[] | undefined;
+  const originalSpawn = w.io.spawnBackend;
+  w.io.spawnBackend = input => { args = input.instanceArgs; return originalSpawn(input); };
+  w.io.stopGui = () => { assert.fail('后台重启不能关闭界面'); };
+  w.io.startGui = () => { assert.fail('后台重启不能再开一个界面'); };
+  assert.equal(await runRestartWorker(w.options, w.io), 0);
+  assert.deepEqual(args, ['--config', w.options.configPath, '--data-dir', w.options.dataDir, '--port', String(backend.port)]);
+});
+
 // ──────────────────────────── ② 20 秒后才 ready ────────────────────────────
 
 test('② 20 秒后才 ready：中途 starting 不算失败，最后 port=ready（窗口 180 秒够）', async (t) => {

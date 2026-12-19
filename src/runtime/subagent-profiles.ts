@@ -228,7 +228,7 @@ export const BUILTIN_PROFILES: readonly SubagentProfile[] = [
     // `write` capability 展开的是 safe_write/safe_edit/multi_edit，**不含** safe_rollback
     // （回滚是 destructive 写，默认不随 capability 一起发）。worker 会做多步改动，必须能撤销
     // 自己写坏的文件，所以在这里显式点名；其他角色不扩大（general/researcher/scribe 没有它）。
-    tools: ['read', 'write', 'safe_rollback', 'vision_read', 'vision_query', 'report'], workspace: 'own',
+    tools: ['read', 'write', 'safe_rollback', 'vision_read', 'report'], workspace: 'own',
     // 设计相关四项均已随包；impeccable 为离线静态版（无引擎/下载器/遥测）。
     // MIT/Apache-2.0 许可证与 UPSTREAM.md 都在 skill 目录内。
     skills: [
@@ -249,7 +249,7 @@ export const BUILTIN_PROFILES: readonly SubagentProfile[] = [
     install: [
       {source: 'builtin:packs/subagents/skills/dev-workflow', ref: '0.1.0-beta.14', sha256: '1cd012549a0856b372e7a70c4278b4b05551a68e761ddc860cac5d6e6eceb7fd'},
       {source: 'builtin:packs/subagents/skills/review', ref: '0.1.0-beta.14', sha256: 'cc0dc605f98801e332b389f0ea9c9ebd1c50e4a7e83f0687b8df40a6fc641c40'},
-      {source: 'builtin:skills/irmia-framework', ref: '0.1.0-beta.15', sha256: 'c5b7206cb481be22e1d4a1fd191a61d118b314682571eb4f6c1ead158d392656'},
+      {source: 'builtin:skills/irmia-framework', ref: '0.1.0-beta.17', sha256: '6612cf5ad52c974a140e1c0bbf453f321ca88d304a3849fc6edc0b2a9ef3c4bc'},
       {source: 'builtin:skills/plugin-dev', ref: '0.1.0-beta.14', sha256: '992edbce001b570b21f2fd403d45c3028cb0175ade9fc7a0f638ea09e6734296'},
       {source: 'builtin:packs/subagents/skills/design-taste-frontend', ref: '0.1.0-beta.14', sha256: 'd2e97dd47c76f17f30c02c9e370fb67860bd28dcc23654e923e081e0411aceaa', license: 'MIT'},
       // 外部设计 skill：已 vendor 到 packs，附 LICENSE + UPSTREAM.md。
@@ -287,7 +287,7 @@ export const BUILTIN_PROFILES: readonly SubagentProfile[] = [
       ], binaries: ['python'],
     },
     install: [
-      {source: 'builtin:skills/office', ref: '0.1.0-beta.14', sha256: '39063430486df73809ffb9bf6f3a63e3206614fdac9c894859b32aa08eeea882'},
+      {source: 'builtin:skills/office', ref: '0.1.0-beta.17', sha256: 'b69b410138b66fa525db4bb7c9751069f5556fa353f417440c93c0fd564cf112'},
       {source: 'builtin:packs/subagents/skills/copywriting', ref: '0.1.0-beta.14', sha256: '713a57aa6a6455c1a82a7ea13e7cf9db2971462fe0502d98b95c96bdbd0dce12'},
       {source: 'builtin:packs/subagents/skills/human-writing', ref: '4fda173f3fef7fb808f3eba991eeb2528ea4b189', sha256: '2ead3c6416447e8bbc17e753c810dca8d599062b7f7a9facd953e7fb05327563', license: 'MIT'},
       {source: 'builtin:packs/subagents/skills/learn-with-u-writer', ref: '0ea18574e7223663355a24ded55f40cdfa4665da', sha256: 'd47ae0f6095beb1b26787f846b0bce627c4892391ed1318af23c864af61f9ee9', license: 'MIT'},

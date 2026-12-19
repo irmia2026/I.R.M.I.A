@@ -2,17 +2,19 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import test, { type TestContext } from 'node:test';
 
+import { createWorkspaceMediaPoster } from '../src/channel/media-poster.ts';
+import { QqOfficialChannel } from '../src/channel/qq-official.ts';
 import { defaultConfig } from '../src/config/config.ts';
 import { StickerRuntime } from '../src/stickers/runtime.ts';
 import { withStickerSpeak } from '../src/stickers/speak.ts';
 import { StickerStore } from '../src/stickers/store.ts';
 import { STICKER_TAGS } from '../src/stickers/types.ts';
-import type { MediaRequest, ReplyOutcome } from '../src/tools/admin.js';
+import type { MediaPoster, MediaRequest, ReplyOutcome } from '../src/tools/admin.js';
 import { okResult, type ToolDefinition } from '../src/tools/types.ts';
 import { pngBytes } from './helpers/sticker-fixtures.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
-function rig(t: TestContext, options: { mediaFail?: boolean } = {}) {
+function rig(t: TestContext, options: { mediaFail?: boolean; mediaPoster?: (dir: string) => MediaPoster } = {}) {
   const dir = tempDirSync('irmia-sticker-speak-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new StickerStore(dir, () => new Date('2026-10-31T04:00:00.000Z'));
@@ -26,7 +28,7 @@ function rig(t: TestContext, options: { mediaFail?: boolean } = {}) {
     store,
     config: () => defaultConfig(dir),
     affect: () => initialAffectForTest(),
-    mediaPoster: {
+    mediaPoster: options.mediaPoster?.(dir) ?? {
       post: async (target, media) => {
         posts.push({ url: target.url, media });
         if (options.mediaFail === true) return { ok: false, reason: '测试：媒体投递失败' } as ReplyOutcome;
@@ -111,6 +113,73 @@ test('speak only / 空文本：只发图，成功回执为已投递', async (t) 
   assert.equal(posts.length, 1);
   assert.equal(result.content, '已投递');
   assert.notEqual(result.isError, true);
+});
+
+test('speak 的纯表情和置前表情也会给新消息让位', async (t) => {
+  const { tool, calls, posts } = rig(t);
+  let deferred = false;
+  const ctx = { turn: 1, newUserInput: () => ({ wakeSeq: 4, text: '补充一句' }),
+    deferTurn: () => { deferred = true; } };
+  for (const args of [{ stickerPos: 'only' }, { stickerPos: 'before', text: '待发的文字' }]) {
+    deferred = false;
+    const result = await tool.handler({ to: 'onebot:c2c:owner', sticker: '开心', ...args }, ctx);
+    assert.equal(deferred, true);
+    assert.match(result.content, /发言被打断/);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(posts, []);
+});
+
+test('speak 发出文字后收到新消息，跳过尾随表情', async (t) => {
+  const { tool, calls, posts } = rig(t);
+  let deferred = false;
+  const result = await tool.handler({ to: 'onebot:c2c:owner', sticker: '开心', text: '在呢' }, {
+    turn: 1, newUserInput: () => calls.length === 0 ? null : { wakeSeq: 4, text: '补充一句' },
+    deferTurn: () => { deferred = true; },
+  });
+  assert.equal(deferred, true);
+  assert.equal(result.content, 'text-sent');
+  assert.deepEqual(calls, ['在呢']);
+  assert.deepEqual(posts, []);
+});
+
+test('QQ 表情上传期间收到插话，上传成功也不发出表情消息', async (t) => {
+  for (const stickerPos of ['only', 'before', 'after']) {
+    await t.test(stickerPos, async (sub) => {
+      const requests: string[] = [];
+      let interrupted = false;
+      let deferred = false;
+      const channel = new QqOfficialChannel({
+        appId: 'app', clientSecret: 'secret', log: { info: () => {}, warn: () => {} },
+        http: async ({ url }) => {
+          if (url.includes('getAppAccessToken')) {
+            return { status: 200, text: '', body: { access_token: 'access', expires_in: '7200' } };
+          }
+          requests.push(new URL(url).pathname);
+          if (url.endsWith('/files')) {
+            interrupted = true;
+            return { status: 200, text: '', body: { file_info: 'upload', ttl: 300 } };
+          }
+          return { status: 200, text: '', body: { id: 'sent' } };
+        },
+      });
+      const { tool, calls, events } = rig(sub, {
+        mediaPoster: dir => createWorkspaceMediaPoster({ dataDir: dir, channels: new Map([[channel.name, channel]]) }),
+      });
+      const result = await tool.handler({
+        to: 'qq:c2c:owner', sticker: '开心', stickerPos, text: stickerPos === 'only' ? '' : '在呢',
+      }, {
+        turn: 1, newUserInput: () => interrupted ? { wakeSeq: 4, text: '补充一句' } : null,
+        deferTurn: () => { deferred = true; }, isTurnDeferred: () => deferred,
+      });
+      assert.deepEqual(requests, ['/v2/users/owner/files']);
+      assert.equal(deferred, true);
+      assert.deepEqual(calls, stickerPos === 'after' ? ['在呢'] : []);
+      assert.ok(events.some(event => event.type === 'sticker/skipped'
+        && (event.data as { reason: string }).reason === 'interrupted'));
+      if (stickerPos !== 'after') assert.match(result.content, /发言被打断/);
+    });
+  }
 });
 
 test('speak 未知标签：文字照发、图跳过并留 unknown-tag，回执不提图', async (t) => {

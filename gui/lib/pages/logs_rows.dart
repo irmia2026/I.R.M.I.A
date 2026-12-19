@@ -12,6 +12,11 @@ String _summary(AppStrings s, Map<String, dynamic> ev) {
       return '${d['name'] ?? '工具'}(${_brief(d['arguments'])})';
     case 'tool/result':
       return '${d['status'] ?? '结果'} · ${_brief(d['content'])}';
+    case 'ptc/call':
+      // PTC 嵌套调用：internal 审计事件，只进日志页（模型只看父 pwsh 最终输出）。
+      return 'PTC ${d['tool'] ?? ''}(${_brief(d['arguments'])})';
+    case 'ptc/result':
+      return 'PTC ${d['status'] ?? ''} · ${_brief(d['preview'])}';
     case 'budget/consumed':
       // 归因（`context`）是这条事件上的一个字段：有它就缀一句"整条多大"（点开有整条等式），
       // 没有（旧日志、或这条不是模型记账）就照旧只报这笔用量
@@ -20,7 +25,8 @@ String _summary(AppStrings s, Map<String, dynamic> ev) {
     case 'budget/resumed':
       return _resumedLine(d);
     case 'turn/end':
-      return d['reason'] is Map ? _str(_map(d['reason'])['kind']) : '结束原因未知';
+      final reason = d['reason'] is Map ? _str(_map(d['reason'])['kind']) : '结束原因未知';
+      return reason == 'deferred' ? s.logsTurnDeferred : reason;
     case 'turn/start':
       return 'turn ${d['turn'] ?? '-'}';
     case 'step/start':

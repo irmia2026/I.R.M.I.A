@@ -10,7 +10,7 @@ import {
 } from '../log/types.ts';
 import type { DsClient } from '../model/ds-client.ts';
 import { applyOne, applySubagentEvent } from '../state/fold.ts';
-import type { ToolDefinition, ToolHandlerResult } from '../tools/types.ts';
+import type { ToolContext, ToolDefinition, ToolHandlerResult } from '../tools/types.ts';
 import {
   argsRecord, errorResult, errorResultFromThrown, okResult, optionalBoolean, optionalString,
   requiredString, TOOL_ERROR_CODES, ToolArgumentError,
@@ -39,10 +39,20 @@ import { resolveAuthorizedProject, scopeToolToRoots } from './subagent-workspace
 import { SubagentSkillRuntime } from './subagent-skills.ts';
 import { createScopedPwshTool } from './subagent-shell.ts';
 import { createCodeTool } from './subagent-code.ts';
-import { createScreenshotTool } from './subagent-screenshot.ts';
+import { createScreenshotTool, hasLinuxScreenshotSession } from './subagent-screenshot.ts';
 import { SubagentMcpRuntime, type SubagentMcpOptions } from './subagent-mcp.ts';
 
 export type SubagentProfileId = 'general' | 'researcher' | 'worker' | 'scribe';
+
+interface SteeringMessage {
+  id: string;
+  text: string;
+  followUp?: true;
+  wakeSeq?: number;
+}
+
+const STEERING_KEY_PREFIX = 'subagent-steer:';
+const STEERING_DEDUPE_WINDOW = 1000;
 
 export interface AgentSession {
   schema: 1;
@@ -59,6 +69,8 @@ export interface AgentSession {
   task: string;
   context: string;
   pendingMessages: string[];
+  steering?: SteeringMessage[];
+  handledSteering?: string[];
   lastReport: string | null;
   /** P2 fork: parent prefix boundary (inclusive) and diagnostic hash. */
   forkFromSeq?: number;
@@ -118,8 +130,10 @@ export interface SubagentManagerDeps {
   compactFn?: typeof generateCompactSummary;
   /** 已确认的 Provider 能力；提供后做预检，缺省时请求原样发送并显式报告对端错误。 */
   modelCapabilities?: SubagentModelCapabilities;
-  /** P4.3：允许 worker 使用的项目根；生产只授权启动项目，测试可显式注入。 */
+  /** 允许 worker 使用的项目根；生产授权默认工作区及启动项目。 */
   projectRoots?: readonly string[];
+  /** 多个授权根同时存在时，project 型角色缺省使用的项目；仍须经过授权校验。 */
+  defaultProjectRoot?: string;
   mcpPoolFactory?: SubagentMcpOptions['poolFactory'];
   binaryCheck?: (id: string) => boolean;
   /** healthcheck 的 Python 模块探测注入（测试用；生产走真 spawn）。 */
@@ -157,12 +171,12 @@ export interface DelegateHandle {
 /**
  * 递归/控制面工具：schema 保留（与父同集），执行期一律拒绝。
  *
- * `delegate` 与 `subagent` 是 P1 后台子代理的两个入口（`task` 是前台那一件），
+ * `subagent` 是 P1 后台子代理的唯一入口（create/status/message/cancel；`task` 是前台那一件），
  * 子代理手里**一件都不许真的能调用**——否则"派一个子代理"就成了绕过嵌套上限的路。
  * 名单只有这一处：Profile 路径（`childToolRegistry`）、fork 路径（`forkToolRegistry`）、
  * 冻结头路径（`headToolRegistry`）共用它。
  */
-const RECURSIVE_TOOLS = new Set(['delegate', 'task', 'subagent']);
+const RECURSIVE_TOOLS = new Set(['task', 'subagent']);
 export const FORK_NOTICE = '当前为 Fork 子代，接受完整的父级上下文以了解复杂任务情况。'
   + '不需要感到意外和惊慌，完成任务即可。';
 const FORK_READONLY = new Set(['safe_read', 'read_blob', 'grep', 'find', 'report']);
@@ -238,7 +252,7 @@ interface ChildToolOptions {
  *   1. **加载期**：Profile 声明不可授予的条目 ⇒ 整份拒绝（`subagent-profiles.ts`）；
  *   2. **这里**：按 `toolDenialClass` 再筛一遍——用户通道/递归/unsafe/unknown 连 schema 都不进；
  *      写工具只在 own workspace；文件工具只在有 workspace 时；
- *   3. **执行期**：`delegate`/`subagent`/`task` schema 保留但 handler 拒绝（与 fork 同一条
+ *   3. **执行期**：`subagent`/`task` schema 保留但 handler 拒绝（与 fork 同一条
  *      "禁用不摘除"纪律）；`report` 一律换成路由父代理的包装（绝不落用户通道）。
  */
 function childToolRegistry(
@@ -454,7 +468,7 @@ export class SubagentManager {
     await new SubagentPackageInstaller({dataDir: this.deps.dataDir}).install(profileId);
     const profile = this.profiles.get(profileId);
     if (profile !== null) {
-      if ((profile.requires?.pythonModules?.length ?? 0) > 0
+      if (process.platform === 'win32' && (profile.requires?.pythonModules?.length ?? 0) > 0
         && !existsSync(join(this.deps.dataDir, 'tools', 'python', 'python.exe'))
         && this.deps.ensurePython !== undefined) {
         try { await this.deps.ensurePython(); } catch { /* healthcheck 会如实报缺 */ }
@@ -528,7 +542,7 @@ export class SubagentManager {
       // 不再把“唯一授权根”自动塞给设计类任务（否则纯设计任务会莫名在项目根里写东西）。
       : workdirMode === 'auto'
         ? (input.projectRoot === undefined ? null : resolveAuthorizedProject(input.projectRoot, this.deps.projectRoots ?? []))
-        : resolveAuthorizedProject(input.projectRoot, this.deps.projectRoots ?? []);
+        : resolveAuthorizedProject(input.projectRoot ?? this.deps.defaultProjectRoot, this.deps.projectRoots ?? []);
     if (projectRoot === null && input.projectRoot !== undefined) throw new Error('project-root-not-allowed');
     const task = input.task.trim();
     if (task === '' || task.length > 50_000) throw new Error('task-invalid');
@@ -592,18 +606,30 @@ export class SubagentManager {
     return okResult('已报告给父代理；父代理会在下一个 turn 看到。');
   }
 
-  message(agentId: string, message: string): {accepted: true; agentId: string; queued: boolean} {
+  message(agentId: string, message: string, options: {interrupt?: boolean; requestId?: string} = {}):
+    {accepted: true; agentId: string; queued: boolean} {
     const session = this.require(agentId);
     const text = message.trim();
     if (text === '') throw new Error('message-invalid');
+    const id = options.interrupt === true ? (options.requestId ?? randomUUID()) : null;
+    if (id !== null) {
+      if (session.steering?.some(message => message.id === id)) return {accepted: true, agentId, queued: true};
+      if (session.handledSteering?.includes(id)) return {accepted: true, agentId, queued: false};
+    }
     if (session.status === 'cancelled' || session.status === 'archived') throw new Error('subagent-terminal');
-    session.pendingMessages.push(text.slice(0, 16_000));
+    if (id === null) {
+      session.pendingMessages.push(text.slice(0, 16_000));
+    } else {
+      // 较早排队的普通追加与改令一起处理，避免改令生效后又按较早的话行动。
+      const earlier = session.pendingMessages.splice(0).map(text => ({id: randomUUID(), text, followUp: true as const}));
+      session.steering = [...(session.steering ?? []), ...earlier, {id, text: text.slice(0, 16_000)}];
+    }
     if (session.status === 'interrupted' || session.status === 'completed') {
       this.resume(agentId);
       return {accepted: true, agentId, queued: false};
     }
-    if (session.status === 'queued') this.enqueue(agentId);
     this.save(session);
+    if (session.status === 'queued') this.enqueue(agentId);
     return {accepted: true, agentId, queued: true};
   }
 
@@ -933,7 +959,7 @@ export class SubagentManager {
     // worker 专用 codegraph 工具：只在有项目根时注入（没有项目就没有可索引的东西）。
     // 条件与 shell 同一个会话事实（session.projectRoot），不是“猜 profile 应该有什么”。
     const codePythonPath = this.deps.codePythonPath
-      ?? (existsSync(join(this.deps.dataDir, 'tools', 'python', 'python.exe'))
+      ?? (process.platform === 'win32' && existsSync(join(this.deps.dataDir, 'tools', 'python', 'python.exe'))
         ? join(this.deps.dataDir, 'tools', 'python', 'python.exe')
         : undefined);
     const codeTool = forkHead === null && profile.id === 'worker' && session.projectRoot !== undefined
@@ -945,6 +971,7 @@ export class SubagentManager {
       }) : null;
     // worker 专用 screenshot：只写会话 workspace，**没有 projectRoot 也能用**（纯设计任务）。
     const screenshotTool = forkHead === null && profile.id === 'worker'
+      && (process.platform === 'win32' || hasLinuxScreenshotSession() || this.deps.screenshotRunner !== undefined)
       ? createScreenshotTool({
         profileId: profile.id, workspace, agentId, emit: runtimeEmit,
         ...(this.deps.screenshotRunner === undefined ? {} : {runner: this.deps.screenshotRunner}),
@@ -960,7 +987,9 @@ export class SubagentManager {
       if (workdir === null) throw new Error('project-root-required');
       await mcpRuntime?.start(controller.signal);
       while (true) {
-        const hasPending = session.pendingMessages.length > 0;
+        const steering = [...(session.steering ?? [])];
+        const steeringIds = new Set(steering.map(message => message.id));
+        const hasPending = session.pendingMessages.length > 0 || steering.length > 0;
         /**
          * 收尾（P4.5）：父代理显式 `resume` 一个**已经完成过一轮**的会话时，队列里可能一条消息
          * 都没有（cancel 之后 message 会被 `subagent-terminal` 拒绝，只剩 resume 这一扇门）。
@@ -976,7 +1005,7 @@ export class SubagentManager {
             break;
           }
         }
-        const next = session.pendingMessages.shift() ?? continuation ?? this.initialText(session);
+        const next = steering.length > 0 ? null : (session.pendingMessages.shift() ?? continuation ?? this.initialText(session));
         continuation = null;
         const baseTokens = this.deps.projection.budget.tokensTask;
         const child = childProjectionOf(this.deps.projection);
@@ -1009,13 +1038,29 @@ export class SubagentManager {
         const wakes: AppEvent[] = [];
         if (session.forkFromSeq !== undefined && session.turn === 0) {
           const notice = this.write('wake/manual', {note: FORK_NOTICE}, 'model', session);
-          applyOne(child, notice);
           wakes.push(notice);
         }
-        const wake = this.write('wake/manual', {note: next}, 'model', session);
-        // The child projection owns this input; the parent only sees budget attribution.
-        applyOne(child, wake);
-        wakes.push(wake);
+        if (next !== null) {
+          wakes.push(this.write('wake/manual', {note: next}, 'model', session));
+        } else {
+          for (const message of steering) {
+            // The stable key identifies this wake even if the process dies before saving session.json.
+            const key = STEERING_KEY_PREFIX + message.id;
+            const candidate = message.wakeSeq === undefined ? null : this.deps.log.get(message.wakeSeq);
+            const previous = candidate?.type === 'wake/manual' && candidate.agentId === session.agentId
+              && candidate.data.dedupeKey === key ? candidate : null;
+            const initial = session.turn === 0 && message === steering[0] ? `${this.initialText(session)}\n\n` : '';
+            const label = message.followUp === true ? '[父代理补充]' : '[父代理改令]';
+            const wake = previous ?? this.write('wake/manual', {
+              note: `${initial}${label} ${message.text}`, dedupeKey: key,
+            }, 'model', session);
+            message.wakeSeq = wake.seq;
+            wakes.push(wake);
+          }
+        }
+        // The child projection owns its inputs; the parent only sees budget attribution.
+        for (const wake of wakes) applyOne(child, wake);
+        const inChildChain = childEventFilter(session.parentCallId);
         const deps: AgentLoopDeps = {
           log: this.deps.log,
           ds: this.deps.ds,
@@ -1035,14 +1080,14 @@ export class SubagentManager {
           },
           workspaceRoot: workdir,
           boundaryRoot: workdir,
-          eventFilter: session.forkFromSeq === undefined
-            ? childEventFilter(session.parentCallId)
-            : (event) => event.seq <= session.forkFromSeq! || event.parentCallId === session.parentCallId,
+          eventFilter: event => (inChildChain(event) && (event.agentId === undefined || event.agentId === agentId))
+            || (session.forkFromSeq !== undefined && event.seq <= session.forkFromSeq),
           parentCallId: session.parentCallId,
           agentId: session.agentId,
           turnBase: Math.max(session.parentTurn, turn),
           budget: budgetHook(guard),
           signal: controller.signal,
+          hasPendingSteering: () => session.steering?.some(message => !steeringIds.has(message.id)) === true,
           onEvent: (event) => {
             applySubagentEvent(this.deps.projection, event);
             if (event.type === 'turn/start' && (event.data as {turn: number}).turn > turn) {
@@ -1057,6 +1102,7 @@ export class SubagentManager {
         session.turn = Math.max(session.turn, turn);
         session.tokens.used = Math.max(session.tokens.used, this.deps.projection.budget.tokensTask - baseTokens);
         session.updatedAt = this.deps.now();
+        if (reason.kind === 'completed' || reason.kind === 'deferred') this.ackSteering(session, steeringIds);
         if (controller.signal.aborted || this.cancelled.has(agentId)) {
           /**
            * 收尾（P4.5）：父代理可能在 cancel 的 abort 落地**之前**就按了 resume。
@@ -1105,6 +1151,10 @@ export class SubagentManager {
             return;
           }
         }
+        if (reason.kind === 'deferred' && (session.steering?.length ?? 0) > 0) {
+          this.save(session);
+          continue;
+        }
         if (reason.kind !== 'completed') {
           session.status = 'interrupted';
           session.error = JSON.stringify(reason);
@@ -1117,7 +1167,7 @@ export class SubagentManager {
           return;
         }
         session.lastReport = lastText ?? '';
-        if (session.pendingMessages.length === 0) {
+        if (session.pendingMessages.length === 0 && (session.steering?.length ?? 0) === 0) {
           session.status = 'completed';
           this.save(session);
           this.emit('subagent/report', {
@@ -1282,22 +1332,58 @@ export class SubagentManager {
     return `${head}${context}${profileContext === '' ? '' : `\n\n[Profile 上下文]\n${profileContext}`}`;
   }
 
+  private ackSteering(session: AgentSession, ids: ReadonlySet<string>): void {
+    if (ids.size === 0) return;
+    session.steering = session.steering?.filter(message => !ids.has(message.id)) ?? [];
+    session.handledSteering = [...(session.handledSteering ?? []), ...ids].slice(-STEERING_DEDUPE_WINDOW);
+  }
+
   private async recoverInterrupted(): Promise<void> {
-    const events = await (async () => {
-      try {
-        const out: AppEvent[] = [];
-        for await (const event of this.deps.log.readAll()) out.push(event);
-        return out;
-      } catch {
-        return [] as AppEvent[];
+    const recoverySessions = [...this.sessions.values()].filter(session =>
+      ['running', 'waiting', 'reporting'].includes(session.status) || (session.steering?.length ?? 0) > 0);
+    if (recoverySessions.length === 0) return;
+    const byCall = new Map(recoverySessions.map(session => [session.parentCallId, [] as AppEvent[]]));
+    const types = new Set(['turn/start', 'turn/end', 'input/claimed', 'wake/manual']);
+    for await (const event of this.deps.log.readRange(1, {types})) {
+      if (event.parentCallId !== undefined) byCall.get(event.parentCallId)?.push(event);
+    }
+    for (const session of recoverySessions) {
+      const active = ['running', 'waiting', 'reporting'].includes(session.status);
+      const steering = session.steering ?? [];
+      const openTurns = new Set<number>();
+      const consumedTurns = new Set<number>();
+      const claims = new Map<number, number>();
+      const wakes = new Map<string, number>();
+      for (const event of byCall.get(session.parentCallId) ?? []) {
+        if (event.agentId !== undefined && event.agentId !== session.agentId) continue;
+        if (event.type === 'turn/start') {
+          openTurns.add(event.data.turn);
+          session.turn = Math.max(session.turn, event.data.turn);
+        }
+        if (event.type === 'turn/end') {
+          openTurns.delete(event.data.turn);
+          if (event.data.reason.kind === 'completed' || event.data.reason.kind === 'deferred') consumedTurns.add(event.data.turn);
+        }
+        if (steering.length === 0) continue;
+        if (event.type === 'wake/manual' && event.data.dedupeKey?.startsWith(STEERING_KEY_PREFIX)) {
+          wakes.set(event.data.dedupeKey.slice(STEERING_KEY_PREFIX.length), event.seq);
+        }
+        if (event.type === 'input/claimed') for (const seq of event.data.wakeSeqs) claims.set(seq, event.data.turn);
       }
-    })();
-    for (const session of this.sessions.values()) {
-      if (!['running', 'waiting', 'reporting'].includes(session.status)) continue;
-      const open = events.filter((event) => event.parentCallId === session.parentCallId && event.type === 'turn/start')
-        .map((event) => (event.data as {turn: number}).turn)
-        .filter((turn) => !events.some((event) => event.parentCallId === session.parentCallId
-          && event.type === 'turn/end' && (event.data as {turn: number}).turn === turn));
+      const acknowledged = new Set<string>();
+      for (const message of steering) {
+        const seq = wakes.get(message.id);
+        if (seq === undefined) continue;
+        message.wakeSeq = seq;
+        const claim = claims.get(seq);
+        if (claim !== undefined && consumedTurns.has(claim)) acknowledged.add(message.id);
+      }
+      this.ackSteering(session, acknowledged);
+      if (!active) {
+        this.save(session);
+        continue;
+      }
+      const open = [...openTurns];
       const turn = open.length > 0 ? Math.max(...open) : session.turn;
       if (open.length > 0) {
         this.write('turn/end', {turn, reason: {kind: 'interrupted'}, spoke: false}, 'internal', session);
@@ -1367,15 +1453,13 @@ export class SubagentManager {
 }
 
 /**
- * 子代理工具族（P1 后台运行时）。**只有两件**：
+ * 子代理工具族（P1 后台运行时）。**只有一件**：`subagent`，`action` 四选一
+ * `create` / `status` / `message` / `cancel`。
  *
- *   · `delegate` —— 创建会话、立即返回 agentId（后台跑，不阻塞父 turn）；
- *   · `subagent` —— 控制面合并入口，`action` 三选一：`status` / `message` / `cancel`。
- *
- * 为什么从四件并成两件（2026-11-05）：`subagent_message` / `subagent_cancel` /
- * `subagent_status` 三件各只回答一件事，却让父模型每轮都为三份 schema 付费；它们的
- * 共同对象（agentId）与共同前缀（subagent）本来就是一回事。合并后旧三件**不再注册**，
- * 能力一件不少：三个动作都直接复用 `SubagentManager` 的 `status/list`、`message`、`cancel`。
+ * 合并历史：先由三件 status/message/cancel 并成 `subagent`，2026-12-15 再把 `delegate`
+ * 并进来（`action:'create'`）——创建、查询、续聊、取消都围绕同一个对象（agentId），
+ * 让父模型少背一份 schema。旧的 `delegate` / `subagent_*` 工具名**不再注册**，
+ * 内部实现仍走 `SubagentManager` 的 `delegate/status/list/message/cancel`。
  *
  * `action` 必填、无默认动作（与 `timer` 同一条纪律）：漏写 `action` 得到一句明确的参数错，
  * 而不是被静默解释成 `status`。参数校验全部在 handler 里做（不依赖 JSON schema 的
@@ -1420,57 +1504,14 @@ function compactStatusView(view: Record<string, unknown>, reportLimit: number): 
 export function createSubagentTools(manager: SubagentManager): ToolDefinition[] {
   if (!manager.enabled) return [];
 
-  const delegate: ToolDefinition = {
-    name: 'delegate',
-    description: '派一个后台子代理，立即返回 handle。它有自己的持久会话与 workspace，完成后会唤醒你。',
-    parameters: {
-      type: 'object',
-      properties: {
-        profile: {type: 'string', description: '子代理 Profile（兼容旧参数）；默认 general'},
-        profileId: {type: 'string', description: '角色包 id：researcher/worker/scribe；默认 general'},
-        task: {type: 'string', description: '完整、自足的任务描述'},
-        context: {type: 'string', description: '可选材料；不继承父上下文'},
-        projectRoot: {type: 'string', description: 'worker 的项目目录；必须在宿主授权根内；不给则 worker 在 workspace 工作'},
-        fork: {type: 'boolean', description: 'P2：带父已完成 turn 前缀（复用缓存），默认 false'},
-
-      },
-      required: ['task'],
-      additionalProperties: false,
-    },
-    executionMode: 'parallel',
-    sideEffect: 'none',
-    timeoutMs: 10_000,
-    handler: async (args, ctx): Promise<ToolHandlerResult> => {
-      try {
-        const row = args as Record<string, unknown>;
-        const handle = await manager.delegate({
-          ...(typeof row['profile'] === 'string' ? {profile: row['profile']} : {}),
-          ...(typeof row['profileId'] === 'string' ? {profileId: row['profileId']} : {}),
-          task: typeof row['task'] === 'string' ? row['task'] : '',
-          ...(typeof row['context'] === 'string' ? {context: row['context']} : {}),
-          ...(typeof row['projectRoot'] === 'string' ? {projectRoot: row['projectRoot']} : {}),
-          ...(row['fork'] === true ? {fork: true} : {}),
-        }, {callId: ctx.callId, turn: ctx.turn});
-        return okResult(JSON.stringify(handle));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const code = message.startsWith('profile-locked:') ? 'profile-locked'
-          : ['profile-unknown', 'subagents-disabled', 'reasoning-effort-unsupported', 'context-limit-unsupported',
-            'project-root-required', 'project-root-unauthorized', 'project-root-invalid', 'project-root-not-allowed'].includes(message)
-            ? message : 'delegate-failed';
-        return errorResult(message, code);
-      }
-    },
-  };
-
-  /** 三个动作的唯一取值表：schema 的 enum 与报错文案都从它来（不手写第二份） */
-  const SUBAGENT_ACTIONS = ['status', 'message', 'cancel'] as const;
+  /** 四个动作的唯一取值表：schema 的 enum 与报错文案都从它来（不手写第二份） */
+  const SUBAGENT_ACTIONS = ['create', 'status', 'message', 'cancel'] as const;
   type SubagentAction = (typeof SUBAGENT_ACTIONS)[number];
 
   /**
    * 读 `action`：缺字段与非法取值分别给一句能照着改的话。
    * 缺字段走 `requiredString`（"缺少必填参数 action"，与全仓其它工具同一条措辞）；
-   * 非法取值单独判——`action=kill` 必须报"只能是 status / message / cancel"。
+   * 非法取值单独判——`action=kill` 必须报"只能是 create / status / message / cancel"。
    */
   const readAction = (args: Record<string, unknown>): SubagentAction => {
     const action = requiredString(args, 'action', {maxLength: 16});
@@ -1478,7 +1519,7 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
       throw new ToolArgumentError(
         'action',
         `subagent 的 action 只能是 ${SUBAGENT_ACTIONS.join(' / ')}，收到 ${JSON.stringify(action)}：`
-        + 'status 查看、message 续聊、cancel 取消。',
+        + 'create 派出、status 查看、message 续聊、cancel 取消。',
       );
     }
     return action as SubagentAction;
@@ -1487,6 +1528,29 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
   /** message / cancel 的必填对象：缺了就报 `agentId`，而不是拿空串去查一个不存在的会话 */
   const readAgentId = (args: Record<string, unknown>): string =>
     requiredString(args, 'agentId', {maxLength: 128});
+
+  /** action=create：创建后台子代理，立即返回 handle（旧的 delegate，2026-12-15 合并进来） */
+  const createAction = async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolHandlerResult> => {
+    try {
+      const row = args;
+      const handle = await manager.delegate({
+        ...(typeof row['profile'] === 'string' ? {profile: row['profile']} : {}),
+        ...(typeof row['profileId'] === 'string' ? {profileId: row['profileId']} : {}),
+        task: typeof row['task'] === 'string' ? row['task'] : '',
+        ...(typeof row['context'] === 'string' ? {context: row['context']} : {}),
+        ...(typeof row['projectRoot'] === 'string' ? {projectRoot: resolve(ctx.workspaceRoot, row['projectRoot'])} : {}),
+        ...(row['fork'] === true ? {fork: true} : {}),
+      }, {callId: ctx.callId, turn: ctx.turn});
+      return okResult(JSON.stringify(handle));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = message.startsWith('profile-locked:') ? 'profile-locked'
+        : ['profile-unknown', 'subagents-disabled', 'reasoning-effort-unsupported', 'context-limit-unsupported',
+          'project-root-required', 'project-root-unauthorized', 'project-root-invalid', 'project-root-not-allowed'].includes(message)
+          ? message : 'delegate-failed';
+      return errorResult(message, code);
+    }
+  };
 
   /** action=status：给 agentId 查单条（归档也查得到），不给则列出未归档摘要 */
   const statusAction = (args: Record<string, unknown>): ToolHandlerResult => {
@@ -1511,14 +1575,15 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
   };
 
   /** action=message：运行中入 inbox，完成/中断则自动 resume（语义全在 manager.message） */
-  const messageAction = (args: Record<string, unknown>): ToolHandlerResult => {
+  const messageAction = (args: Record<string, unknown>, callId: string): ToolHandlerResult => {
     const agentId = readAgentId(args);
     const message = requiredString(args, 'message', {maxLength: 16_000});
     if (message.trim() === '') {
       throw new ToolArgumentError('message', 'message 不能为空：写一句要子代理接着做什么。');
     }
+    const interrupt = optionalBoolean(args, 'interrupt', false);
     try {
-      return okResult(JSON.stringify(manager.message(agentId, message)));
+      return okResult(JSON.stringify(manager.message(agentId, message, {interrupt, requestId: callId})));
     } catch (error) {
       return errorResult(error instanceof Error ? error.message : String(error), 'subagent-message-failed');
     }
@@ -1537,23 +1602,30 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
   };
 
   return [
-    delegate,
     {
       name: 'subagent',
       description:
-        '管理后台子代理（id 由 delegate 返回）。action 三选一：status 查看精简摘要（可给 agentId；'
-        + '缺省全部未归档，includeArchived 含归档）；message 续聊（agentId + message，完成/中断会自动 resume）；'
-        + 'cancel 取消（agentId）。完整报告看事件流/会话页，status 只回身份、状态和短预览。',
+        '管理后台子代理。action 四选一：create 派一个（task 必填，立即返回 agentId，不阻塞；'
+        + '可给 profileId/context/projectRoot/fork）；status 查看（agentId 可缺省，includeArchived 含归档）；'
+        + 'message 续聊（agentId+message）；cancel 取消（agentId）。'
+        + '完整报告看事件流/会话页，status 只回身份、状态和短预览。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
             enum: [...SUBAGENT_ACTIONS],
-            description: 'status 查看 / message 续聊 / cancel 取消',
+            description: 'create 派出 / status 查看 / message 续聊 / cancel 取消',
           },
-          agentId: {type: 'string', description: '子代理 id（delegate 的返回值）；status 缺省 = 全部'},
-          message: {type: 'string', description: 'message：要追加的一句话；子代理结束后自动续跑'},
+          agentId: {type: 'string', description: '子代理 id（create 的返回值）；status 缺省 = 全部'},
+          task: {type: 'string', description: 'create：完整、自足的任务描述（必填）'},
+          profile: {type: 'string', description: 'create：子代理 Profile（兼容旧参数）；默认 general'},
+          profileId: {type: 'string', description: 'create：角色包 id：researcher/worker/scribe；默认 general'},
+          context: {type: 'string', description: 'create：可选材料；不继承父上下文'},
+          projectRoot: {type: 'string', description: 'create：worker 的项目目录；必须在宿主授权根内；不给则 worker 在 workspace 工作'},
+          fork: {type: 'boolean', description: 'create：带父已完成 turn 前缀（复用缓存），默认 false'},
+          message: {type: 'string', description: 'message：要追加的指令；默认等当前轮结束后继续'},
+          interrupt: {type: 'boolean', description: 'message：明确改令时设 true，在当前工具组结束后处理'},
           includeArchived: {type: 'boolean', description: 'status：同时列出已归档（缺省 false）'},
           reason: {type: 'string', description: 'cancel：取消原因（可选）'},
         },
@@ -1565,12 +1637,13 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
       executionMode: 'exclusive',
       sideEffect: 'none',
       timeoutMs: 10_000,
-      handler: async (rawArgs): Promise<ToolHandlerResult> => {
+      handler: async (rawArgs, ctx): Promise<ToolHandlerResult> => {
         try {
           const args = argsRecord(rawArgs, 'subagent');
           const action = readAction(args);
+          if (action === 'create') return await createAction(args, ctx);
           if (action === 'status') return statusAction(args);
-          if (action === 'message') return messageAction(args);
+          if (action === 'message') return messageAction(args, `tool:${ctx.turn}:${ctx.callId}`);
           return cancelAction(args);
         } catch (error) {
           // 参数错误（缺 action/agentId/message、未知 action）走 E_INVALID_ARGS，模型能自己改
@@ -1581,4 +1654,4 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
   ];
 }
 
-export const SUBAGENT_TOOL_NAMES = ['delegate', 'subagent'] as const;
+export const SUBAGENT_TOOL_NAMES = ['subagent'] as const;

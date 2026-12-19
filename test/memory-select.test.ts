@@ -278,7 +278,7 @@ test('阶段一 ⑤：**数量不许编**——数不到时写"若干"，没接�
   assert.ok(!/episodes\/\*\*`（\d/u.test(unknown), '数不到时不许出现任何数字');
   // ② 没有 episodes、也没有别的：那一截整段不出现（不印空话）
   const bare = renderMemoryRecommendation({ ...rec, neighbors: { episodes: 0, extras: [] } });
-  assert.ok(!bare.includes('索引之外的还有'), `没有索引之外的东西时不印那一截：\n${bare}`);
+  assert.ok(!bare.includes('记忆目录还有'), `没有目录补充信息时不印那一截：\n${bare}`);
   // ③ **没接线**（老调用点：子代理/诊断/只读重建）⇒ 退回**旧文案**，请求字节与接线之前逐字相同
   const legacy = renderMemoryRecommendation(rec);
   assert.match(legacy, /，可用 memory 工具按路径或自然语言查）/u, `没接线就退回旧文案：\n${legacy}`);

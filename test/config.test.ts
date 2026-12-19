@@ -89,6 +89,20 @@ async function withEnvHatch<T>(value: string | undefined, body: () => Promise<T>
 
 // ──────────────────────────────── MCP 声明面（2026-10-09） ────────────────────────────────
 
+test('消息防抖配置：老配置补默认、可关闭，并校验毫秒范围', async t => {
+  const dir = await freshDir(t);
+  await writeRawConfig(dir, { wake: { messageDebounceMs: 0, messageDebounceMaxMs: 1200 } });
+  const config = (await loadConfig(dir)).config;
+  assert.equal(config.wake.messageDebounceMs, 0);
+  assert.equal(config.wake.messageDebounceMaxMs, 1200);
+  for (const [field, value] of [['messageDebounceMs', -1], ['messageDebounceMs', 5001],
+    ['messageDebounceMaxMs', 10001], ['messageDebounceMs', 1.5]] as const) {
+    const invalid = await freshDir(t);
+    await writeRawConfig(invalid, { wake: { [field]: value } });
+    await assert.rejects(loadConfig(invalid), ConfigError);
+  }
+});
+
 test('mcp.servers：默认空、合法的声明面收下、非法形状当场报配置错（不静默回退）', async (t) => {
   // ① 默认：**空数组**（不是"没有这个键"）——`mcp` 入口工具要靠它区分
   //    "确实一个都没声明"与"读不出来"（见 tools/mcp-entry.ts 的回执文案）
@@ -346,6 +360,7 @@ test('默认配置生成：空目录写出带注释的 config.json，字段齐�
   assert.deepEqual(c.wake, {
     heartbeatFloorMin: 5, heartbeatCeilMin: 60, heartbeatTickMin: 1, heartbeatTargetMeanMin: 45,
     memoryMaintainCron: DEFAULT_MEMORY_MAINTAIN_CRON,
+    messageDebounceMs: 1200, messageDebounceMaxMs: 3000,
   });
   assert.equal(c.tools.destructiveEnabled, true, 'destructive 出厂默认全开（2026-10-21 用户裁决）');
   assert.equal(c.alerts.rateLimitMin, 30);
@@ -629,7 +644,7 @@ test('心跳目标均值：默认 45，可配，合法值原样生效', async (t
   assert.equal((await loadConfig(dir3)).config.wake.heartbeatTargetMeanMin, 15);
 });
 
-test('心跳目标均值 ≤ 下限 / ≥ 上限：报配置错，消息里带两个边界的值', async (t) => {
+test('心跳目标均值 ≤ 下限报错；≥ 上限不再受限（自动扩有效 ceil）', async (t) => {
   // ① 等于下限（下限以下概率恒为 0，"平均 10 分钟醒一次但 10 分钟内绝不触发"是自相矛盾的）
   const atFloor = await freshDir(t);
   await writeRawConfig(atFloor, {
@@ -648,24 +663,15 @@ test('心跳目标均值 ≤ 下限 / ≥ 上限：报配置错，消息里带�
     },
   );
 
-  // ② 等于上限（到点必然触发那一点不是"平均"，是硬边界）
-  //    这里把 ceil 收到 20，让"非默认值的 20"正好落在上限上——用默认值当靶子的话，
-  //    默认值一改这条用例就变成"什么都没测"（而不是失败），那是最坏的一种测试。
+  // ② 2026-12-16 取消 59/上限限制：目标等于/高于 ceil 不再报错，解析器自动扩有效 ceil。
   const atCeil = await freshDir(t);
   await writeRawConfig(atCeil, {
     wake: { heartbeatFloorMin: 5, heartbeatCeilMin: 20, heartbeatTargetMeanMin: 20 },
     timezone: 'Asia/Shanghai',
   });
-  await assert.rejects(
-    () => loadConfig(atCeil),
-    (err: unknown) => {
-      assert.ok(err instanceof ConfigError);
-      assert.equal(err.where, 'wake.heartbeatTargetMeanMin');
-      assert.match(err.message, /5/);
-      assert.match(err.message, /20/);
-      return true;
-    },
-  );
+  const expanded = await loadConfig(atCeil);
+  assert.equal(expanded.config.wake.heartbeatTargetMeanMin, 20, '等于 ceil 的目标均值现在是合法值');
+  assert.equal(expanded.config.wake.heartbeatCeilMin, 35, '有效 ceil 自动扩到 target + (原 ceil − floor)');
 
   // ③ 只把下限调大、没写目标均值：默认 45 与 floor 冲突 ⇒ 也要报错，并说清这个 45 是**代码默认值**
   const floorOnly = await freshDir(t);
@@ -680,31 +686,37 @@ test('心跳目标均值 ≤ 下限 / ≥ 上限：报配置错，消息里带�
       assert.match(err.message, /50/, '下限的值');
       assert.match(err.message, /90/, '上限的值');
       assert.match(err.message, /代码默认值/, '要说清 45 是从哪来的，否则像是他自己填错了');
-      // "能填的范围"必须是两条约束的**交**：floor<目标<ceil 给 51~89，本字段自身限定 5~60
-      // ⇒ 真正能填的是 51~60。只报 51~89 会给出一个填进去照样报错的范围（实测踩过）。
-      assert.match(err.message, /51~60/, '报出来的范围要取交集（51~89 ∩ 5~60 = 51~60）');
-      assert.doesNotMatch(err.message, /51~89/, '不许报一条越出本字段自身范围的"出路"');
+      // 取消 59 分钟上限后，floor=50 / ceil=90 时能填的是 ≥51；不再有 51~60 的交集限制。
+      assert.match(err.message, /≥ 51/, '报出可填下限 51');
+      assert.doesNotMatch(err.message, /51~60/, '不再受旧的 5~60 上限');
       return true;
     },
   );
 });
 
-test('心跳目标均值：外层合理范围 5~60，越界报错（与边界值无关的那一层）', async (t) => {
-  for (const target of [4, 61]) {
+test('心跳目标均值：下限仍是 5；61/120 分钟以上不再报错（取消 59 分钟限制）', async (t) => {
+  const low = await freshDir(t);
+  await writeRawConfig(low, {
+    wake: { heartbeatFloorMin: 1, heartbeatCeilMin: 120, heartbeatTargetMeanMin: 4 },
+    timezone: 'Asia/Shanghai',
+  });
+  await assert.rejects(
+    () => loadConfig(low),
+    (err: unknown) => {
+      assert.ok(err instanceof ConfigError, '4 仍必须被下限 5 挡住');
+      assert.equal(err.where, 'wake.heartbeatTargetMeanMin');
+      return true;
+    },
+  );
+  for (const target of [61, 120, 180]) {
     const dir = await freshDir(t);
     await writeRawConfig(dir, {
       wake: { heartbeatFloorMin: 1, heartbeatCeilMin: 120, heartbeatTargetMeanMin: target },
       timezone: 'Asia/Shanghai',
     });
-    await assert.rejects(
-      () => loadConfig(dir),
-      (err: unknown) => {
-        assert.ok(err instanceof ConfigError, `${target} 必须被 5~60 那一层挡住`);
-        assert.equal(err.where, 'wake.heartbeatTargetMeanMin');
-        assert.match(err.message, /5\.\.60/, '报错要说清可填范围');
-        return true;
-      },
-    );
+    const { config } = await loadConfig(dir);
+    assert.equal(config.wake.heartbeatTargetMeanMin, target, `${target} 分钟应原样生效`);
+    assert.ok(config.wake.heartbeatCeilMin > target, '有效 ceil 必须自动扩展，保证 α 可解到目标');
   }
 });
 

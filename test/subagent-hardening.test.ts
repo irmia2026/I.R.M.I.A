@@ -41,7 +41,7 @@ const PARENT_TOOLS = [
   'safe_write', 'safe_edit', 'multi_edit', 'safe_rollback',
   'http_get', 'http_post', 'http_download', 'web_search',
   'speak', 'send_media', 'read_channel',
-  'pwsh', 'delegate', 'task', 'subagent',
+  'pwsh', 'task', 'subagent',
 ];
 
 interface Fixture {
@@ -190,8 +190,7 @@ test('纵深防御：注入的恶意 Profile 也过运行期 capability 闸', as
   }
   assert.notEqual(childDeps!.registry.get('safe_read'), null);
   assert.notEqual(childDeps!.registry.get('http_get'), null, '可授予 capability 不受影响');
-  assert.notEqual(childDeps!.registry.get('delegate'), null, '递归 schema 保留（执行期拒绝）');
-  assert.notEqual(childDeps!.registry.get('subagent'), null, '合并后的 subagent schema 也保留（执行期拒绝）');
+  assert.notEqual(childDeps!.registry.get('subagent'), null, '合并后的 subagent schema 保留（执行期拒绝）');
   const events = await fx.readAll();
   assert.ok(events.some((event) => event.type === 'subagent/report'
     && (event.data as {kind: string}).kind === 'progress'));
@@ -245,7 +244,7 @@ test('capability 展开：read/network 只发对应工具，write 只在 own wor
   const net = await fx.manager.delegate({task: '联网', profileId: 'net'}, {callId: 'net', turn: 1});
   await waitFor(() => fx.manager.status(net.agentId)?.status === 'completed');
   const netTools = captured[0]!.registry.names().sort();
-  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'http_get', 'http_post', 'http_download', 'web_search', 'report', 'delegate', 'task', 'subagent']) {
+  for (const name of ['safe_read', 'read_blob', 'grep', 'find', 'http_get', 'http_post', 'http_download', 'web_search', 'report', 'task', 'subagent']) {
     assert.ok(netTools.includes(name), `net 应含 ${name}`);
   }
   assert.equal(netTools.includes('safe_write'), false, 'read/network 不发写工具');

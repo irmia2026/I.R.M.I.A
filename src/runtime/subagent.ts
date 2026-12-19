@@ -827,6 +827,7 @@ function describeReason(reason: TurnEndReason): string {
     case 'blocked': return `被阻塞（${reason.by}）`;
     case 'aborted': return `已取消（${reason.cause}）`;
     case 'interrupted': return '被中断';
+    case 'deferred': return '让位给新消息';
     case 'incomplete': {
       if (reason.reason === 'content_filter') return '输出被内容策略截断（content_filter）';
       return reason.code === undefined ? '未说完（已收部分保留）' : `未说完（已收部分保留 · ${reason.code}）`;

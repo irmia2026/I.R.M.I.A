@@ -1043,7 +1043,7 @@ export class PluginHost {
       ...(request.model === undefined ? {} : { model: request.model }),
       ...(request.instructions === undefined ? {} : { instructions: request.instructions }),
     });
-    return outcome.systemSuffix;
+    return outcome.systemSuffix.trim() === '' ? '' : `[插件附加指令]\n${outcome.systemSuffix}`;
   }
 
   /**

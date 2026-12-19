@@ -290,7 +290,7 @@ async function makeManager(t: TestContext): Promise<WorkerFixture> {
   const registry = new ToolRegistry();
   for (const name of [
     'safe_read', 'read_blob', 'grep', 'find', 'safe_write', 'safe_edit', 'multi_edit', 'safe_rollback',
-    'vision_read', 'vision_query', 'report', 'delegate', 'subagent', 'task', 'pwsh',
+    'vision_read', 'report', 'subagent', 'task', 'pwsh',
   ]) {
     registry.register(parentTool(name));
   }

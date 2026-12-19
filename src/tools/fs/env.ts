@@ -11,6 +11,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { killProcessTree, spawnManagedProcess } from '../../process/kill-tree.ts';
 
 import { buildSkipSet } from './search-core.ts';
 import { DEFAULT_MAX_EDIT_BYTES } from './edit-core.ts';
@@ -44,6 +45,7 @@ export interface FsEnv {
   skipDirs: ReadonlySet<string>;
   /** 只读区前缀（工作区相对路径）：写工具拒绝落在其中的目标（design.md §4.19 技能目录） */
   readOnlyPrefixes: readonly string[];
+  readOnlyRoots: Readonly<Record<string, string>>;
   /** 每个只读区前缀 → "那该走哪条路"（拒绝消息里那句可操作的话；见 types.ts 的 readOnlyHints） */
   readOnlyHints: Readonly<Record<string, string>>;
   /** 受保护文件绝对路径（钩子配置等「防护自身定义」）：写入口一律拒绝，读不受限 */
@@ -70,8 +72,13 @@ const DEFAULT_READ_ONLY_HINTS: Readonly<Record<string, string>> = {
  *   · `<dataDir>/skills/`——**技能实体的家**（v79，与 persona/ 同级；仓库/安装目录里的
  *     `skills/` 只是出厂种子，见 `skill/seed.ts`）。
  *
- * **刻意不含 `workspace/`**：仓库根真的有一个同名目录（`http_download` 的落点），
- * 别名它会在两处同名目录之间制造歧义——那个问题归"描述说清根在哪"，不归别名表。
+ * **`data/` 与 `workspace/` 也在表里**（2026-11-24）：数据目录搬到安装目录外之后，
+ * 模型写 `data/workspace/tmp/...`、`data/browser/...`、`workspace/CHECK.md` 分别指
+ * 工作根、数据目录下的浏览器目录、工作根本身。以前刻意不别名 `workspace/`，理由是仓库根
+ * 还有一个同名目录；实测这些写法落在工作根下会解析成 `<workspace>/workspace/...`、
+ * `<workspace>/data/...`（嵌套一层，读不到）。它们用 `always`：根名没有"主根碰巧也有"
+ * 这一说。`data/` 只列已知的具名子树，不列整个数据根——否则通用写工具就够得到
+ * `data/config.json`、`data/.keys.json`。
  */
 export const MEMORY_DIR_NAME = 'MEMORIES';
 export const DIARY_DIR_NAME = 'diary';
@@ -84,19 +91,20 @@ export const PERSONA_DIR_NAME = 'persona';
 export const SKILLS_DIR_NAME = 'skills';
 
 function killTree(child: ChildProcess): void {
+  if (process.platform !== 'win32') {
+    killProcessTree(child);
+    return;
+  }
   const pid = child.pid;
   if (pid === undefined) return;
-  if (process.platform === 'win32') {
-    try {
-      // Windows 没有进程组信号，必须借 taskkill /T 才能连子进程一起收掉
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.on('error', () => undefined);
-    } catch {
-      // taskkill 不可用就退到普通 kill，至少收掉主进程
-    }
+  try {
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    killer.on('error', () => undefined);
+  } catch {
+    // If taskkill is unavailable, at least stop the direct child.
   }
   try {
     child.kill('SIGKILL');
@@ -138,7 +146,7 @@ export function runProcessDefault(
   return new Promise<ProcessResult>((resolve) => {
     let child: ChildProcess;
     try {
-      child = spawn(command, args, {
+      child = spawnManagedProcess(command, args, {
         cwd: options.cwd,
         // 「请它按 UTF-8 写」只在这一个地方拼（`util/bytes-text.ts` 的 utf8ConsoleEnv）：
         // rg / es.exe 对这两个变量闻所未闻，加了无害；真正的价值是同一个环境给到
@@ -248,9 +256,20 @@ export function pathAliasesFor(
 ): readonly PathAlias[] {
   const data = dataDir ?? join(ctx.workspaceRoot, 'data');
   return [
+    // 根名本身就是数据目录/工作根：`workspace/CHECK.md`、`data/workspace/tmp/...` 必须落到
+    // 工作根上，不能因为工作根下还有一个同名目录就嵌套一层。`data/` 只放**已知的具名子树**，
+    // 不放整个数据根——`data/config.json`、`data/.keys.json` 这类文件不该被通用写工具够到。
+    { prefix: 'workspace', root: ctx.workspaceRoot, mode: 'always' },
+    { prefix: 'data/workspace', root: ctx.workspaceRoot, mode: 'always' },
+    { prefix: 'data/browser', root: join(data, 'browser'), mode: 'always' },
+    { prefix: 'data/subagents', root: join(data, 'subagents'), mode: 'always' },
+    { prefix: 'data/skills', root: join(data, SKILLS_DIR_NAME), mode: 'always' },
+    { prefix: 'data/persona', root: join(data, PERSONA_DIR_NAME), mode: 'always' },
     { prefix: MEMORY_DIR_NAME, root: join(data, 'workspace', MEMORY_DIR_NAME) },
     { prefix: DIARY_DIR_NAME, root: join(data, 'workspace', DIARY_DIR_NAME) },
     { prefix: PERSONA_DIR_NAME, root: join(data, PERSONA_DIR_NAME) },
+    // 大结果回读的具名路径不依赖工作区与数据目录的相对位置。
+    { prefix: 'blobs', root: join(data, 'blobs'), mode: 'alias-first' },
     /**
      * 技能目录（v79）：模型读正文的写法一个字节都没变，还是 `skills/<name>/SKILL.md`，
      * 但它现在解析到**数据目录**里的那一份——技能实体住在那里（与 persona/ 同级）。
@@ -261,6 +280,7 @@ export function pathAliasesFor(
      * 数据目录里没有这一份时照旧退回主根，所以"开发目录里 data 被清过"仍然读得到。
      */
     { prefix: SKILLS_DIR_NAME, root: join(data, SKILLS_DIR_NAME), mode: 'alias-first' },
+    { prefix: '.agents/skills', root: join(data, '.agents', 'skills'), mode: 'alias-first' },
   ];
 }
 
@@ -297,6 +317,7 @@ export function createEnv(options: FsToolOptions = {}, overrides: Partial<FsTool
     maxEditBytes: options.maxEditBytes ?? DEFAULT_MAX_EDIT_BYTES,
     skipDirs,
     readOnlyPrefixes: options.readOnlyPrefixes ?? DEFAULT_READ_ONLY_PREFIXES,
+    readOnlyRoots: options.readOnlyRoots ?? {},
     // 提示按前缀合并：装配层只补它新增的那几个前缀，默认那两条技能目录的说明不会因此丢掉
     readOnlyHints: { ...DEFAULT_READ_ONLY_HINTS, ...(options.readOnlyHints ?? {}) },
     protectedPaths: options.protectedPaths ?? [],

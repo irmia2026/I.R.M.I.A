@@ -25,9 +25,9 @@ import type { PreparedAffect } from '../affect/types.js';
  *   （事件流一次 + 尾部新输入一次），且相邻两步的请求不再构成前缀关系，KV cache 全 miss。
  * - `wakeEvent` 只在 turn 的首 step 传。后续 step 的 wake 事件已在事件流里按 seq 渲染。
  *
- * 一批多条唤醒输入的取舍：render 每轮只接受一个 `wakeEvent`，所以只有批内首条走参数通道，
- * 其余仍留在事件流里按 seq 渲染——信息不丢，代价是首步的输入顺序与日志顺序不完全一致。
- * 单条唤醒（定时器、CLI 注入、webhook 的主流形态）不受影响，前缀关系完好。
+ * 一批多条唤醒输入：render 每轮只接受一个 `wakeEvent`，批内其余仍留在事件流里按 seq 渲染。
+ * v98 起它们按同一个 `input/claimed` 批次合成**一条 user utterance**（见 `docs/message-burst-design.md`）；
+ * turn 开始后新到的同会话消息不再进这一轮，等本 turn 收尾后由下一拍整批处理。
  *
  * 对给定接口的构造性补充（全部可选，默认值即安全默认）：
  * - `lane` / `modelVisibility` / `workspaceRoot` / `signal` / `isolation`：
@@ -56,7 +56,7 @@ import { isDsClientError, isReasoningEchoRejection } from '../model/ds-client.ts
 // **400 飞行记录器**（2026-10-22）：把"被拒的那一发"的现场提炼成一条 internal 事件。
 // 判据（`serverRejectionOf`）与脱敏/区段口径都在那个模块里，本文件只负责"什么时候写、写哪份"。
 import { rejectRecordOf, serverRejectionOf } from '../model/reject-record.ts';
-import type { HistoryAppendBaseline, MachineFacts, MaintenanceWindowNote, PinnedWake, RenderChannelContext, RenderImageRef, RenderPersona, RenderedRequest, TurnBlockFacts, UsageFacts } from '../model/render.js';
+import type { HistoryAppendBaseline, MaintenanceWindowNote, PinnedWake, RenderChannelContext, RenderImageRef, RenderPersona, RenderedRequest, TurnBlockFacts } from '../model/render.js';
 import { RENDER_VERSION, assertReasoningEchoIntegrity, clipTaskTitle, historyAppendCheckOf, reasoningEchoBudgetOf, render, renderWake, stateBytesOf } from '../model/render.ts';
 import type { ReasoningEchoDropGroup, ReasoningEchoPolicy, ReasoningEchoRepair } from '../model/render.ts';
 import { DEFAULT_STATE_BUDGET_BYTES } from '../config/config.ts';
@@ -65,9 +65,9 @@ import {
   type AuditedCall, type CacheBreakThresholds, type ContextBreakdown,
 } from '../model/context-audit.ts';
 import type { ContactFacts } from '../model/self-brief.ts';
-import type { BalanceFacts } from '../model/deepseek-balance.ts';
 import { renderMentionNote } from '../model/self-brief.ts';
-import { sidOf } from '../channel/sessions.ts';
+import { normalizeSid, sidOf } from '../channel/sessions.ts';
+import { userInputSender, userInputSession, userInputSummary, type NewUserInput } from '../channel/user-input.ts';
 // 待办清单的唯一载体是 STATE 的两节（见 persona/todo-state.ts）：任务卡只从那里读
 import { currentTaskTitle, openTodoItems } from '../persona/todo-state.ts';
 import type { RelationshipNote } from '../persona/relationship.ts';
@@ -504,6 +504,7 @@ export interface AgentLoopBudget {
 export type CompactionWarning = NonNullable<CompactionDecision['data']['warning']>;
 
 export interface AgentLoopDeps {
+  relationshipScope?: string | null;
   /** Host-controlled light evaluator. Never changes wake/heartbeat gating. */
   affectBeforeStep?: (args:{turn:number;step:number;firstStep:boolean;wakeEvents:readonly AppEvent[];events:readonly AppEvent[];signal?:AbortSignal})=>Promise<void>;
   /** Owner-source light intimacy judgement; host runs it once per turn on firstStep. */
@@ -573,6 +574,8 @@ export interface AgentLoopDeps {
    * 插话才算被打断。目前只有 `speak` 消费它。
    */
   interruptEpoch?: () => number;
+  /** Explicit correction queued for this child execution, beyond its current input. */
+  hasPendingSteering?: () => boolean;
   /** 进模型清单的工具口径；默认 {}，即 destructive 工具默认不列（§4.10 第三级门） */
   modelVisibility?: ListForModelOptions;
   /**
@@ -598,10 +601,9 @@ export interface AgentLoopDeps {
   /**
    * 「这条唤醒是**框架自己的动作**、不是给人的输入」的判定，由宿主注入（2026-10-11 加）。
    *
-   * **为什么需要它**：`claimDeliveredInputs()` 的判据是"送进这一份请求的输入＝她看见了"，
-   * 而它原先只看 `pending` 的 seq（到没到、本 turn 记过没有），**一个字节都不看 payload**。
-   * 于是每日记忆整理的唤醒（`{kind:'memory-maintain'}`）在 turn 跑着的时候到达时被当普通输入
-   * 销账 + 送进请求体：turn 正常跑完 ⇒ 没有安全网 ⇒ **那条唤醒永久消失**。
+   * **为什么需要它**：框架自己的动作（例如每日记忆整理）不能按普通用户输入进请求体，
+   * 也不能被本 turn 半路认领——它必须留在 `pending` 里，由下一拍的 `memoryMaintainWake`
+   * 在开轮之前认走。判据不是"到没到"而是"这是什么"。
    * 实测 10-08 那一天：`memory/maintained` 全窗口唯一缺的就是它，`diary/2026-10-08.md` 永久没有
    * （10 次自动 cron 丢 1 次；见 `_ops-light2\REPORT.md` ③）。
    *
@@ -706,16 +708,7 @@ export interface AgentLoopDeps {
    * 缺省取 `DEFAULT_STATE_BUDGET_BYTES`：漏传时按出厂口径判，而不是"永不提醒"。
    */
   stateBudgetBytes?: number;
-  /**
-   * **维护窗口那条信号**（2026-10-11，此刻层 `维护窗口：` 那一行）。
-   *
-   * 宿主在轮首算一次（`real-loop` 的 `maintenanceWindowFor` → `render.ts` 的
-   * `maintenanceWindowOf`），循环层只把那一格**原样转手**——判据要的时钟、事件、投影与
-   * "上一次窗口"，渲染层一样都拿不到（缓存铁律 1：它不读环境值、不读时钟）。
-   *
-   * **一轮之内它是常量**：所以此刻层这一行不会逐 step 抖，前缀照旧命得中。
-   * 缺省/`null` = 这一轮不是窗口 ⇒ **整行不出现**（子代理、重放、诊断，以及绝大多数轮次）。
-   */
+  /** 轮首判定的维护窗口，供 compaction/decision 观测。 */
   maintenanceWindow?: MaintenanceWindowNote | null;
   /**
    * **本轮那条压缩预警的账**（2026-10-15）：宿主在 prepare 段判完"这一拍该不该叫醒她整理"，
@@ -751,17 +744,6 @@ export interface AgentLoopDeps {
    * 子代理就属于这种情形：发言是主循环的事，它不需要知道往哪儿发。
    */
   contact?: ContactFacts | null;
-  /**
-   * 本机事实（此刻层 `本机：` 一行的素材，见 MachineFacts）：磁盘余量、进程已运行多久、工作根。
-   *
-   * 由**宿主**算好（real-loop 读 os/fs 一次），循环层只转手——渲染层不读环境值，这是与
-   * `contact` / `skillCatalog` 同一条纪律。不配即该行写"未知"（子代理、重放、诊断都是这种情形）。
-   */
-  machine?: MachineFacts | null;
-  /** 用度事实（此刻层 `用度：` 一行的素材，见 UsageFacts）：投影折叠结论 + 生效日上限。不配即"未知" */
-  usage?: UsageFacts | null;
-  /** DeepSeek 余额快照；非 DeepSeek 端点或尚未取到时不出现。 */
-  balance?: BalanceFacts | null;
   /**
    * 「这条通道消息豁免吗」——规则层那条**渲染期现算**的出口要问的判据，由宿主传（2026-10-04）。
    *
@@ -1022,6 +1004,9 @@ export interface TurnTiming {
  * `wakeEvent` 取该 turn 认领的首条输入（仅首 step）。
  */
 export interface RequestDerivation {
+  relationshipScope?: string | null;
+  /** 不进入本份请求的用户输入 seq（v98，见 `RenderInput.frozenUserWakeSeqs`）。 */
+  frozenUserWakeSeqs?: readonly number[];
   affectLine?: string | null;
   intimacyLine?: string | null;
   /** 静态规范是否进前缀（看 config.enabled；回放读 step 收据） */
@@ -1076,11 +1061,6 @@ export interface RequestDerivation {
    * 重放与预览都从**当时生效的那份配置**里取同一个数，所以三处判据一致。
    */
   stateBudgetBytes?: number;
-  /**
-   * **本轮那条维护窗口信号**（2026-10-11，见 AgentLoopDeps.maintenanceWindow / RenderInput）：
-   * 宿主在轮首算好递进来，循环层每步原样转手。缺省 = 不是窗口 ⇒ 此刻层那一行整行不出现。
-   */
-  maintenanceWindow?: MaintenanceWindowNote | null;
   /** 联络事实（状态层素材，见 AgentLoopDeps.contact） */
   contact?: ContactFacts | null;
   /**
@@ -1088,12 +1068,6 @@ export interface RequestDerivation {
    * 逐字段比对、逐字节不变的那些这一次不发。缺省 null ⇒ 每个字段都发。
    */
   previousNowLayer?: string | null;
-  /** 本机事实（此刻层 `本机：` 素材，见 AgentLoopDeps.machine）：宿主算好，循环层只转手 */
-  machine?: MachineFacts | null;
-  /** 用度事实（此刻层 `用度：` 素材，见 AgentLoopDeps.usage）：投影 + 生效上限，宿主算好 */
-  usage?: UsageFacts | null;
-  /** DeepSeek 余额快照（此刻层 `余额：` 素材，宿主余额服务提供） */
-  balance?: BalanceFacts | null;
   /**
    * 「这条通道消息豁免吗」的判据（见 AgentLoopDeps.warnExempt）：重建与运行期都要带着它，
    * 否则"同一批事件"在两边会渲染出不同的字节（一边贴了那句规则提示、一边没贴）。
@@ -1229,6 +1203,8 @@ export function deriveRequest(input: RequestDerivation): RenderedRequest {
   );
   const rendered = render({
     events: [...input.events],
+    ...(input.relationshipScope === undefined ? {} : { relationshipScope: input.relationshipScope }),
+    ...(input.frozenUserWakeSeqs === undefined ? {} : { frozenUserWakeSeqs: input.frozenUserWakeSeqs }),
     persona,
     tools: input.tools,
     wakeEvent: input.wakeEvent,
@@ -1273,17 +1249,7 @@ export function deriveRequest(input: RequestDerivation): RenderedRequest {
     // 多出来的那一截是幻影字节，不该把一份其实没超的 STATE 报成超限（见 stateBytesOf 的注释）。
     stateBytes: stateBytesOf(persona.state),
     stateBudgetBytes: input.stateBudgetBytes ?? DEFAULT_STATE_BUDGET_BYTES,
-    // 维护窗口（2026-10-11）：**原样转手**——判据不在这里（渲染层是纯函数，它不读时钟、
-    // 不读事件、不自己记"上次窗口是什么时候"），宿主轮首算一次，每个 step 拿到的是同一条。
-    // 缺省 = 不是窗口 ⇒ 此刻层那一行整行不出现（重放/子代理/诊断都是这一支）。
-    maintenanceWindow: input.maintenanceWindow ?? null,
     contact: contactWithWakeStamp(input.contact ?? null, input.wakeEvent, input.timezone),
-    // 本机与用度：与 contact 同一条纪律——**渲染层不读环境值**，所以磁盘余量、进程已运行多久、
-    // 今日用量这些只能由拿得到 os/fs/投影的调用方算好递进来；缺省（重放、子代理、诊断）时
-    // 此刻层那两行写"未知"，不抛也不编。
-    machine: input.machine ?? null,
-    usage: input.usage ?? null,
-    balance: input.balance ?? null,
     // 豁免判据（见 AgentLoopDeps.warnExempt）：**显式传**给渲染入参——渲染层不读盘、不判据，
     // 只用这个函数（唯一实现仍是 WarnExemptBook.isExempt）。缺省 = 谁都不豁免：子代理、诊断、
     // 以及不带它的旧调用点都走这一支，渲染结果与引入它之前逐字节相同。
@@ -1386,6 +1352,11 @@ export class TurnRunner {
   private step = 0;
   private spoke = false;
   /**
+   * 本轮 speak 真被人打断过：step 收尾必须 `deferred`，不能继续下一步。
+   * 回执里那句“这一轮到此为止”不能只靠模型自觉。
+   */
+  private deferredByInterruption = false;
+  /**
    * 本 turn **最后一段非空的思维链**（只给 `idleReason.note` 取"她那句话"用，2026-10-19）。
    *
    * 为什么不是 `message/assistant.text`：对外的文本一旦非空就 `spoke = true`（见下面的 `runStep`），
@@ -1403,8 +1374,8 @@ export class TurnRunner {
    * 里已经没有它们了（认领即从 pending 删除），所以只能在认领那一刻记下来。
    */
   private readonly claimedCounts = new Map<number, number>();
-  /** 本 turn 中途插进来、已经被送进某一份请求的唤醒 seq（避免重复落账，见 claimDeliveredInputs） */
-  private readonly claimedMidTurn = new Set<number>();
+  /** 日志里出现过的 `input/claimed` 全量 seq（v98：判断一条 pending 是否已经进过某份请求）。 */
+  private readonly claimedSeqs = new Set<number>();
   /**
    * 钩子产生、尚未注入的附加上下文（design §4.19 第 4 条）。
    * 与软阈值提示同一条尾部 developer 通道：只追加，不改已渲染历史。
@@ -1705,8 +1676,6 @@ export class TurnRunner {
     const start = this.write('turn/start', { turn: this.turn }, { sync: true });
     // 压缩的闸蔽点就用本 turn 的起始 seq（§4.13：闸蔽段由 coveredUpToSeq 唯一确定）
     this.turnStartSeq = start.seq;
-    // 上一轮中途插入的唤醒记在集合里；新的一轮重新开始记（它只用来防同一轮重复落账）
-    this.claimedMidTurn.clear();
 
     const claimed = this.claimInput();
     // 没有输入可认领：无事可做。仍写 turn/start + turn/end，让"空拍"在日志里有据可查
@@ -1722,7 +1691,7 @@ export class TurnRunner {
     // docs/design.md 的「试过并废掉的口径：回复必要性门」。
     const wakeText = this.wakeText();
     const injected = await this.runWakeHooks(wakeText);
-    if (injected !== null) this.hookContext.push(injected);
+    this.addHookContext('唤醒钩子', injected);
 
     // 记忆选材（B2）：写在第一个 step/start 之前（轮首），所以
     // `deriveRequest`/重放按 `seq < step/start.seq` 取得到它。
@@ -1746,6 +1715,7 @@ export class TurnRunner {
 
   /** 返回非 null 表示本 turn 到此结束；null 表示带上工具结果继续下一步 */
   private async runStep(firstStep: boolean): Promise<TurnEndReason | null> {
+    if (Boolean(this.deps.signal?.aborted)) return { kind: 'aborted', cause: this.abortCause() };
     // 重新对齐日志：本 step 的请求必须由日志派生（别人写进来的事件也要看得见）
     await this.syncEvents();
     // **申请单拾取（2026-10-21）**：turn 运行期间 tick 整拍被丢（`tickInFlight`），她中途递的
@@ -1758,6 +1728,8 @@ export class TurnRunner {
     // 放在 `stepStartedMs` 之前是刻意的：那一段是网络/落盘，不是模型调用，不该混进
     // "这一步花了多久才失败"那个刻度（180s 那批事故全靠它认）。
     await this.prewarmStepImages();
+    if (Boolean(this.deps.signal?.aborted)) return { kind: 'aborted', cause: this.abortCause() };
+    if (!firstStep && this.shouldDeferForInput('session')) return { kind: 'deferred' };
     // **这一 step 的实测起跳点**（2026-10-16 加）：失败路径原来把 `durationMs` 写死 0
     // （`failStep` 里那一行），于是"这一步花了多久才失败"在日志上永远是 0——
     // 而 180s 那批事故全靠这个字段才认出"精确贴着 180s"是**我们自己的定时器**。
@@ -1766,8 +1738,6 @@ export class TurnRunner {
     // 重试计数基线：成功路径原先恒写 0（见 accountStep 的注释）。本轮订阅把所有重试累加，
     // 这里取一次快照，这一 step 的 retryCount = 之后新增的那些。
     const retriesBeforeStep = this.retryCount;
-    // **送进这一份请求的输入＝她看见了**：中途插进来的唤醒在这里销账（见 claimDeliveredInputs）
-    this.claimDeliveredInputs();
     const step = this.step;
     if (this.deps.affectBeforeStep !== undefined) {
       // The host may append internal affect events. A failed evaluation must never block heavy.
@@ -1808,12 +1778,10 @@ export class TurnRunner {
     let request = this.deriveAt({ wakeEvent, pinnedWake, step, now, model, softHint });
     const contextVerdict = this.deps.contextGuard?.(request, this.lastSuccessfulCall?.inputTokens ?? null) ?? null;
     if (contextVerdict !== null) return contextVerdict;
-    // 记下**上一步完整的那一层**（v69；v66 起是"真正发出去的那一层"）：下一步据此逐字段
-    // 比对、不变的不发。取的是渲染结果里的 `nowLayerFull`（**未经增量裁剪**的原文）——
-    // 取裁剪后的那一份，被省掉的字段下一步就会当成"上一步没有它"重发一遍（隔步重发）。
-    this.previousNow = request.nowLayerFull;    this.write('step/start', {
+    this.write('step/start', {
       turn: this.turn,
       step,
+      ...(this.deps.relationshipScope === undefined ? {} : { relationshipScope: this.deps.relationshipScope }),
       model,
       lane: this.lane,
       renderVersion: RENDER_VERSION,
@@ -1872,6 +1840,8 @@ export class TurnRunner {
       result = rescued.result;
       request = rescued.request;
     }
+    // 同一步的重试共用原基线，下一步才采用这一份完整的字段值。
+    this.previousNow = request.nowLayerFull;
 
     // **失败判据的唯一来源**（客户端合同，见 `DsStreamResult.failure` 的注释）：
     // `failure !== null` ⇔ 这次调用没有正常收尾 —— 上游终态 `response.failed` 与"没收到终态"
@@ -1906,7 +1876,7 @@ export class TurnRunner {
 
     // 单步刹车（§4.6 单 step 层）：超出上限的调用不执行，返回值是被拦下的条数
     let overLimit = 0;
-    if (calls.length > 0) overLimit = await this.executeCalls(step, calls);
+    if (calls.length > 0) overLimit = await this.executeCalls(step, calls, request.context.builtAtSeq);
 
     this.write('step/end', { turn: this.turn, step, toolCalls: calls.length }, { sync: true });
     // 观测类事件（budget/consumed、tool/zombie）在 step 边界统一落盘
@@ -1965,6 +1935,13 @@ export class TurnRunner {
      */
     if (result.incompleteReason === 'content_filter') {
       return { kind: 'incomplete', reason: 'content_filter' };
+    }
+    // v98：工具已经跑完，而入轮后到达的同会话消息还在队列里。本 turn 到此收住，
+    // 把它们留给下一拍作为一个完整批次；不认领、不 requeue，工具结果与已发内容都保留。
+    // v99：speak 真被打断时（尤其 GUI 轮被 QQ 插话、定时器/心跳轮被插话）也必须停，
+    // 不能等下一次 speak 又被同一条 pending 消息打断。
+    if (calls.length > 0 && this.shouldDeferForInput('session')) {
+      return { kind: 'deferred' };
     }
     return calls.length === 0 ? { kind: 'completed' } : null;
   }
@@ -2270,7 +2247,7 @@ export class TurnRunner {
 
   // ── 工具执行 ──
 
-  private async executeCalls(step: number, calls: readonly ToolCallRequest[]): Promise<number> {
+  private async executeCalls(step: number, calls: readonly ToolCallRequest[], requestSeq: number | undefined): Promise<number> {
     // 单步刹车：超限部分不执行（§4.6「停止本 step」）。返回值＝被拦下的调用数。
     const limitOf = this.deps.budget?.stepCallLimit;
     const limit = limitOf === undefined ? calls.length : Math.max(0, Math.trunc(limitOf()));
@@ -2358,6 +2335,19 @@ export class TurnRunner {
       turn: this.turn,
       step,
       workspaceRoot: this.workspaceRoot,
+      observationScope: `${this.turnStartSeq}:${this.deps.parentCallId ?? 'main'}`,
+      newUserInput: (sid) => this.pendingSpeakInput(sid, requestSeq),
+      // speak 真被打断时置位；本 step 收尾据此直接 deferred，不再给模型下一次 speak 机会。
+      deferTurn: () => { this.deferredByInterruption = true; },
+      isTurnDeferred: () => this.deferredByInterruption,
+      // 首个 speak 保留目标会话判定与打断回执；后续工具组由循环统一让位。
+      shouldDefer: (head, afterGroup) => (afterGroup || head.name !== 'speak') && this.shouldDeferForInput('sender'),
+      onToolSkipped: (call, result) => {
+        // 没派发的调用只写一条原子的回执，避免消费人审许可或被恢复误判为悬空操作。
+        this.write('tool/skipped', {
+          turn: this.turn, step, ...call, content: result.content,
+        }, { sync: true });
+      },
       // 活动边界（trust.mode）：与 workspaceRoot 一起进 ExecutionContext，执行器原样放进
       // 每个 ToolContext。**条件展开**是必要的：`undefined` 与"不存在"在这里必须同义
       // （exactOptionalPropertyTypes 下显式赋 undefined 与缺省不是一回事，而语义上是一回事）。
@@ -2369,17 +2359,16 @@ export class TurnRunner {
       // 钩子拒绝的落库通道：被拦的调用不进 tool/call，但「碰过一道门且被拒」必须留痕
       onPolicyDenied: (call, rule, reason) => { this.recordPolicyDenied(call, rule, reason); },
       // 钩子附加文本回流：与 Wake 注入同一条尾部 developer 通道
-      onHookContext: (text) => { this.hookContext.push(text); },
+      onHookContext: (text, point) => {
+        this.addHookContext(point === 'PreToolUse' ? '工具前钩子' : '工具后钩子', text);
+      },
     };
     if (this.deps.hooks !== undefined) ctx.hooks = this.deps.hooks;
     if (this.deps.planGate !== undefined) ctx.planGate = this.deps.planGate;
     if (this.deps.signal !== undefined) ctx.signal = this.deps.signal;
-    // 有人插话的计数读取器：turn 级，整轮共用一条（speak 是唯一消费它的工具）
-    // 销账口与它同门：没有计数器的装配（子代理链、单机调用）根本判不出"被打断"，
-    // 也就没有"她已经看见了这条"这件事可记。
+    // 兼容旧的计数读取器；生产 speak 优先使用上面按请求水位与目标会话判断的新输入探针。
     if (this.deps.interruptEpoch !== undefined) {
       ctx.interruptEpoch = this.deps.interruptEpoch;
-      ctx.claimInterruption = (wakeSeq) => { this.claimInterruption(wakeSeq); };
     }
     if (this.deps.modelVisibility !== undefined) ctx.modelVisibility = this.deps.modelVisibility;
     if (this.deps.isolation !== undefined) ctx.isolation = this.deps.isolation;
@@ -2530,6 +2519,10 @@ export class TurnRunner {
     } catch {
       return null;
     }
+  }
+
+  private addHookContext(label: string, text: string | null): void {
+    if (text !== null && text.trim() !== '') this.hookContext.push(`[${label}] ${text}`);
   }
 
   /** 取走待注入的钩子上下文（取走即清空：同一条文本只注入一次，重复注入只是噪音） */
@@ -3051,91 +3044,60 @@ export class TurnRunner {
     return { wakeSeqs, claimCounts };
   }
 
-  /**
-   * 中途插话的销账：她**看见**了一条打断她的输入，把它补记到本轮账上。
-   *
-   * 为什么账要能分批记：认领本来是 turn 开始时记一次（`claimInput`），而中途到的唤醒从没进过
-   * 那一笔；她因为看见它才被打断，可它一直留在待办里——`turn/end` 只清账上的那些，
-   * 于是它下一轮又被认领，同一个问题再答一遍（docs/review.md「未了结」的实测事故）。
-   *
-   * 为什么由 speak 的打断分支触发、而不是"有人开口"就销账：`noteUserSpoke` 在她没发言时
-   * 同样会跑，在那里销账会把一条她根本没看见的消息整个吞掉——比重复回答严重得多。
-   *
-   * 前提（fold 侧）：`claimedByTurn[turn]` 已是**并集**。否则这条补记会抹掉本轮原有的账，
-   * 而那份账是"turn 异常中断时据以退回输入"用的——抹掉它等于丢掉她真正消化过的输入。
-   */
-  private claimInterruption(wakeSeq: number): void {
-    const item = this.projection.pending.find(p => p.wakeSeq === wakeSeq);
-    const count = item?.claimCount ?? 0;
-    this.claimCountsSeen(wakeSeq, count);
-    this.write('input/claimed', {
-      turn: this.turn,
-      wakeSeqs: [wakeSeq],
-      claimCounts: [count],
-    }, { sync: true });
-  }
-
-  /** 记下这次认领的次数（整轮失败时按它算退回次数）——只增不改：同一 seq 反复认领时留最早那个 */
-  private claimCountsSeen(wakeSeq: number, count: number): void {
-    if (!this.claimedCounts.has(wakeSeq)) this.claimedCounts.set(wakeSeq, count);
-  }
-
-  /**
-   * 中途插进来的唤醒：**进了这一份请求就销账**（2026-10-02 修）。
-   *
-   * 为什么不能只在 speak 的打断分支销账（那是原先的唯一入口）：那个分支要求"这条插话正好
-   * 撞在她开口的那一下"。实测撞到的却是另一种：他说话时她正在想、正在跑工具，于是她
-   * **先看到、再开口**——这一轮她答了，账却没销，下一轮那条唤醒又被认领一次，同一个问题
-   * 再答一遍（样本：`wake/channel` seq 7969 在 turn 168 里已经答过，却在 turn 169 的
-   * `input/claimed` 里又出现一次；见 docs/review.md）。
-   *
-   * 为什么用"进了请求"当判据，而不是"有人开口"就销账：`noteUserSpoke` 在她**没看见**那条消息时
-   * 也会跑，在那里销账会把一条她根本没看到的话整个吞掉——比重复回答严重得多。而"这一份请求里
-   * 有它"是确凿的看见：在那之后她才可能决定理不理、答不答，那正是账本该记的事。
-   *
-   * 只认本 turn 开始之后到的（`wakeSeq > turnStartSeq`）：开轮那一批已经由 `claimInput` 记过。
-   * 也只在**没有被本 turn 记过**时写（`claimedMidTurn`），免得同一批重复落账。
-   */
-  private claimDeliveredInputs(): void {
-    const latest = this.events[this.events.length - 1]?.seq ?? 0;
-    const judge = this.deps.isFrameworkWake;
-    const fresh = this.projection.pending
-      .filter(item => item.wakeSeq > this.turnStartSeq
-        && item.wakeSeq <= latest
-        && !this.claimedMidTurn.has(item.wakeSeq)
-        // **框架自己的动作不许被轮内领走**（2026-10-11）：判据不是"到没到"而是"这是什么"。
-        // 它必须留在 `pending` 里 —— 本 turn 结束后的下一拍，`real-loop.tickOnce` 的
-        // `memoryMaintainWake(batch)` 会照常在开轮**之前**把它认走、走整理（那条路一直在，
-        // 缺的只是"别在半路把它摘掉"，见 `AgentLoopDeps.isFrameworkWake`）。
-        //
-        // 不写 `input/claimed` 还意味着"turn 异常中断时的退回"完全不涉及它
-        // （`claimedByTurn[turn]` 里没有它）⇒ 两条失败路径都安全。
-        //
-        // 事件取不到（日志里没有这条 seq）⇒ 不排除：那种 pending 项已经被别的路径处理过，
-        // 这里"什么都没判出来"，退回改动之前的形状最安全。
-        && !this.isFrameworkWakeSeq(judge, item.wakeSeq));
-    if (fresh.length === 0) return;
-    for (const item of fresh) {
-      this.claimedMidTurn.add(item.wakeSeq);
-      this.claimCountsSeen(item.wakeSeq, item.claimCount);
+  private pendingSpeakInput(sid: string, requestSeq: number | undefined): NewUserInput | null {
+    const target = normalizeSid(sid);
+    const turnSessions = new Set(this.wakeEvents.map(userInputSession));
+    const turnSenders = new Set(this.wakeEvents.map(userInputSender));
+    const afterSeq = Math.max(this.turnStartSeq, requestSeq ?? 0);
+    for (let i = this.projection.pending.length - 1; i >= 0; i -= 1) {
+      const { wakeSeq } = this.projection.pending[i]!;
+      if (this.claimedSeqs.has(wakeSeq)) continue;
+      const event = this.deps.log.get(wakeSeq);
+      if (event === null || event.visibility !== 'model') continue;
+      if (this.deps.eventFilter !== undefined && !this.deps.eventFilter(event)) continue;
+      const session = userInputSession(event);
+      // 发起本轮的人可以更正尚未发出的转投；目标会话的既有打断路径也保留。
+      if (session === null || (session !== target && !turnSenders.has(userInputSender(event)))) continue;
+      // 本轮会话尚未认领的输入被冻结在请求外。其他会话用产生本次工具调用的请求水位。
+      if (wakeSeq <= afterSeq && !turnSessions.has(session)) continue;
+      const summary = userInputSummary(event);
+      return wakeSeq <= this.turnStartSeq ? { ...summary, queuedAtTurnStart: true } : summary;
     }
-    this.write('input/claimed', {
-      turn: this.turn,
-      wakeSeqs: fresh.map(item => item.wakeSeq),
-      claimCounts: fresh.map(item => item.claimCount),
-    }, { sync: true });
+    return null;
   }
 
+
   /**
-   * 这一条 pending 对应的唤醒，是不是**框架自己的动作**（判据由宿主注入，见 `isFrameworkWake`）。
+   * 本 turn 运行中到达、但不属于本轮冻结批次的同会话用户输入。
    *
-   * 事件取不到 ⇒ `false`（不排除）：那种 pending 项已经被别的路径处理过，
-   * 这里"什么都没判出来"，退回改动之前的形状最安全。
+   * 这些消息**不进本 turn 的任何一份请求**：它们在 `pending` 里等下一拍。这样模型看到的
+   * 永远是开轮时那一整批，不会在一轮中间突然多出"追加输入"，也就不会按列表逐条回应。
+   *
+   * 只冻结用户输入（`userInputSession` 非 null）；框架唤醒、别的会话、定时器仍按原规则进历史。
    */
-  private isFrameworkWakeSeq(judge: ((event: AppEvent) => boolean) | undefined, wakeSeq: number): boolean {
-    if (judge === undefined) return false;
-    const event = this.deps.log.get(wakeSeq);
-    return event !== null && judge(event);
+  private frozenUserInputSeqs(identityOf = userInputSession): number[] {
+    if (this.projection.pending.length === 0) return [];
+    const batch = new Set(this.wakeEvents.map(event => event.seq));
+    const identities = new Set(
+      this.wakeEvents.map(identityOf).filter((id): id is string => id !== null),
+    );
+    if (identities.size === 0) return [];
+    const out: number[] = [];
+    for (const item of this.projection.pending) {
+      if (batch.has(item.wakeSeq)) continue;
+      // 已经进过某份请求（含失败后 requeue）的不再冻结：它在历史里，重放也按已认领处理。
+      if (this.claimedSeqs.has(item.wakeSeq)) continue;
+      const event = this.deps.log.get(item.wakeSeq);
+      if (event === null) continue;
+      const id = identityOf(event);
+      if (id !== null && identities.has(id)) out.push(item.wakeSeq);
+    }
+    return out;
+  }
+
+  private shouldDeferForInput(scope: 'session' | 'sender'): boolean {
+    return this.deferredByInterruption || this.deps.hasPendingSteering?.() === true
+      || this.frozenUserInputSeqs(scope === 'sender' ? userInputSender : userInputSession).length > 0;
   }
 
   /**
@@ -3147,6 +3109,9 @@ export class TurnRunner {
    * 挪到了"历史"里）。10-08 的代价正是"她看见了"那一半：她会自己动手把账补上（花的是 heavy 的钱）。
    * 判据与认领那一侧**同一个函数**（`isFrameworkWake`）：一条唤醒要么整条都不进她的上下文，
    * 要么就照旧当普通输入——不存在"进了上下文但没销账"这种半吊子状态。
+   *
+   * v98：轮内到达、不属于本 turn 批次的同会话用户输入由 `deriveAt` 的 `frozenUserWakeSeqs`
+   * 交给渲染层挡掉；这里不重复判 pending——否则运行期与 replay 会走两份判据。
    *
    * 只在这一处过滤，**不动 `this.events` 本身**：它是"日志快照"，重放（`deriveRequest` 从日志
    * 重算）与它读的是同一份，改它等于改写历史。
@@ -3232,11 +3197,13 @@ export class TurnRunner {
       if (this.deps.useCompactedEventHistory === true && filter !== undefined) {
         const seed = await readTurnEventHistory(this.log, filter);
         this.events = seed.events;
+        this.noteClaims(seed.events);
         this.eventsSeededUpTo = seed.throughSeq;
         this.eventsOmittedThroughSeq = seed.coveredSeq;
       } else if (filter === undefined) {
         const seed = await allEventsOf(this.log);
         for (const event of seed) this.events.push(event);
+        this.noteClaims(seed);
         this.eventsSeededUpTo = seed.at(-1)?.seq ?? 0;
       }
       this.eventsSeeded = true;
@@ -3248,7 +3215,16 @@ export class TurnRunner {
       if (filter === undefined || filter(event)) batch.push(event);
     }
     for (const event of batch) this.events.push(event);
+    this.noteClaims(batch);
     this.eventsSeededUpTo = throughSeq;
+  }
+
+  /** 只记 `input/claimed` 的 seq；与渲染/replay 的“已认领”判据同一份（v98）。 */
+  private noteClaims(events: readonly AppEvent[]): void {
+    for (const event of events) {
+      if (event.type !== 'input/claimed') continue;
+      for (const seq of event.data.wakeSeqs) this.claimedSeqs.add(seq);
+    }
   }
 
   /**
@@ -3415,6 +3391,8 @@ export class TurnRunner {
     const tools = this.deps.registry.listForModel(options);
     this.noteToolInventory(tools, options, args.step);
     const rendered = deriveRequest({
+      frozenUserWakeSeqs: this.frozenUserInputSeqs(),
+      ...(this.deps.relationshipScope === undefined ? {} : { relationshipScope: this.deps.relationshipScope }),
       affectLine: this.currentAffectLine,
       intimacyLine: this.currentIntimacyLine,
       affectRules: this.deps.affectRulesEnabled === true,
@@ -3446,19 +3424,11 @@ export class TurnRunner {
       // 每步原样转手。字节数不在这里传——它在 deriveRequest 里从 `persona.state` 量，
       // 于是运行期/重放/预览三条路量的是同一份文本、用同一个函数（stateBytesOf）。
       stateBudgetBytes: this.deps.stateBudgetBytes ?? DEFAULT_STATE_BUDGET_BYTES,
-      // 维护窗口（2026-10-11）：**轮首定下、每步原样转手**（与 machine/usage 同节奏）。
-      // 不在这里现算的理由是硬纪律：渲染层不读时钟、不读事件（缓存铁律 1），
-      // 而判据要的正是"现在几点 + 上一条压缩判定读到多少 token + 上次窗口是什么时候"。
-      maintenanceWindow: this.deps.maintenanceWindow ?? null,
       contact: this.deps.contact ?? null,
       // 上一步的此刻层（v69：**完整的那一层**，见 `previousNow` 那一格）。空串 = 没有参照 ⇒ 每个字段都发。
       previousNowLayer: this.previousNow === '' ? null : this.previousNow,
-      // 本机与用度：宿主在**每个 turn 装配 deps 时**算一次（与 contact 同节奏）——磁盘 statfs
-      // 与进程 uptime 是会失败的 IO，不适合每个 step 都做一遍；用度是"今日累计"，一拍一算是够的。
-      machine: this.deps.machine ?? null,
-      usage: this.deps.usage ?? null,
       // 豁免判据：宿主装配 deps 时给一次（real-loop 的 agentDeps），每步原样转手——
-      // 与 contact/machine/usage 同一条纪律：渲染层不读盘，名单的真源在宿主手里。
+      // 渲染层不读盘，名单的真源在宿主手里。
       warnExempt: this.deps.warnExempt ?? null,
       // 本轮那条通道消息的名字（v76）：宿主每轮算一次、每步原样转手。渲染层只把它给
       // **钉住的那条唤醒**——历史段一个字节都不吃它（见 render.ts 的 contextFor）。

@@ -57,11 +57,12 @@ function message(patch: Partial<ChannelMessageView> & { chatId: string }): Chann
   };
 }
 
-function toolkitWith(reader: ChannelReader) {
+function toolkitWith(reader: ChannelReader, qqGroupRecall = false) {
   return createAdminTools({
     timers: new TimerStore(null),
     emit: (() => {}) as never,
     channelReader: reader,
+    qqGroupRecall,
     timezone: 'Asia/Shanghai',
   });
 }
@@ -77,7 +78,30 @@ async function readOneScreen(
   return result.content;
 }
 
-describe('read_channel · 每行带平台消息 id（只对 OneBot 族）', () => {
+describe('read_channel · 平台消息 id 按通道能力显示', () => {
+  test('官机群按需提供完整成员 ID，同名不会混淆，私聊不附加', async () => {
+    for (const chatType of ['group','c2c'] as const) {
+      const sid='qq:'+chatType+':G';
+      const tk=toolkitWith(async()=>['AB','CD'].map((prefix,i)=>message({
+        sid,chatId:'G',chatType,channel:'qq-official',nickname:'同名',
+        person:prefix+'012345678901234567890123456789',seq:i+1,msgSeq:i+1,
+      })));
+      for(const member_ids of [false,true]) {
+        const result=await tk.byName('read_channel').handler({sid,limit:20,member_ids},CTX);
+        for(const prefix of ['AB','CD']) assert.equal(result.content.includes('[user_id='+prefix+'012345678901234567890123456789]'),member_ids && chatType==='group',result.content);
+      }
+    }
+  });
+  test('官机启用撤回时群聊显示平台 id，私聊不显示', async () => {
+    for (const chatType of ['group','c2c'] as const) {
+      const sid = 'qq:'+chatType+':A1B2C3';
+      const tk = toolkitWith(async () => [message({sid,chatId:'A1B2C3',channel:'qq-official',
+        chatType, text:'测试',messageId:'ROBOT1.0_ABC'})], true);
+      const result = await tk.byName('read_channel').handler({sid,limit:20}, CTX);
+      assert.equal(result.isError,undefined,result.content);
+      assert.equal(result.content.includes('ROBOT1.0_ABC'),chatType==='group');
+    }
+  });
   test('OneBot 群：那一行**行尾**是 `·m<id>`，既有列一个不动', async () => {
     const screen = await readOneScreen([
       message({ chatId: 'G1', person: '甲', text: '显卡降价了', messageId: '-754521710', msgSeq: 1, seq: 100 }),

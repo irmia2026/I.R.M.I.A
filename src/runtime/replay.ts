@@ -40,6 +40,9 @@ import { NOW_LAYER_BANNER, RENDER_VERSION, clipTaskTitle, inputContentText, mcpI
 import type { ContactFacts } from '../model/self-brief.ts';
 import type { TurnBlockFacts } from '../model/render.js';
 import { channelRenderOf, collectSessions, parseAliases, parseMemberAliases, resolvePersonNameFromTables, type SessionAlias } from '../channel/sessions.ts';
+import { userInputSession } from '../channel/user-input.ts';
+import { isFrameworkCommandEvent } from './slash-commands.ts';
+import { replyableWakeChannel } from '../tools/admin.ts';
 // 第四档名字（群成员档案里的自动占位名）：与运行期读的是同一份 JSON，重建侧**只读**
 // （构造与 `nameOf` 都不写盘；`register`/`backfill` 才写，这里一个都不调）。
 import { GroupMemberBook } from '../channel/group-members.ts';
@@ -56,7 +59,6 @@ import { SkillManager } from '../skill/skills.ts';
 import { catalogToolSpecs } from '../tools/catalog.ts';
 import { sha256Hex } from '../persona/versions.ts';
 import { deriveRequest } from './agent-loop.ts';
-import { isFrameworkCommandEvent } from './slash-commands.ts';
 import { EVENT_LOG_DIR_NAME } from './recover.ts';
 // 会话清单那两格窗口素材（v66）：**借运行期那一个判据**，不新写一份。
 // 为什么这里值一个 import：那两格是"她 7 天内回过话 / 1 小时内有人 @ 她"的折叠，
@@ -610,7 +612,7 @@ export function contactFactsForReplay(input: {
     onebot: input.onebot,
     alertWebhook: input.alertWebhook,
     // 唤醒来源那一项与联络段里"这次是哪扇门"有关：有通道唤醒就带上它
-    wakeChannel: wakeMessage === null ? null : { channel: wakeMessage.channel, chatType: wakeMessage.chatType },
+    wakeChannel: wake?.type === 'wake/channel' ? replyableWakeChannel(wake.data) : null,
     sessions,
     ...(input.aliases === undefined ? {} : { aliases: input.aliases }),
     ...(input.contacts === undefined ? {} : { contacts: input.contacts }),
@@ -849,6 +851,28 @@ function groupMemberNameOfForReplay(
 }
 
 /**
+ * 重建时冻结哪些用户输入（v98，与运行期 `TurnRunner.frozenUserInputSeqs` 同一条判据）：
+ * **同一个会话、在这份请求之前、还没有被任何 `input/claimed` 认领过**的输入。
+ *
+ * 运行期看 pending，重建只看日志——两边必须得到同一组 seq，否则同一份日志会重建出
+ * 与当时不同的请求。`session` 取本轮钉住的那条输入；它为空（心跳/定时器轮）时不冻结。
+ */
+export function frozenUserWakeSeqsForReplay(
+  events: readonly AppEvent[], stepSeq: number, session: string | null,
+): number[] {
+  if (session === null) return [];
+  const claimed = new Set<number>();
+  for (const event of events) {
+    if (event.seq >= stepSeq) break;
+    if (event.type === 'input/claimed') for (const seq of event.data.wakeSeqs) claimed.add(seq);
+  }
+  return events
+    .filter(event => event.seq < stepSeq && !claimed.has(event.seq)
+      && !isFrameworkCommandEvent(event) && userInputSession(event) === session)
+    .map(event => event.seq);
+}
+
+/**
  * 重建请求体。走 `deriveRequest`（与运行期同一个函数）而不是另写一份拼装逻辑：
  * 复制一份拼装代码，等于给"重建结果与当时一致"这个承诺留了一个必然漂移的副本。
  *
@@ -883,20 +907,26 @@ export function rebuildRenderedRequest(
   const events = pinnedWakeEvent === null
     ? [...position.eventsBefore]
     : position.eventsBefore.filter((event) => event.seq !== pinnedWakeEvent.seq);
+  const activeSession = pinnedWakeEvent === null ? null : userInputSession(pinnedWakeEvent);
+  const frozenUserWakeSeqs = frozenUserWakeSeqsForReplay(
+    position.eventsBefore, position.stepStart.seq, activeSession,
+  );
 
   return deriveRequest({
+    frozenUserWakeSeqs,
     affectLine: tryAffectLineForReplay(position.stepStart),
     intimacyLine: tryIntimacyLineForReplay(position.stepStart),
     affectRules: affectRulesForReplay(position.stepStart),
     intimacyRules: intimacyRulesForReplay(position.stepStart),
     reasoningEcho: reasoningEchoPolicyForReplay(position.stepStart),
+    ...(position.stepStart.data.relationshipScope === undefined ? {} : { relationshipScope: position.stepStart.data.relationshipScope }),
     persona: {
       identity: options.persona.identity,
       constitution: options.persona.constitution,
       style: options.persona.style,
       state: options.persona.state,
       personaHash: options.persona.personaHash,
-      relationship: options.persona.relationship ?? null,
+      relationship: position.stepStart.data.relationshipScope === undefined ? options.persona.relationship ?? null : null,
     },
     tools: options.tools,
     timezone: options.timezone,
@@ -1258,7 +1288,7 @@ export async function buildReplayReport(
   }
 
   // 情景档案：与 real-loop 共用同一份路由判据（带人唤醒命中 RELATIONSHIPS/<who>.md）
-  const relationship = relationshipForWake(located.wakeEvent, dataDir);
+  const relationship = located.stepStart.data.relationshipScope === undefined ? relationshipForWake(located.wakeEvent, dataDir) : null;
   const persona = {
     identity: current.identity,
     constitution: current.constitution,
@@ -1338,10 +1368,15 @@ export async function buildReplayReport(
     // 不写这一条，开关前后重建出来的字节差异会被当成"渲染 bug"查半天
     '框架预警的**豁免名单**（data/warn-exempt.json）不在事件里，重建用的是**现在这份**：'
     + '开关改过之后，重建结果里那条消息可能比当时多（或少）一句规则层的框架提示',
-    // 三件"只存在于运行期"的事实：它们不是事件，日志里没有。不写这一条，看重建结果的人就会把
-    // 「未知」读成"当时就是这样"——那是把重建的局限当成事实。
-    '此刻层的「本机」「用度」只存在于运行期（进程/磁盘/投影的瞬时值不落日志）：'
-    + '重建结果里它们写「未知」或不出现，与当时的真值不同；要看真值请查 step/start 前后的 budget/consumed 事件与进程日志',
+    ...(Number(stepStart.data.renderVersion) < 101 ? [
+      '旧版记录的此刻层可能包含本机、用度、余额和维护窗口。当前版本重建时省略这四项。',
+    ] : []),
+    ...(Number(stepStart.data.renderVersion) < 102 ? [
+      '旧版记录的本轮固定块可能包含联络方式。当前版本把会话地址与回投信息放在此刻层。',
+    ] : []),
+    ...(Number(stepStart.data.renderVersion) < 103 ? [
+      '旧版的工具续步可能重发完整的此刻层字段。当前版本按新规则重建。',
+    ] : []),
     // 固定块里的记忆索引与人格资产同一条限制，说清漂移范围
     '本轮固定块里的**记忆索引**（MEMORIES/INDEX.md 的渲染形态）与人格资产同一条限制：'
     + '它是个文件，重建时读到的是**现在**这份。索引只含指针（路径 + 行号 + 一行摘要），'

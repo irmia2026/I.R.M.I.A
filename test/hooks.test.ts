@@ -649,7 +649,7 @@ test('钩子附加上下文经 agent-loop 的尾部 developer 通道注入后续
   assert.equal(first, null, '第一步没有钩子注入：此刻还没有工具执行过');
   const second = trailingDeveloper(model.requests[1]!);
   assert.ok(second !== null, '第二步必须带上钩子的附加上下文');
-  assert.match(second, /POST-CTX/);
+  assert.match(second, /^─+【临时提示】─+\n\n\[工具后钩子\] POST-CTX/u);
 });
 
 test('Wake 钩子：注入文本进本 turn 的尾部 developer 通道（钩子只跑一次）', async (t) => {
@@ -674,7 +674,7 @@ test('Wake 钩子：注入文本进本 turn 的尾部 developer 通道（钩子�
   assert.equal(counter.tasks.length, 1, 'Wake 钩子恰好跑一次');
   const hint = trailingDeveloper(model.requests[0]!);
   assert.ok(hint !== null, '钩子的注入必须落进本 turn 的请求里');
-  assert.match(hint, /WAKE-CTX/, '否则"紧急信息由钩子带进来"这条用法就废了');
+  assert.match(hint, /^─+【临时提示】─+\n\n\[唤醒钩子\] WAKE-CTX/u);
 });
 
 test('Wake 钩子只匹配来源：matcher 不命中时零进程开销且无注入', async (t) => {

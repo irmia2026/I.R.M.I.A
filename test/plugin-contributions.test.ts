@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 import { HookRunner, type HookProcess, type HookTask } from '../src/hook/hooks.ts';
 import { composePluginHooks, composePluginMcp, composePluginSkillRoots } from '../src/plugin/contributions.ts';
 import type { PluginPackage } from '../src/plugin/package-store.ts';
+import { composePluginRuntime } from '../src/plugin/runtime.ts';
 import { SkillManager } from '../src/skill/skills.ts';
+import { createEnv, createSafeReadTool } from '../src/tools/fs/index.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
 function plugin(id = 'demo') {
@@ -50,6 +52,27 @@ test('内置根优先于插件同名 Skill', () => {
   manager.confirm('shared');
   assert.equal(manager.catalog().entries[0]?.skillPath, 'skills/shared/SKILL.md');
   assert.match(manager.catalog().warnings.join('\n'), /同名/);
+});
+
+test('插件 Skill catalog 的路径可从自定义数据工作区直接读取', async () => {
+  const dataDir = tempDirSync('irmia-plugin-custom-data-');
+  const workspaceRoot = join(dataDir, 'workspace');
+  mkdirSync(workspaceRoot);
+  const { root, package: pkg } = plugin();
+  skill(join(root, 'skills'), 'external-skill');
+  const runtime = composePluginRuntime({
+    active: () => [pkg], hookProbes: () => [], list: () => [],
+  } as never, undefined, workspaceRoot);
+  const manager = new SkillManager({ baseRoot: dataDir, rootNames: [], packageRoots: runtime.skillRoots });
+  const entry = manager.catalog().entries[0];
+  assert.ok(entry);
+  assert.equal(resolve(workspaceRoot, entry.skillPath), join(root, 'skills', 'external-skill', 'SKILL.md'));
+  const read = await createSafeReadTool(createEnv({ dataDir })).handler({ path: entry.skillPath }, {
+    workspaceRoot, boundaryRoot: null, callId: 'read-plugin', turn: 1, step: 1,
+    signal: new AbortController().signal,
+  });
+  assert.notEqual(read.isError, true, read.content);
+  assert.match(read.content, /external-skill/);
 });
 
 test('插件 Hook 默认包 cwd，相对 cwd 不可逃逸，运行时使用条目 cwd', async () => {

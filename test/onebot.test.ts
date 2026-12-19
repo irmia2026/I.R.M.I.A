@@ -42,6 +42,80 @@ import {
 import { readEndpointFromConfig } from '../src/services/snowluma.ts';
 import { parseReplyUrlAny, replyUrlForWake } from '../src/tools/admin.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
+import { discoverQQ, connectQQ } from '../src/services/qq-bridge.ts';
+import { CommandRegistry } from '../src/commands/registry.ts';
+import { oneBotActions } from '../src/channel/onebot-actions.ts';
+import { channelCommands } from '../src/commands/channel-actions.ts';
+
+test('QQ Bridge → OneBotChannel → command：核验期间的私聊只投一次，好友列表保留数组', async t => {
+  const dir = tempDirSync('bridge-chain-');
+  mkdirSync(join(dir,'config'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const cat = await startFakeNapCat(t);
+  writeFileSync(join(dir,'config','onebot.json'),JSON.stringify({
+    networks:{wsServers:[{port:cat.port}]},
+  }));
+  cat.autoReply = false;
+  cat.onText = text => {
+    const {action,echo} = JSON.parse(text);
+    if (action === 'get_status') cat.sendJson({
+      post_type:'message',message_type:'private',self_id:12345,user_id:11001,message_id:11,
+      message:[{type:'text',data:{text:'hello'}}],
+    });
+    const data = action === 'get_status' ? {online:true} :
+      action === 'get_login_info' ? {user_id:12345} : [{nickname:'Alice'}];
+    cat.replyJson({status:'ok',retcode:0,echo,data});
+  };
+  const {channel,received} = startChannel(cat,{connect:(_,opts)=>connectQQ({dir,uin:'12345'},opts)});
+  t.after(() => { channel.stop(); });
+  const registry = new CommandRegistry();
+  for (const def of channelCommands([oneBotActions(channel,[],()=>{})],
+    {policy:()=>assert.fail('通讯录不需要会话')}, async ()=>assert.fail())) registry.register(def);
+  await waitFor(()=>received.length === 1);
+  const result = await registry.run('contact.friends',{},{actor:'agent',origin:'test'});
+  assert.match(result.summary,/Alice/);
+  assert.equal(received.length,1);
+  assert.equal(cat.handshakes.length,1);
+});
+
+test('QQ Bridge 核验在线账号、拒绝错号与离线、重连重读配置', async t => {
+  const dir = tempDirSync('bridge-');
+  mkdirSync(join(dir,'config'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const cat = await startFakeNapCat(t);
+  cat.autoReply = false;
+  let online = false, user_id = 12345;
+  cat.onText = text => {
+    const {action,echo} = JSON.parse(text);
+    assert.ok(['get_login_info','get_status'].includes(action));
+    cat.replyJson({echo,status:'ok',retcode:0,data:action==='get_status'?{online}:{user_id,nickname:'A'}});
+  };
+  function config(host: string,accessToken: string) {
+    writeFileSync(join(dir,'config','onebot_12345.json'),JSON.stringify({
+      networks:{wsServers:[{host,port:cat.port,accessToken}]},
+    }));
+  }
+  const binding = {dir,uin:'12345'};
+  config('example.org','secret');
+  assert.deepEqual(await discoverQQ(dir),[]);
+  config('localhost','secret');
+  assert.deepEqual(await discoverQQ(dir),[]);
+  online = true;
+  assert.deepEqual(await discoverQQ(dir),[{...binding,nickname:'A'}]);
+  user_id = 67890;
+  await assert.rejects(connectQQ(binding,{}),/未找到/);
+  user_id = 12345;
+  config('127.0.0.1','rotated');
+  const socket = await connectQQ(binding,{});
+  assert.match(cat.handshakes.at(-1)!.path,/rotated/);
+  let received = 0;
+  socket.onMessage(() => received++);
+  cat.sendJson({post_type:'message',self_id:12345});
+  await waitFor(() => received === 1);
+  cat.sendJson({post_type:'message',self_id:67890});
+  await waitFor(() => !socket.isOpen);
+  assert.equal(received,1);
+});
 
 // ──────────────────────────────── 脚手架 ────────────────────────────────
 

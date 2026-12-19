@@ -9,8 +9,10 @@ import 'package:flutter/material.dart';
 
 import '../app.dart';
 import '../theme.dart';
+import '../theme/design_tokens.dart' show Space;
 import '../ui_kit.dart';
 import 'page_chrome.dart';
+import 'page_kit.dart';
 
 /// 人格配置页 —— 与 Web 端同构（web/pages/persona.js）。
 /// 左 240px 文件树 · 右编辑工作台 · 下演化时间线（persona/updated 倒序）。
@@ -358,18 +360,17 @@ class _PersonaPageState extends State<PersonaPage> {
       ),
     );
     final pane = Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      SizedBox(width: 240, child: _tree()),
-      const SizedBox(width: 16),
+      SizedBox(width: kRailWidth, child: _tree()),
+      const SizedBox(width: Space.x4),
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Expanded(flex: 3, child: _content()),
-        const SizedBox(height: 16),
+        const SizedBox(height: Space.x4),
         Expanded(flex: 2, child: _timeline()),
       ])),
     ]);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       head,
-      const SizedBox(height: 12),
-      Expanded(child: Padding(padding: const EdgeInsets.fromLTRB(26, 0, 26, 22), child: pane)),
+      Expanded(child: Padding(padding: kPageBodyPadding, child: pane)),
     ]);
   }
 
@@ -737,8 +738,14 @@ class _TreeRow extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.only(left: indent ? 16 : 0, bottom: 2),
       child: Material(
-        color: selected ? scheme.surfaceContainerHighest : Colors.transparent,
-        borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+        color: selected ? scheme.surface : Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
+          side: selected
+              ? BorderSide(color: scheme.outlineVariant)
+              : BorderSide.none,
+        ),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           borderRadius: BorderRadius.circular(IrmiaTheme.radiusCtl),
           onTap: onTap,

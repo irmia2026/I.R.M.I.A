@@ -819,62 +819,9 @@ test('F1（二）real-loop：连续失败达阈值后暂停唤醒并告警，不
   assert.equal(alarmsOf(await harness.events()).length, 1, '暂停期间不重复告警');
 });
 
-// ──────────────────────────────── F6 此刻层的本机与用度（v23） ────────────────────────────────
+// ──────────────────────────────── F6 此刻层与用量记账 ────────────────────────────────
 
-/**
- * v23：此刻层多出「本机」「用度」两组事实。它们的**素材**由宿主（RealLoop）算好，
- * 渲染层只格式化——所以"接没接上"只能在这一层验：单元测试喂的是假事实，
- * 接错线（忘了传、传成 undefined）在那里永远看不出来，而她会在真实运行里一直读到"未知"。
- */
-test('F6 真循环：本机与用度被算进此刻层（宿主算好 → 渲染只格式化）', async (t) => {
-  const harness = await makeHarness(t, { dailyTokens: 2_000_000, failStreakMax: 5 }, [{ text: '看了一眼。' }]);
-  harness.append('wake/manual', { note: '看一眼机器' });
-  await harness.loop.tickOnce();
-
-  const request = harness.model.requests[0];
-  assert.ok(request, '真循环必须真的发起一次模型调用');
-  const items = request.input as unknown as Array<Record<string, unknown>>;
-  const nowLayer = items.find(
-    item => item['role'] === 'developer' && String(item['content']).startsWith(NOW_LAYER_BANNER),
-  );
-  assert.ok(nowLayer, '此刻层以段头两行开头');
-  const text = String(nowLayer['content']);
-  const line = (label: string): string => {
-    const hit = text.split('\n').find(l => l.startsWith(label));
-    assert.ok(hit !== undefined, `此刻层缺少「${label}」：\n${text}`);
-    return hit;
-  };
-
-  // 本机：平台与工作根是这台机器上必然拿得到的（uptime 是纯计算），磁盘按"读得到就写、读不到就省"。
-  //
-  // 2026-10-16 改判：`本机：未知` 这半句**不再可能出现**（拿不到真值就整行不写，见 render.ts 的
-  // `machineLine` 与此刻层那一处）。所以判据从"不等于未知"换成**正面判据**：真循环那一行必须
-  // 真的带着平台与进程时间——旧写法在"整行不写"之后会退化成一个恒真的空断言。
-  const machine = line('本机：');
-  assert.match(machine, /进程已运行 /, '进程已运行多久要算出来（她据此知道自己重启过没有）');
-  assert.ok(!machine.endsWith('未知'), `真循环必须把本机事实接上：${machine}`);
-  assert.ok(machine.length > '本机：'.length + 2, `那一行不许是空壳：${machine}`);
-  assert.ok(machine.includes(`工作根 ${join(harness.dir, 'workspace')}`), `工作根要如实：${machine}`);
-  assert.ok(!machine.includes('NaN'), machine);
-  assert.ok(!text.includes('本机：未知'), `拿不到真值就不写这一行，绝不写"未知"：\n${text}`);
-
-  // 用度（v24）：**正常情况下整行不出现**（用户 2026-10-02："这个默认不出现，
-  // 在作为告警信息时出现"）。这里正是那条口径的接线验收：默认配置下 0 tok / 无样本 / 0 失败，
-  // 一个告警条件都不成立 → 此刻层里连"用度"两个字都不该有。
-  assert.ok(!text.includes('用度：'), `正常情况不该出现用度那一行：\n${text}`);
-  assert.ok(!text.includes('⚠'), `正常情况不该出现告警记号：\n${text}`);
-});
-
-/**
- * v24 的另一半（**接线**，不是格式化）：告警成立时宿主递进来的用度必须真的出现在此刻层。
- * 上面那条只验了"不出现"，而"该出现时出现"才说明线没接反。
- *
- * 为什么挑"缓存命中率异常低"来触发：另外两条在这个 harness 上不好摆——日预算越线会被刹车
- * 拦在唤醒之前（那一拍根本不发请求，M3-8 就是验这个）；连续失败到上限同样是"拒绝唤醒"。
- * 命中率则只在请求里体现，且样本由模型自己报的 usage 累加（`budget/consumed` 的
- * cacheHit/cacheMiss），所以这里让第一拍报一批"低命中"的用量，第二拍的此刻层就该告警。
- */
-test('F6b 真循环：用度构成告警时，此刻层里出现带 ⚠ 的那一行', async (t) => {
+test('F6 真循环：低缓存命中仍照常记账，此刻层省略四个字段', async (t) => {
   const harness = await makeHarness(
     t,
     { failStreakMax: 5, taskTokens: 10_000_000, dailyTokens: 10_000_000, softRatio: 0.99 },
@@ -889,7 +836,7 @@ test('F6b 真循环：用度构成告警时，此刻层里出现带 ⚠ 的那�
   );
   harness.append('wake/manual', { note: '第一拍：造一批低命中的用量' });
   await harness.loop.tickOnce();
-  harness.append('wake/manual', { note: '第二拍：此刻层该报用度了' });
+  harness.append('wake/manual', { note: '再看一眼' });
   await harness.loop.tickOnce();
 
   assert.equal(harness.projection.budget.cacheHitToday, 50, '命中样本按模型报的用量记账');
@@ -902,11 +849,8 @@ test('F6b 真循环：用度构成告警时，此刻层里出现带 ⚠ 的那�
   );
   assert.ok(nowLayer, '此刻层以段头两行开头');
   const text = String(nowLayer['content']);
-  const usage = text.split('\n').find(l => l.startsWith('用度：'));
-  assert.ok(usage !== undefined, `告警成立时该出现用度那一行：\n${text}`);
-  assert.match(usage, /^用度：⚠ /, `告警行要带 ⚠ 记号：${usage}`);
-  assert.match(usage, /缓存命中率异常低/, `50% 低于 60% 的线：${usage}`);
-  assert.match(usage, /缓存命中 50\.0%/, `数字要如实：${usage}`);
+  assert.match(text, /^时刻：/mu);
+  assert.doesNotMatch(text, /^(?:本机|用度|DeepSeek API 余额|维护窗口)：|^\[自主时段\]/mu);
 });
 
 // ──────────────────────────────── F5 水位停滞 ────────────────────────────────

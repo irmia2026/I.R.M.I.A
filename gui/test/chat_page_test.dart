@@ -900,11 +900,12 @@ void main() {
     expect(tester.widget<Icon>(find.byIcon(Icons.arrow_upward_rounded)).color, scheme.onSurface,
         reason: '图标走正常前景，别再是蓝底白字那种');
 
-    // 她的那条气泡不在用户的名单里：填充与那圈 outlineVariant 描边都照旧
+    // 她的那条气泡现在默认是"没有 speak 凭据的旁白"：不画实线边、也不投影，
+    // 由外层的虚线 painter 接手（上面的亮/暗两套气泡描边规则只管用户侧）。
     final hers = bubbleDecoration(tester, '这就去。', scheme.surface);
-    expect((hers.border! as Border).top.color, scheme.outlineVariant,
-        reason: '只动两处——她那条气泡的描边不许跟着变白');
-    expect(hers.color, scheme.surface, reason: '她的气泡填充也没动');
+    expect(hers.border, isNull, reason: '旁白气泡不画实线边');
+    expect(hers.color, scheme.surface, reason: '气泡填充没动');
+    expect(find.byKey(const ValueKey('chat-bubble-muted')), findsOneWidget);
   });
 
   // ── 输入条那一套几何（2026-10-25：圆角收小、发送键改圆角矩形）──
@@ -981,5 +982,41 @@ void main() {
 
   testWidgets('工具行「出错」暗模：同一个红，没被换成 errorOn', (tester) async {
     await expectErrorTone(tester, IrmiaTheme.dark());
+  });
+
+  testWidgets('只有 speak 投递过的气泡才是实线；旁白走虚线 + 淡字', (tester) async {
+    await pumpChat(tester, history: [
+      evt(1, 'message/assistant', {
+        'text': '这是旁白',
+        'toolCalls': <dynamic>[],
+      }),
+      evt(2, 'tool/call', {
+        'callId': 's1',
+        'name': 'speak',
+        'arguments': '{"text":"这是说出口的话"}',
+      }),
+      evt(3, 'message/assistant', {
+        'text': '这是说出口的话',
+        'toolCalls': <dynamic>[],
+      }),
+      evt(4, 'tool/result', {
+        'callId': 's1',
+        'status': 'ok',
+        'content': '已投递',
+        'durationMs': 12,
+      }),
+    ]);
+
+    expect(
+      find.byKey(const ValueKey('chat-bubble-muted')),
+      findsOneWidget,
+      reason: '没有投递凭据的旁白气泡走虚线框',
+    );
+    final scheme = IrmiaTheme.light().colorScheme;
+    final texts = tester.widgetList<MarkdownText>(find.byType(MarkdownText));
+    final narration = texts.firstWhere((m) => m.source == '这是旁白');
+    final spoken = texts.firstWhere((m) => m.source == '这是说出口的话');
+    expect(narration.base?.color, scheme.onSurfaceVariant, reason: '旁白字更淡');
+    expect(spoken.base?.color, scheme.onSurface, reason: '说出口的话字仍是正常前景');
   });
 }

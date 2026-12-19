@@ -65,7 +65,7 @@ class SettingsPage extends StatefulWidget {
 /// 标记——beta 只体现在这里与包名/说明里；后端那边对同一版号的口径是 `AGENT_VERSION`
 /// （不带 v，见 src/main.ts）。
 /// ⚠️ 别把具体版号抄进注释：出包脚本只改这一行的字面量、不改注释，抄一处就留一处对不上。
-const guiVersion = 'v0.1.0-beta.16';
+const guiVersion = 'v0.1.0-beta.31';
 
 /// 锚点侧栏宽度（AstrBot 的左侧 section 导航）
 const _railWidth = 180.0;
@@ -412,7 +412,7 @@ enum _SysKind {
   ///
   /// 与 [count] 分开，是因为"这一段数里才有意义"与"至少是 1"是两种判据，硬塞进 [count]
   /// 会让那五条预算的提示文案跟着变形。当前唯一的一个是心跳平均间隔
-  /// （`wake.heartbeatTargetMeanMin`，6~59，见 [_sysHeartbeatMean]）。
+  /// （`wake.heartbeatTargetMeanMin`，最小 6、上不封顶，见 [_sysHeartbeatMean]）。
   range,
 }
 
@@ -540,12 +540,8 @@ const _sysFailStreak = _SysField('budget.failStreakMax', _SysKind.count, hint: '
 /// （每醒一次就真跑一个 turn、真花 token），与上面六条预算在使用上是同一类东西——
 /// 想省 token 的人来这一组找，找得到。
 ///
-/// 取值 6~59 是**按后端契约的前端提示**（后端才是最终判据；写错了启动就报配置错，
-/// 不会静默夹一个值——见 config.example.json 的 `wake.$comment` 与 docs/operations.md §1.3）：
-/// 那边要求目标均值**严格**落在 `heartbeatFloorMin` 与 `heartbeatCeilMin` 之间，且整体落在 5~60。
-/// 出厂那组边界是 floor 5 / ceil 60，于是当下可填的整数区间正好是 6~59：
-///   · 6  = 比下限 5 大 1：平均值贴着下限不是"平均"，是"每一拍都在最早那一刻"；
-///   · 59 = 比上限 60 小 1：平均值贴着上限同理（每一拍都是最后一拍）。
+/// 2026-12-16 起取消 59 分钟上限：前端只保留"至少 6"（必须严格大于 floor 5 的下限），
+/// 60 / 120 / … 都可以填；后端在目标超过 ceil 时自动扩展有效上限，凌晨 00:00–06:00 还会整体 ×2。
 /// 用户若把 floor / ceil 改成别的值，这个前端提示会显得保守一格——**这是有意的**：
 /// 界面只拦"明显不可能"的两端，真正判合不合规的是后端，而把 floor/ceil 读进界面来算区间
 /// 会让同一件事有第二份判据（改了配置却不重启时，界面算出来的区间是错的，比保守更糟）。
@@ -558,7 +554,6 @@ const _sysHeartbeatMean = _SysField(
   'wake.heartbeatTargetMeanMin',
   _SysKind.range,
   min: 6,
-  max: 59,
   hint: '15',
 );
 
@@ -583,20 +578,19 @@ const _sysHeartbeatMean = _SysField(
 /// token"，想省 token 的人来这一组找，找得到。
 ///
 /// 三个口径都写在这一格的字段与旁注上，界面不自己另算一份：
-///   · **单位是估算器读数**（不是供方计数）：估算比供方偏低约 1.65~1.66 倍——旁注里说清，
-///     免得有人拿它直接去跟上下文上限比余量；
+///   · **单位是可见历史估算 token**，由字段名和旁注说明；
 ///   · **改完立刻生效**（[live]，服务端在配置锁的同一个临界区里改内存那份）⇒ 徽章说「立刻生效」；
 ///   · **80% 预警与压缩读的是同一个键**：那行预警说的"已达 80%"就是这个数的 80%
 ///     （`src/model/render.ts` 的 `MAINTENANCE_COMPACTION_RATIO`），界面上不出现第二个阈值。
 ///
-/// hint = 出厂默认值（`src/config/config.ts` 的 `buildDefaults`：`compactionThresholdTokens: 200_000`）。
+/// hint 与 `src/config/config.ts` 的出厂默认值对齐。
 const _sysCompaction = _SysField(
   'persona.compactionThresholdTokens',
   _SysKind.range,
   // ⚠️ **边界不在这里写**（2026-10-11 收口）：这一格的闭区间由服务端给
   //（`GET /api/config` 的 `bounds.compactionThreshold`，见 `_applyServerBounds`）。
   // 这里原先写的是 `kCompactionThresholdMin/Max`——那一对常量已经删了，理由见上面那段注释。
-  hint: '200000',
+  hint: '300000',
   live: true,
 );
 
@@ -1267,6 +1261,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
     setState(() => form.saving = true);
     final written = <String>[];
+    var keyNeedsRestart = false;
     try {
       if (fields.isNotEmpty) {
         await widget.state.api
@@ -1274,17 +1269,18 @@ class _SettingsPageState extends State<SettingsPage> {
         written.add(_s.settingsWrittenModelSettings);
       }
       if (key.isNotEmpty) {
-        await widget.state.api
+        final result = await widget.state.api
             .post('/api/commands/set-key', {'name': lane, 'value': key}, confirm: 'set-key');
+        keyNeedsRestart = result is Map && result['restartRequired'] == true;
         written.add(_s.settingsWrittenKey);
       }
       if (!mounted) return;
       form.keyCtl.clear();
-      if (fields.isNotEmpty) await _loadConfig(seed: true);
+      if (fields.isNotEmpty || keyNeedsRestart) await _loadConfig(seed: true);
       if (key.isNotEmpty) await _loadKeys();
       if (!mounted) return;
-      // 只有配置项需要重启接管；密钥写盘即刻可用，不跟着喊重启
-      final restart = fields.isNotEmpty ? _s.settingsRestartSuffix : '';
+      // 真循环能现读新密钥；无密钥启动的假循环需要重启，按服务端实际状态提示。
+      final restart = fields.isNotEmpty || keyNeedsRestart ? _s.settingsRestartSuffix : '';
       _toast(_s.settingsSaved(written.join(_s.settingsListAnd), restart),
         kind: ToastKind.success);
     } catch (err) {
@@ -1483,7 +1479,10 @@ class _SettingsPageState extends State<SettingsPage> {
       const SizedBox(height: 18),
       _sectionBlock('deps', [_depsCard()]),
       const SizedBox(height: 18),
-      _sectionBlock('protocol', [_protocolCard()]),
+      _sectionBlock('protocol', [
+        if (protocolSide != null) _bridgeCard(),
+        if (protocolSide?['bridge'] == null) _protocolCard(),
+      ]),
       const SizedBox(height: 18),
       _sectionBlock('webhook', [_webhookCard()]),
       const SizedBox(height: 18),
@@ -1515,7 +1514,7 @@ class _SettingsPageState extends State<SettingsPage> {
       child: SingleChildScrollView(
         controller: _scroll,
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: EdgeInsets.fromLTRB(left, 16, 26, 30),
+        padding: EdgeInsets.fromLTRB(left, 16, 26, 21),
         child: Column(
           key: _contentKey,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2459,6 +2458,85 @@ class _SettingsPageState extends State<SettingsPage> {
   /// v35 把主路径压成一句话：**点「一键安装」→ 框架装好并顺手把配置写好 → 重启 → 扫码**。
   /// 前两步框架能做（代下载 + 写一次配置），后两步做不了（重启是危险动作、扫码要人拿手机），
   /// 所以卡上给的是"做完前两步之后的引导"，而不是替人做后两步。
+  String _bridgeDir = '';
+  List<Map>? _accounts;
+
+  Future<void> _bridgeAction([Map? account, bool remove = false]) async {
+    if (_protocolCardBusy) return;
+    if (account != null) {
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('QQ · ${account['uin']}'),
+          content: Text(remove ? _s.bridgeRemove : _s.bridgeBind),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(_s.cancel)),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(_s.confirm)),
+          ],
+        ),
+      );
+      if (!mounted || accepted != true || _protocolCardBusy) return;
+    }
+    setState(() => protocolSaving = true);
+    try {
+      if (account == null) {
+        final result = await widget.state.api.post('/api/protocol-side/accounts', {'dir': _bridgeDir.trim()});
+        if (mounted) setState(() => _accounts = (result['accounts'] as List).whereType<Map>().toList());
+      } else {
+        await widget.state.api.post('/api/protocol-side/${remove ? 'unbind' : 'bind'}',
+            {'dir': account['dir'], 'uin': account['uin']});
+        if (!mounted) return;
+        _accounts = null;
+        await _loadProtocolSide();
+        if (mounted) _toast(_s.settingsSavedRestartNote);
+      }
+    } catch (err) {
+      if (mounted) _toast('$err', kind: ToastKind.error);
+    } finally {
+      if (mounted) setState(() => protocolSaving = false);
+    }
+  }
+
+  Widget _bridgeCard() {
+    final binding = protocolSide?['bridge'];
+    final busy = _protocolCardBusy;
+    return _SectionCard(
+      title: 'IRMIA QQ Bridge',
+      note: _s.bridgeNote,
+      children: [
+        if (binding is Map)
+          ListTile(
+            title: Text('QQ · ${binding['uin']}'),
+            subtitle: Text(protocolSide?['restartRequired'] == true ? _s.settingsRestartRequired
+                : protocolSide?['bridgeConnected'] == true ? _s.bridgeOnline : _s.bridgeOffline),
+            trailing: TextButton(onPressed: busy ? null : () => _bridgeAction(binding, true),
+                child: Text(_s.bridgeUnbind)),
+          )
+        else ...[
+          Row(children: [
+            Expanded(child: TextFormField(
+              initialValue: _bridgeDir,
+              enabled: !busy,
+              decoration: InputDecoration(labelText: _s.bridgeDir),
+              onChanged: (value) => setState(() { _bridgeDir = value; _accounts = null; }),
+            )),
+            const SizedBox(width: 12),
+            FilledButton.tonal(onPressed: busy ? null : () => _bridgeAction(), child: Text(_s.bridgeScan)),
+          ]),
+          if (busy) const LinearProgressIndicator(),
+          if (!busy && _accounts?.isEmpty == true) Text(_s.bridgeEmpty),
+          for (final row in _accounts ?? const <Map>[])
+            ListTile(
+              title: Text('${row['nickname']} · ${row['uin']}'),
+              subtitle: Text('${row['dir']}'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: busy ? null : () => _bridgeAction(row),
+            ),
+        ],
+      ],
+    );
+  }
+
   Widget _protocolCard() {
     final scheme = Theme.of(context).colorScheme;
     final data = protocolSide;
@@ -2466,6 +2544,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final state = _protocolField('state');
     final stateText = _protocolField('stateText');
     final configured = data?['configured'] == true;
+    final canInstall = data?['oneClickInstallSupported'] != false;
     final install = protocolInstall;
 
     // 卡头汇总：读不到就**什么都不说**（没有数据时的"已就绪"就是撒谎，v30 同一条纪律）。
@@ -2509,13 +2588,13 @@ class _SettingsPageState extends State<SettingsPage> {
               message: _s.settingsProtocolEmpty,
               // 原来的后半句是"要收群里的全量消息，点下面的「一键安装」"——那建立在"官 bot 收不到
               // 群消息"的错判上（见 docs/review.md 的「已了结」）。现在这句只讲这条路自己。
-              hint: _s.settingsProtocolEmptyHint,
+              hint: canInstall ? _s.settingsProtocolEmptyHint : _s.settingsManualProtocolInstall,
             )
           else
             _protocolStatusRow(state),
           const SizedBox(height: 14),
           // 主路径（v35）：装 + 配一次点完。手填目录那条路留在它下面——它是备选，不是主路
-          _protocolInstallBlock(install),
+          if (canInstall) _protocolInstallBlock(install),
           const SizedBox(height: 14),
           _FieldCell(
             label: _s.settingsProtocolEnabled,
@@ -2562,7 +2641,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             // 用户 ⑨：这段原来口语化（"以后的人就得先猜它相对谁""我自己下载解压"），
             // 改成技术说明——只留填这一格真正要知道的两件事：填哪一层、谁来填
-            note: _s.settingsInstallDirNote,
+            note: canInstall ? _s.settingsInstallDirNote : null,
           ),
           const SizedBox(height: 10),
           _protocolDownloadGuide(),

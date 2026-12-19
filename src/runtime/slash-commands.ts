@@ -1,62 +1,38 @@
 /**
- * Irmia Agent —— 人在消息里打的那几个指令：`/compact`、`/handoff`，以及 `/stop`。
+ * 人打的斜杠指令：`/compact [交接内容]` 与 `/stop`。
  *
- * ## 为什么要有"手动触发"这条路
+ * ## compact / handoff（2026-12-15 合并）
  *
- * 压缩与交接本来都是**自动**的：上下文估算越过阈值就压一次，会话结束时留一份交接笔记。
- * 但有两件事只有人知道、框架猜不到：
- *   • "这一轮接下来要干一件很长的事，现在先把上下文收紧"；
- *   • "我要关机器了 / 要换一班人接手，现在就把交接写下来"。
- * 等阈值自己撞上来，往往已经晚了——所以给两个能**当场**触发的指令。
+ * `/handoff` 不再单独存在：主动交接并入 `/compact`。
+ *   • `/compact` 留空 → 默认 compact：由 `renderHandoffNote` 自动生成交接笔记；
+ *   • `/compact <交接内容>` → 她/人写的那段内容原样作为摘要，再遮蔽截至此刻的历史；
+ *   • 旧输入 `/handoff` 走 unknown，回一句“已并入 /compact”，不做独立动作。
+ * 人类斜杠与她的 `command compact` 共用同一份 `planSlashCompaction`（同一遮蔽点/安全边界）。
  *
- * 第三条 `/stop`（2026-10-16 加）是**另一种东西**：它不是"让她做点什么"，而是**用户自己动手**。
- * 用户的原话：「加一个 **`/stop` 指令**，让我能**打断今天这种无限循环**。**我重启了又 tm 重投了**」
- * ——它要掐的正是"超时 → 退回队列 → 重投 → 再超时"那个循环，所以它必须
- * （a）**掐得断正在跑的那条流**、（b）**清得空待处理队列**、（c）**认得出发的人是不是用户**。
- * 三件事都不在这个文件里做（这里只解析与文案）：动作在 `real-loop.ts` 的 `handleStopCommand`。
+ * ## /stop
  *
- * ## 为什么不让她自己调
+ * 用户急停（2026-10-16 加）：不是“让她做点什么”，而是用户自己动手——掐断正在跑的流、
+ * 清空待处理队列；在入口就办完，绝不该触发压缩。动作在 `real-loop.ts` 的 `handleStopCommand`。
  *
- * 它们是**改她自己上下文**的动作，不是对外说话（与 `speak` / `report` 不是一类）：
- * 压缩会让她"忘掉"细节（原文被摘要替代），这是不可逆的取舍，得由人拍。
- * 所以这两条走"人打的字"这条路（本机对话流的输入），而不是工具。
+ * ## 边界
  *
- * ## 解析口径（严格，宁可不认）
+ * 斜杠只认本机对话流（`wake/manual`，且 `via` 为空）；群里谁都能打的文字不能决定她该忘掉什么。
+ * 解析只认整条消息以指令词开头：一句话中间出现 `/compact` 不算；全角斜杠也认。
+ * 不认识的、形状像指令的词回 `unknown`（上层回一句“没有这个指令”，不当普通消息发给她）。
  *
- * 只认**整条消息以指令词开头**这一种形态：
- *   `/compact`               → 压缩（可跟一句理由：`/compact 上下文太长了`）
- *   `/handoff`               → 写交接笔记
- *   `/stop`                  → 急停（掐掉在跑的模型流 + 清空待处理队列）
- *   `/compact` 之外的斜杠词   → `unknown`（上层据此回一句"没有这个指令"，
- *                              **不要**当成普通消息发给她——那会让她去猜"用户是不是在说别的"）
- * 一句话中间出现的 `/compact`（例如"我说的是 /compact 那个功能"）**不认**：
- * 那是在谈论这个功能，不是在用它。
- *
- * 全角斜杠（`／`）也认：中文输入法下打出全角斜杠是常事，为此让人重打一遍没道理。
- *
- * ## 与接线的关系（当前边界）
- *
- * 这个文件只做**纯解析**与文案：把一个字符串变成"要做什么 + 理由"。真的去压缩 / 真的去写
- * 交接笔记在 `real-loop.ts`（`handleSlashCommands`）；`/stop` 那条走**更早的一个入口**
- * （`real-loop.isStopCommand` / `handleStopCommand`）——它必须在 `pending` 排队之前、
- * 在 `busy` 判据之外就被处理掉，否则"现在停"会变成"下一拍停"。
- *
- * **两条指令共用同一条落库路径**（2026-10-04 接完线才知道的事，值得写在最前面）：
- * 效果都是"写一份交接笔记作为 `compaction/summary`"。因为那是**唯一**一条"下一个 turn
- * 读得到"的路——渲染层只认这个事件（`model/render.ts` 的 `renderMemoryLayer`），
- * 而且要求 `coveredUpToSeq` 严格大于已有值才会被渲染出来。所以 `/handoff` 也会遮蔽历史，
- * 与 `/compact` 的区别只在**人按它的理由**，不在机制。收据文案（下面两句）按这个事实写，
- * **不许**让它替实现圆场。
+ * 这个文件只做纯解析与文案；真正压缩在 `real-loop.ts` 的 `handleSlashCommands`。
+ * `/compact` 与（旧）`/handoff` 的机制都是写 `compaction/summary`：那是唯一一条下一个
+ * turn 读得到的路（渲染层只认这个事件，且 `coveredUpToSeq` 必须严格大于已有值）。
  */
 
 /** 识别出来的指令种类 */
-export type SlashCommandKind = 'compact' | 'handoff' | 'stop' | 'unknown';
+export type SlashCommandKind = 'compact' | 'stop' | 'unknown';
 
 export interface SlashCommand {
   kind: SlashCommandKind;
   /** `unknown` 时是被打出来的那个词（回话时点名用），其余为指令名 */
   name: string;
-  /** 指令后面跟的那句话（理由）；没有就是空串 */
+  /** 指令后面跟的内容（/compact 的交接内容；/stop 不用）；没有就是空串 */
   argument: string;
 }
 
@@ -68,7 +44,7 @@ export interface SlashCommand {
  * 也是唯一一条**在队列里也要能打断正在跑的活**的指令（见 `real-loop.ts` 的
  * `isStopCommand` 与 `handleStopCommand`）。
  */
-const COMMANDS: readonly string[] = ['compact', 'handoff', 'stop'];
+const COMMANDS: readonly string[] = ['compact', 'stop'];
 
 /**
  * "像一个指令词"的形状：字母开头，只含字母/数字/下划线/连字符。
@@ -113,8 +89,7 @@ export function parseSlashCommand(text: string): SlashCommand | null {
  * 顺序与 {@link COMMANDS} 一致。
  */
 const COMMAND_HELP: readonly string[] = [
-  '/compact —— 立刻压缩一次上下文（截至此刻的往来换成摘要，原文仍在事件日志里）',
-  '/handoff —— 立刻写下交接笔记（它会成为下一个 turn 的「早期历史摘要」）',
+  '/compact [交接内容] —— 主动交接：写下给下一个接手的自己的话（留空用框架默认交接笔记），并压缩截至此刻的上下文（原文仍在事件日志里）',
   '/stop —— 急停：掐断正在跑的那次模型输出、把待处理队列清掉（输入进死信，标注 stopped-by-owner）',
 ];
 
@@ -180,6 +155,9 @@ export function isFrameworkCommandEvent(event: { type: string; data: unknown }):
  * 那会让她去猜"用户是不是在说别的"，见文件头。）
  */
 export function unknownCommandReply(name: string): string {
+  if (name.toLowerCase() === 'handoff') {
+    return `'/handoff' 已并入 '/compact'：请用 /compact [交接内容]（留空 = 默认交接笔记）。可用：${COMMAND_HELP.join('；')}。`;
+  }
   return `没有这个指令 ${name}。可用的有：${COMMAND_HELP.join('；')}。`;
 }
 
@@ -246,25 +224,6 @@ export const COMPACT_RECEIPT =
   + '原文仍然逐条留在事件日志里（可查、可回放），但**这一步不可逆**——遮蔽已经生效，摘要已经代替了它。';
 
 /**
- * 交接的收据（B1 第二步改过一次，改的是**事实**不是措辞）。
- *
- * 改之前的第二句是"本轮之前的原文照旧留在日志与历史里，这一步不改写任何已发生的事情"——
- * 那句话是**错的**：`/handoff` 与 `/compact` 共用同一条落库路径（写一份交接笔记作为
- * `compaction/summary`，那是**唯一**一条"下一个 turn 读得到"的路：渲染层只认这个事件，
- * 而且 `coveredUpToSeq` 必须大于已有值才会被渲染），所以交接笔记一写下去，
- * 它覆盖的那一段**就不再逐字进上下文**了。现在的三句分别对应三件真事：
- *   ① 笔记写下了、下一个 turn 带着它开始；
- *   ② 截至此刻的历史会被这份摘要遮蔽（原文仍在事件日志里）；
- *   ③ 不可逆。
- * 说不清楚这件事，人会以为"交接"只是留了张便条——而实际效果是压缩。
- */
-export const HANDOFF_RECEIPT =
-  '已经写下交接笔记：它作为「早期历史摘要」跟着下一个 turn 开始（写给"接手的那个我"看）。'
-  + '为此**截至此刻的历史会被这份摘要遮蔽**——那一段不再逐字进上下文'
-  + '（原文仍逐条留在事件日志里，可查、可回放）。'
-  + '**这一步不可逆**：遮蔽已经生效，与 /compact 是同一套机制。';
-
-/**
  * 没有可写内容时的收据（`outcome: 'empty'`）。
  *
  * 为什么宁可什么都不做：写一份只有标题的空摘要，会把它覆盖的那段历史遮掉却不留下替代品
@@ -273,6 +232,6 @@ export const HANDOFF_RECEIPT =
 export const COMPACT_EMPTY_RECEIPT =
   '这一次什么都没压：日志里没有能写进交接笔记的内容，不写空摘要（那会把历史遮掉却不留替代品）。';
 
-/** `/handoff` 的同一条：没有内容就不落笔记，如实说一句 */
-export const HANDOFF_EMPTY_RECEIPT =
-  '交接笔记一个字都没写：日志里没有能写进笔记的内容。什么都没改，上下文也没动。';
+export const COMPACT_HANDOFF_RECEIPT =
+  '已按你的交接内容写入摘要并压缩：截至此刻的往来（队列里还没轮到处理的输入除外）不再逐字进上下文；'
+  + '下一个 turn 会带着你写的交接内容开始。原文仍逐条留在事件日志里，但**这一步不可逆**——遮蔽已经生效。';

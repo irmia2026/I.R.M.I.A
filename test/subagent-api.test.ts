@@ -181,6 +181,26 @@ test('subagent-message / cancel / resume 命令与确认/禁用错误', async (t
   assert.equal((await fx.call('GET', '/api/subagents', undefined, undefined, false)).status, 401);
 });
 
+test('subagent-message 接受显式改令，HTTP 请求重试只保留一个输入事件', async t => {
+  const fx = await make(t);
+  const {agentId} = await fx.manager.delegate({task: '检查文稿'}, {callId: 'steering-api', turn: 1});
+  const path = '/api/commands/subagent-message';
+  const correction = {agentId, interrupt: true, requestId: 'same-http-request', message: '先别保存'};
+  assert.equal((await fx.call('POST', path, {...correction, interrupt: 'yes'})).status, 400);
+  assert.equal((await fx.call('POST', path, correction)).status, 200);
+  assert.equal((await fx.call('POST', path, correction)).status, 200);
+  for (let i = 0; i < 100 && fx.manager.status(agentId)?.status !== 'completed'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(fx.manager.status(agentId)?.status, 'completed');
+  const notes = [];
+  for await (const event of fx.log.readAll()) {
+    if (event.type === 'wake/manual' && event.agentId === agentId && event.data.note.includes('先别保存')) notes.push(event.data.note);
+  }
+  assert.equal(notes.length, 1);
+  assert.match(notes[0]!, /\[父代理改令\] 先别保存$/u);
+});
+
 test('GET /api/subagents/profiles：三个角色包摘要，锁定态与字段不泄露 prompt/路径', async (t) => {
   const fx = await make(t);
   const listed = await fx.call('GET', '/api/subagents/profiles');

@@ -173,6 +173,11 @@ function charCount(text: string): number {
 
 // ──────────────────────────────── write_persona ────────────────────────────────
 
+const RELATIONSHIP_BOOK_ALEX = [
+  '---', 'kind: person', 'target: Alex', 'identities:', '  - onebot:10001', 'sessions: []',
+  'updated: 2026-12-15', 'sources: []', '---', '', '## 关系', '认识于项目启动日。', '',
+].join('\n');
+
 describe('write_persona：persona 唯一写通道与只读保护', () => {
   test('IDENTITY.md 被拒绝，原因回给模型，且不落盘', async () => {
     const ws = await workspace('persona-identity');
@@ -265,7 +270,7 @@ describe('write_persona：persona 唯一写通道与只读保护', () => {
       personaRoot,
       onPersonaUpdated: (payload) => updated.push(payload),
     });
-    const content = '# 关系档案：Alex\n\n- 认识于项目启动日\n';
+    const content = RELATIONSHIP_BOOK_ALEX;
     const result = await toolkit.byName('write_persona').handler(
       { file: 'RELATIONSHIPS/alex.md', content },
       makeCtx(ws),
@@ -566,14 +571,14 @@ describe('write_persona：persona 唯一写通道与只读保护', () => {
       personaRoot,
     });
     const result = await toolkit.byName('write_persona').handler(
-      { file: 'RELATIONSHIPS/alex.md', content: '# 关系档案：Alex\n' },
+      { file: 'RELATIONSHIPS/alex.md', content: RELATIONSHIP_BOOK_ALEX },
       makeCtx(ws),
     );
 
     assert.equal(result.isError, undefined, `仍在 persona 内的链接必须放行：${result.content}`);
     assert.equal(
       await readFile(join(personaRoot, 'real-relationships', 'alex.md'), 'utf8'),
-      '# 关系档案：Alex\n',
+      RELATIONSHIP_BOOK_ALEX,
     );
   });
 
@@ -624,6 +629,37 @@ describe('write_persona：persona 唯一写通道与只读保护', () => {
     );
     assert.equal(result.isError, true, '链接之后的目录即使还不存在，也仍属越界');
     assert.equal(await exists(join(outside, 'new', 'deep.md')), false);
+  });
+
+  test('RELATIONSHIPS/*.md 走关系本硬校验：合法才写，超限/未知字段不落盘', async () => {
+    const ws = await workspace('persona-relationship-book');
+    const personaRoot = join(ws, 'persona');
+    const recorder = makeRecorder();
+    const toolkit = createAdminTools({ timers: new TimerStore(null), emit: recorder.emit, personaRoot });
+    const ctx = makeCtx(ws);
+    const valid = [
+      '---', 'kind: person', 'target: 测试', 'identities:', '  - onebot:12345', 'sessions: []',
+      'updated: 2026-12-15', 'sources: []', '---', '', '## 关系', '朋友。', '', '## 相处', '正常说话。', '',
+    ].join('\n');
+    const ok = await toolkit.byName('write_persona').handler({ file: 'RELATIONSHIPS/测试.md', content: valid }, ctx);
+    assert.equal(ok.isError, undefined, ok.content);
+    assert.match(ok.content, /\[关系本\].*正文 \d+\/300 字/u);
+    assert.equal(await exists(join(personaRoot, 'RELATIONSHIPS', '测试.md')), true);
+
+    const bad = valid.replace('## 相处', '## 边界\n- 不碰 src/。\n\n## 相处');
+    const rejected = await toolkit.byName('write_persona').handler({ file: 'RELATIONSHIPS/超出.md', content: bad }, ctx);
+    assert.equal(rejected.isError, true);
+    assert.equal(rejected.error?.code, 'E_INVALID_ARGS');
+    assert.match(rejected.content, /关系本未写入.*边界/u);
+    assert.equal(await exists(join(personaRoot, 'RELATIONSHIPS', '超出.md')), false, '校验失败不得落盘');
+
+    // 路径里的 `.` 段不能用来绕过 RELATIONSHIPS 硬校验：canonical 化后仍走同一道门。
+    const dotted = await toolkit.byName('write_persona').handler(
+      { file: 'RELATIONSHIPS/./测试.md', content: bad }, ctx,
+    );
+    assert.equal(dotted.isError, true);
+    assert.equal(dotted.error?.code, 'E_INVALID_ARGS');
+    assert.equal(await readFile(join(personaRoot, 'RELATIONSHIPS', '测试.md'), 'utf8'), valid);
   });
 });
 
@@ -943,9 +979,11 @@ describe('speak：告警出口与三路投递', () => {
 
     // 销账口：真被打断才许销——销的是**打断她的那条**（回执引用的与销账的必须是同一条）
     const claimed: number[] = [];
+    const deferred: boolean[] = [];
     const ctx = {
       ...makeCtx(ws), interruptEpoch: () => epoch,
       claimInterruption: (wakeSeq: number) => { claimed.push(wakeSeq); },
+      deferTurn: () => { deferred.push(true); },
     };
     const result = await toolkit.byName('speak').handler({ to: 'qq:group:G1', text: '甲乙丙丁戊，己庚辛壬癸子' }, ctx);
 
@@ -956,6 +994,7 @@ describe('speak：告警出口与三路投递', () => {
     assert.match(result.content, /己庚辛壬癸子/, '没发出去的内容要原样告诉她');
     assert.match(result.content, /重新组织语言/);
     assert.deepEqual(claimed, [4242], '被打断就把那条输入销账：不销，下一轮她会把同一个问题再答一遍');
+    assert.deepEqual(deferred, [true], '真被打断就让本轮收尾，不能等模型再调一次 speak');
     assert.deepEqual(posted, [], '被打断就一条都不发');
     assert.equal(recorder.count('message/assistant'), 0, '没发出去的话不许落进对话流');
   });
@@ -1279,6 +1318,27 @@ describe('speak：告警出口与三路投递', () => {
     assert.equal(seen[2]?.msgId, undefined, '发给别人是主动消息，不能假装被动');
   });
 
+  test('投递失败：原始原因只进宿主诊断口，不进给模型看的回执', async () => {
+    const ws = await workspace('speak-failure-diagnostic');
+    const recorder = makeRecorder();
+    const failures: Array<{ where: string; target: string; reason: string; sent: number; total: number }> = [];
+    const toolkit = createAdminTools({
+      timers: new TimerStore(null),
+      emit: recorder.emit,
+      personaRoot: join(ws, 'persona'),
+      replyPoster: { post: async () => ({ ok: false, reason: 'HTTP 200，响应体：{}' }) },
+      onDeliveryFailure: (info) => { failures.push(info); },
+    });
+
+    const result = await toolkit.byName('speak').handler({ to: 'qq:group:G1', text: '嗨' }, makeCtx(ws));
+    assert.equal(result.isError, undefined);
+    assert.match(result.content, /未投递，通道拒绝了这次发送（原因不明），不必重试/u);
+    assert.doesNotMatch(result.content, /HTTP 200|响应体/u);
+    assert.deepEqual(failures, [{
+      where: 'speak', target: 'qq:group:G1', reason: 'HTTP 200，响应体：{}', sent: 0, total: 1,
+    }]);
+  });
+
   test('权限类未投递：回执要说清"重试无用"，别让她一遍遍换措辞', async () => {
     const ws = await workspace('speak-denied');
     const recorder = makeRecorder();
@@ -1516,8 +1576,7 @@ describe('speak：告警出口与三路投递', () => {
     assert.equal(result.isError, undefined, result.content);
 
     const sent = rig.sentBodies.map((body) => (body['markdown'] as { content: string }).content);
-    // ① 逗号照旧断开（分段规则一个字没改）
-    assert.equal(sent.at(-1), '收到回个话', '逗号处断开、标点摘掉');
+    assert.deepEqual(sent, [`${tag} 一号在不在`, '收到回个话'], '官方标记保持完整，逗号处断开');
     assert.equal(rig.sentBodies[0]?.['msg_type'], 2, 'markdown 开着照旧走 markdown（@ 不改这条口径）');
     // ② **框架没有在中间插字或改字**：每一段都是原文里按顺序截下来的一段。
     //    切点在哪儿由 `chat-split` 一个人说了算（包括长过 `SPLIT_MAX_CHARS`=20 时补的那一刀）——
@@ -1535,12 +1594,6 @@ describe('speak：告警出口与三路投递', () => {
       '本地那份记录与发出去的是同一份字节',
     );
 
-    // 如实记下（2026-10-05，给下一个人的话）：`SPLIT_MAX_CHARS`=20，而官方串本身 25 字节起，
-    // 所以 `speak` 这条路上它**一定**长过 20，于是会在自己的空格处被再切一刀
-    // （`<qqbot-at-user` | `id="…" />…`）——那一刀会把 @ 切成两半。这不是这层移除带来的，
-    // 但移除之后它成了 @ 的唯一路径问题：**要 @ 人的正文请走 `report`**（不切分、不限长，
-    // 真 openid 的整串在下面那条用例里钉着）。要不要给 `chat-split` 加一条"标记内不许下刀"
-    // 的规则，由用户定——那是分段器的口径，不是这一层的。
     assert.match(result.content, /已投递/u);
   });
 

@@ -231,6 +231,7 @@ test('软提示：达到 softRatio 先说话，本 turn 每层只提示一次', 
 
   const hint = guard.softHint(p);
   assert.ok(hint !== null);
+  assert.match(hint, /^\[预算提示\] /u);
   assert.ok(hint.includes('收尾'), '提示要说"收尾"这件事');
   assert.ok(hint.includes('单轮 24/30'), '提示里带当前比例，模型据此判断还剩多少');
   assert.equal(guard.softHint(p), null, '同一个 turn 同一层不再重复提示');

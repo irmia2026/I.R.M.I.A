@@ -606,3 +606,50 @@ export function looksLikeSpaShell(html: string): boolean {
   }
   return /__NEXT_DATA__|window\.__NUXT__|data-reactroot|ng-version=|__VUE__/i.test(head);
 }
+
+export interface PageImageCandidate { url: string; alt: string; source: string }
+
+/** Metadata is only a candidate list. Downloading an image still runs the network tool's URL checks. */
+export function htmlImageCandidates(html: string, pageUrl: string, limit = 20): PageImageCandidate[] {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  limit = Math.min(20, Math.floor(limit));
+  const images: PageImageCandidate[] = [];
+  const seen = new Set<string>();
+  let base = pageUrl;
+  const baseTag = /<base\b/iu.exec(html);
+  if (baseTag) {
+    const end = html.indexOf('>', baseTag.index);
+    if (end >= 0 && end - baseTag.index <= 8192) base = resolveUrl(parseAttributes(html.slice(baseTag.index + 5, end)).href, pageUrl) ?? pageUrl;
+  }
+  const tags = /<(img|source|meta)\b/giu;
+  // Advance past each closing bracket once, including malformed/oversized tags. A bounded
+  // attribute regex can otherwise rescan thousands of overlapping '<img' prefixes quadratically.
+  for (let match = tags.exec(html); match !== null; match = tags.exec(html)) {
+    const start = tags.lastIndex;
+    const end = html.indexOf('>', start);
+    if (end < 0) break;
+    tags.lastIndex = end + 1;
+    if (end - start > 8192) continue;
+    const attrs = parseAttributes(html.slice(start, end));
+    const meta = match[1]!.toLowerCase() === 'meta';
+    const property = (attrs.property ?? attrs.name ?? '').toLowerCase();
+    if (meta && !['og:image', 'og:image:url', 'twitter:image', 'twitter:image:src'].includes(property)) continue;
+    if (!meta && ((Number(attrs.width) > 0 && Number(attrs.width) < 32) || (Number(attrs.height) > 0 && Number(attrs.height) < 32))) continue;
+    const responsive = (attrs.srcset ?? attrs['data-srcset'] ?? '').split(',').slice(0, 20)
+      .map(item => item.trim().split(/\s+/u)).sort((a, b) => Number.parseFloat(b[1] ?? '0') - Number.parseFloat(a[1] ?? '0'))[0]?.[0];
+    const candidate = meta ? attrs.content : responsive || attrs['data-src'] || attrs['data-original'] || attrs.src;
+    const resolved = resolveUrl(candidate, base);
+    if (!resolved) continue;
+    try {
+      const url = new URL(resolved);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+      url.hash = '';
+      const key = url.toString();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      images.push({ url: key, alt: (attrs.alt ?? attrs.title ?? '').slice(0, 180), source: meta ? property : 'img' });
+      if (images.length >= limit) break;
+    } catch { /* Invalid image metadata can be skipped independently. */ }
+  }
+  return images;
+}

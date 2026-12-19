@@ -72,6 +72,7 @@ export const TOOL_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
   grep: 'read',
   find: 'read',
   vision_read: 'read',
+  // 历史名（v104 已并入 vision_read 的 query 模式）；旧 Profile 声明它仍可加载，但注册表不再有这件工具。
   vision_query: 'read',
 
   // 写（文件面，受 ctx.boundaryRoot 约束）
@@ -95,6 +96,7 @@ export const TOOL_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
   // 递归/控制面：schema 保留但执行期拒绝（fork 缓存契约），Profile 永不授予。
   // `subagent` 是 2026-11-05 合并后的控制面入口（status/message/cancel 三个 action），
   // 旧的 `subagent_message`/`subagent_cancel`/`subagent_status` 已不再注册。
+  // 历史名（v104 已并入 subagent 的 create）；保留分类，旧 Profile 声明它时仍会被拒。
   delegate: 'recursive',
   subagent: 'recursive',
   task: 'recursive',
@@ -104,6 +106,8 @@ export const TOOL_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 
   // 命令执行/系统级写入：能越过 workspace 边界或改框架状态，永不授予
   pwsh: 'unsafe',
+  // 统一框架命令（2026-12-15）：compact/session.block 等会改框架状态，子代理永不授予。
+  command: 'unsafe',
   write_persona: 'unsafe',
   todo: 'unsafe',
   timer: 'unsafe',
