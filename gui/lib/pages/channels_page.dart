@@ -2038,7 +2038,9 @@ class _ChannelsPageState extends State<ChannelsPage> {
 
   Set<String> get _groupGrants {
     final raw = _at(_savedGroupConfig, _groupWrites);
-    return raw is List ? raw.whereType<String>().toSet() : <String>{};
+    return raw is List ? raw.whereType<String>().toSet() : <String>{
+      'group.mute', 'message.recall', 'group.review', 'group.kick', 'group.blacklistset',
+    };
   }
 
   Widget _groupControls(AppStrings s) {

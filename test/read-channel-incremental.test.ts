@@ -479,16 +479,16 @@ test('⑦ v67 描述与行为一致：默认=增量 · 翻历史不改已读 · 
   const catalogTotal = registry.catalogTokens({ includeDestructive: true });
   // v90：记忆全文检索、稳定引用和版本入口后的实测值（浏览器默认关闭）。
   // 预算门仍是 5500；这里只记录**当前代码口径**，改动工具描述时同批复测。
-  assert.equal(catalogTotal, 5082,
-    `整段 tools 的代码口径变了（当前代 5082；件数 20，v104 工具缩编；v106 关系本改 write_persona 描述；v107 PTC 在 pwsh 参数描述里加只读桥指引）：`
+  assert.equal(catalogTotal, 4632,
+    `整段 tools 的代码口径变了（当前代 4632；件数 20，v104 工具缩编；v106 关系本改 write_persona 描述；v107 PTC 在 pwsh 参数描述里加只读桥指引）：`
     + `要动这个数就同批复测 docs/design.md §4.18 与工具描述（现在 ${catalogTotal}）`);
   assert.ok(5500 - catalogTotal >= 30, `上界 5500 只剩 ${5500 - catalogTotal}（判据 ≥30）`);
-  assert.equal(catalogTotal + 110, 5192, '运行期口径（+ mcp 110，推算值）');
-  // 单件那一件：描述 90 ＋ sid 参数 39 ＋ 名字 4
+  assert.equal(catalogTotal + 110, 4742, '运行期口径（+ mcp 110，推算值）');
+  // 单件那一件：名称、描述和完整参数 schema
   assert.equal(
     estimateTokens(tool.name) + tokens + estimateTokens(JSON.stringify(tool.parameters) ?? ''),
-    253,
-    'read_channel 整件变了（v66 的 247 → 253）',
+    251,
+    'read_channel 整件估算变动，请复核会话与翻页说明',
   );
   // 「离硬门不足 10 token 就红」那条线：这次把余量定在正好 10（判据是 `< 10` ⇒ 不红）
   assert.equal(MAX_DESCRIPTION_TOKENS - tokens, 10,

@@ -9,14 +9,18 @@
  *   5 外部输入边界（webhook 包裹、心跳、timer payload）
  * 另覆盖 §13 事件 → 消息映射表、装配顺序（instructions / 状态层 / 尾部队列）与
  * 可见性单向承诺。全部事件用固定 ts（2020-06-01 起）与自增 seq 构造，
- * 不读环境时钟、不碰文件系统。
+ * 图片重启测试使用独立临时目录。
  */
 
+import { HistoryImages } from '../src/channel/history-images.ts';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
-  INSTRUCTION_RULES, LAYER_RULES, NOW_LAYER_BANNER, NOW_LAYER_FIELD_LABELS,
+  INSTRUCTION_RULES, LAYER_RULES, NOW_LAYER_BANNER, NOW_LAYER_FULL_BANNER, NOW_LAYER_FIELD_LABELS,
   RENDER_VERSION, SECTION_RULE, TURN_BLOCK_BANNER, assertGroupToolCallContiguity, historyAppendCheckOf,
   render, renderWake, stateBudgetReminder, stateBytesOf,
 } from '../src/model/render.ts';
@@ -34,7 +38,7 @@ import { estimateTokens } from '../src/tools/registry.ts';
 import type {
   AppEvent, AssistantMessage, CompactionSummary, DeveloperMessage, HumanAnswered, HumanAsked,
   InjectionFlagged, InjectionNoted, ModelLane, PolicyDenied, ReasoningMessage, ReviewResolved, SessionStart,
-  StepStart,
+  InputClaimed, StepStart,
   TimerCancelled, TimerSet, ToolCall, ToolResult, ToolResultStatus, TurnStart, UserMessage,
   Visibility, WakeChannel, WakeFile, WakeHeartbeat, WakeIntention, WakeJob, WakeManual, WakeTimer,
   WakeWebhook,
@@ -138,6 +142,7 @@ interface RenderOverrides {
   mentionNotice?: { messageId: string; text: string } | null;
   asks?: readonly OpenAskFacts[] | null;
   injection?: readonly InjectionWarnFacts[] | null;
+  historyImages?: HistoryImages;
   loadImage?: ((ref: RenderImageRef) => ContextImageChosen | null) | null;
   maxContextImages?: number;
   /** 尾部插播（软阈值提示 / 钩子注入）：2026-10-03 起由渲染层追加，归因要数到它 */
@@ -208,6 +213,7 @@ function renderOnce(
     asks: o.asks ?? null,
     injection: o.injection ?? null,
     loadImage,
+    ...(o.historyImages ? { historyImages: o.historyImages } : {}),
     ...(maxContextImages === undefined ? {} : { maxContextImages }),
     softHint: o.softHint ?? null,
     memoryIndex: o.memoryIndex ?? null,
@@ -730,7 +736,7 @@ describe('此刻层 · 声明式字段（v23）', () => {
     assert.equal((lines[0]?.match(/─/gu) ?? []).length, 24, 'v56：前后各 12 个 ─（旧段头是 18+22 个 —）');
     assert.equal(lines[0]?.slice(12, 16), '【此刻】');
     assert.equal(lines[1]?.length, 53);
-    assert.equal(NOW_LAYER_BANNER, `${lines[0]}\n${lines[1]}`, '导出常量就是这两行（判层用它）');
+    assert.equal(NOW_LAYER_FULL_BANNER, `${lines[0]}\n${lines[1]}`, '导出常量就是这两行（判层用它）');
 
     // 字段：标签稳定 → 断言按标签取行
     assert.equal(lines[2], `时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`);
@@ -1116,7 +1122,7 @@ describe('此刻层 · 行首标签', () => {
     }
     // 段头之后紧跟第一个字段：中间不许夹一段没有标签的正文
     assert.equal(layer.startsWith(NOW_LAYER_BANNER), true);
-    assert.match(layer.slice(NOW_LAYER_BANNER.length), /^\n时刻：/u);
+    assert.match(layer.slice(NOW_LAYER_FULL_BANNER.length), /^\n时刻：/u);
   });
 
 });
@@ -1247,7 +1253,7 @@ describe('铁律 3 · 思维链按 Responses API 回传', () => {
         'reasoning',
         'assistant:在。',
         `developer:${TURN_BLOCK_BANNER}\n\n[当前状态]\nSTATE 段：正在搭 render 层。`,
-        `developer:${NOW_LAYER_BANNER}\n时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`,
+        `developer:${NOW_LAYER_FULL_BANNER}\n时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`,
       ],
     );
   });
@@ -1874,54 +1880,136 @@ describe('图片进上下文 · 聊天图片直通', () => {
     assert.ok(!dumpInput(r).includes('input_image'));
   });
 
-  // ── P1-03（v70）：窗口改写**已经发出去过**的 item —— 读数 ────────────────────────────
-  //
-  // v110：图片是**一次性的**——只在产生它的那一步的下一次请求里可见；下一步 `step/start`
-  // 一落，旧图退出请求，历史 item 退回纯文本。这会改写已经发出去过的 item（`WindowRewrites`
-  // 的旧账），所以这一组钉两件事：
-  //   · **正面**：旧图退出时，读数指得出被摘掉的那几条（`kind:'image'` + seq）；
-  //   · **反面**：这一步才到的图 / 没有旧图退出时，读数必须是空的。
   /** 一步的起点：`windowRewrites` 靠它认"上一步"（生产里 `runStep` 先渲染再写它） */
   const stepStartOf = (seq: number, step: number): AppEvent => evt<StepStart>('step/start', {
     turn: 1, step, model: 'fake-heavy', lane: 'heavy', renderVersion: RENDER_VERSION, personaHash: 'h',
   }, { seq });
 
-  test('v110 正面：下一步 step/start 后上一步的图退出请求，读数指出被摘掉的图', () => {
+  test('聊天和主动读取的图片跨轮次保留，桌面截图只出现一次', () => {
     resetFactory();
-    const loadImage = () => chosen('image/jpeg', 'AAAA');
-    // 第 1 步请求前有两张图；第 2 步只新到一张；第 3 步只新到一张。
-    const step1Events = [channelImageEvent(1), channelImageEvent(3)];
-    const step2Events = [...step1Events, stepStartOf(5, 1), channelImageEvent(7)];
-    const step3Events = [...step2Events, stepStartOf(9, 2), channelImageEvent(11)];
-    const first = renderOnce({ events: step1Events }, { loadImage, maxContextImages: 2 });
-    const second = renderOnce({ events: step2Events }, { loadImage, maxContextImages: 2 });
-    const third = renderOnce({ events: step3Events }, { loadImage, maxContextImages: 2 });
-
-    assert.equal(first.windowRewrites.unknown, true, '第一步前还没有可对照的 step/start');
-    assert.deepEqual(second.windowRewrites, {
-      items: [{ kind: 'image', seq: 1, chars: 0 }, { kind: 'image', seq: 3, chars: 0 }], unknown: false,
-    }, '第二步的 step/start 之后，第一步的两张图都退出请求');
-    assert.deepEqual(third.windowRewrites, {
-      items: [{ kind: 'image', seq: 7, chars: 0 }], unknown: false,
-    }, '第三步的 step/start 之后，第二步那张图退出请求');
-
-    const imageItems = (r: RenderedRequest): InputItem[] => eventItems(r).filter(it =>
-      it.type === 'message' && Array.isArray(it.content) && it.content.some(p => p.type === 'input_image'));
-    assert.equal(imageItems(first).length, 2, '第一步两张图都在（上限 2）');
-    assert.equal(imageItems(second).length, 1, '第二步只看得到这一步新到的那张图');
-    assert.equal(imageItems(third).length, 1, '第三步只看得到这一步新到的那张图');
-    // 旧图的历史 item 还在，只是退回纯文本（不许删事件、不许改文字）
-    assert.ok(eventItems(second).some(it => it.type === 'message' && typeof it.content === 'string'),
-      '退出图片的历史条目仍保留为纯文本');
+    const refs: RenderImageRef[] = [];
+    const loadImage = (ref: RenderImageRef) => { refs.push(ref); return chosen(ref.mime, 'AAAA'); };
+    const events = [
+      channelImageEvent(1),
+      evt('image/attached', {key:'pics/vision.png', mime:'image/png'}, {seq:2}),
+    ];
+    const render = () => {
+      refs.length = 0;
+      renderOnce({events}, {loadImage, maxContextImages: 2});
+      return refs.map(ref => ref.key);
+    };
+    const chat = IMG_URL + '&n=1';
+    assert.deepEqual(render(), [chat, 'pics/vision.png']);
+    events.push(stepStartOf(3,1),
+      evt('image/attached', {key:'attachments/computer/screen.jpg', mime:'image/jpeg'}, {seq:4}));
+    assert.deepEqual(render(), [chat, 'pics/vision.png', 'attachments/computer/screen.jpg']);
+    events.push(stepStartOf(5,2));
+    assert.deepEqual(render(), [chat, 'pics/vision.png']);
+    events.push(evt('turn/end', { turn: 1, reason: { kind: 'completed' }, spoke: true }, {seq:6}));
+    assert.deepEqual(render(), [chat, 'pics/vision.png']);
   });
 
-  test('v110 反面：这一步才到的图 / 关掉图片直通 ⇒ 图片改写读数为空', () => {
+  test('升级时不把旧版本已摘除的图片重新灌回历史', () => {
+    resetFactory();
+    const old = stepStartOf(2, 1);
+    if (old.type !== 'step/start') throw new Error('step');
+    old.data.renderVersion = '114';
+    const refs: string[] = [];
+    renderOnce({events:[channelImageEvent(1),old,channelImageEvent(3)],
+      loadImage: ref => {refs.push(ref.key);return chosen('image/jpeg','AAAA');}});
+    assert.deepEqual(refs,[IMG_URL + '&n=3']);
+  });
+
+  test('历史图达到容量上限时不淘汰旧图，仍能观察桌面', () => {
+    resetFactory();
+    const events: AppEvent[] = [];
+    for (let n = 1; n <= 129; n++) {
+      events.push(channelImageEvent(n*2-1), stepStartOf(n*2,n));
+    }
+    const loadImage = (ref:RenderImageRef) => chosen('image/jpeg',ref.name ?? 'AAAA');
+    const before = renderOnce({events:events.slice(0,256),loadImage});
+    events.push(evt('image/attached',{key:'attachments/computer/live.jpg',mime:'image/jpeg'},{seq:259}));
+    const after = renderOnce({events,loadImage});
+    assert.deepEqual(eventItems(after).slice(0,128), eventItems(before));
+    assert.equal(JSON.stringify(after.input).match(/input_image/g)?.length,129);
+    assert.match(JSON.stringify(after.input.at(-1)),/当前桌面截图/);
+  });
+
+  test('单条消息多图也按张限制，保留末尾两张并维持顺序', () => {
+    resetFactory();
+    const event = channelImageEvent(1);
+    if (event.type !== 'wake/channel') throw new Error('expected channel');
+    const attachments = [1,2,3].map(n => ({type:'image/jpeg', url: IMG_URL + '&n=' + n}));
+    const refs: string[] = [];
+    renderOnce({events:[{...event, data:{...event.data, attachments}}]}, {
+      maxContextImages:2, loadImage: ref => { refs.push(ref.key); return chosen(ref.mime, 'AAAA'); },
+    });
+    assert.deepEqual(refs, attachments.slice(1).map(a => a.url));
+  });
+
+  test('第三张聊天图片追加时，前两张原位保留，历史逐字节不变', () => {
     resetFactory();
     const loadImage = () => chosen('image/jpeg', 'AAAA');
-    // 第一步的 step/start 之后才到图：上一步没有图可退出，读数必须为空。
-    const events = [stepStartOf(2, 1), channelImageEvent(3)];
+    const events = [channelImageEvent(1), stepStartOf(2,1), channelImageEvent(3), stepStartOf(4,2)];
+    const before = eventItems(renderOnce({events, loadImage, maxContextImages:1}));
+    const after = renderOnce({events:[...events, channelImageEvent(5)], loadImage, maxContextImages:1});
+    assert.equal(JSON.stringify(eventItems(after)).match(/input_image/g)?.length, 3);
+    assert.deepEqual(eventItems(after).slice(0, before.length), before);
+    assert.deepEqual(after.windowRewrites.items, []);
+  });
+
+  test('冻结成功、未下载和超额选择，重启后不从原件回填，压缩和 reset 回收副本', t => {
+    resetFactory();
+    const root = mkdtempSync(join(tmpdir(), 'irmia-images-'));
+    t.after(() => rmSync(root, {recursive:true,force:true}));
+    const open = () => new HistoryImages(root, message => assert.fail(message));
+    const events = [channelImageEvent(1),channelImageEvent(2),
+      evt('image/attached',{key:'mutable.png',mime:'image/png'},{seq:3})];
+    const first = renderOnce({events, historyImages:open(), maxContextImages:2,
+      loadImage:r => r.source === 'file' ? chosen('image/png','AAAA') : null});
+    assert.equal(first.historyImages?.length, 3);
+    assert.equal(JSON.stringify(first.input).match(/input_image/g)?.length, 1);
+    const step = stepStartOf(4,1);
+    if (step.type !== 'step/start') throw new Error('step');
+    step.data.historyImages = first.historyImages!;
+    events.push(step);
+    const store = open();
+    const again = () => renderOnce({events, historyImages:store, maxContextImages:4,
+      loadImage:() => assert.fail('旧文件和迟到的附件都不应重新加载')});
+    assert.deepEqual(eventItems(again()),eventItems(first));
+    const dir = join(root,'blobs','history-images');
+    assert.equal(readdirSync(dir).length,1);
+    events.push(evt('compaction/summary',{coveredUpToSeq:2,summary:'summary'},{seq:5}));
+    assert.ok(JSON.stringify(again().input).includes('input_image'));
+    events.push(evt('compaction/summary',{coveredUpToSeq:5,summary:''},{seq:6}));
+    assert.ok(!JSON.stringify(again().input).includes('input_image'));
+    assert.deepEqual(readdirSync(dir),[]);
+  });
+
+  test('浏览器与桌面截图在尾部各保留最新一张，不抢聊天名额或改写前缀', () => {
+    resetFactory();
+    const events = [channelImageEvent(1),
+      ...['../browser/screenshots/old.png', 'D:/data/browser/screenshots/current.png',
+          'attachments/computer/screen.jpg'].map((key,i) =>
+        evt('image/attached',{key,mime:'image/png'},{seq:i+2}))];
+    const loadImage = (ref: RenderImageRef) => {
+      assert.ok(!ref.key.includes('old.png'));
+      return chosen('image/png','AAAA');
+    };
+    const before = renderOnce({events,loadImage,maxContextImages:1});
+    assert.equal(JSON.stringify(before.input).match(/input_image/g)?.length,3);
+    assert.match(JSON.stringify(before.input.at(-1)),/浏览器截图/);
+    const after = renderOnce({events:[...events,stepStartOf(5,1)],loadImage,maxContextImages:1});
+    assert.deepEqual(before.input.slice(0,-2),after.input);
+    assert.deepEqual(after.windowRewrites.items,[]);
+  });
+
+  test('外部聊天图逐次追加和关闭图片时均无淘汰', () => {
+    resetFactory();
+    const loadImage = () => chosen('image/jpeg', 'AAAA');
+    const events = [channelImageEvent(1), stepStartOf(2, 1), channelImageEvent(3), stepStartOf(4, 2)];
     const r = renderOnce({ events }, { loadImage, maxContextImages: 2 });
-    assert.deepEqual(r.windowRewrites, { items: [], unknown: false }, '旧图退出才报；这一步才到的图不报');
+    assert.deepEqual(r.windowRewrites, { items: [], unknown: false }, '只有两张 ⇒ 没有第 3 张来挤');
     // 图片直通关掉时同理：没有图进去，也就没有图被挤出来（不许报一个"看着像"的改写）
     const off = renderOnce({ events }, { maxContextImages: 0 });
     assert.deepEqual(off.windowRewrites.items, [], 'maxContextImages=0 ⇒ 一条图片改写都不报');
@@ -1976,23 +2064,15 @@ describe('图片进上下文 · 聊天图片直通', () => {
     assert.deepEqual(refs.map(ref => ref.key), ['attachments/computer/new.jpg']);
   });
 
-  test('v110：turn/end 立即让桌面图失效；普通图的最后一次可见就是下一步 step/start 之前', () => {
+  test('a completed turn expires its desktop image while ordinary images stay available', () => {
     resetFactory();
     const refs: RenderImageRef[] = [];
-    const loadImage = (ref: RenderImageRef) => { refs.push(ref); return chosen(ref.mime, 'AAAA'); };
-    const events: AppEvent[] = [
+    renderOnce({ events: [
       evt('image/attached', { key: 'pics/user.png', mime: 'image/png' }),
       evt('image/attached', { key: 'attachments/computer/old.jpg', mime: 'image/jpeg' }),
       evt('turn/end', { turn: 1, reason: { kind: 'completed' }, spoke: true }),
-    ];
-    // 无下一步 step/start 的预览：桌面图按 turn/end 失效，普通图还在（尚未被下一步消费）。
-    renderOnce({ events }, { loadImage });
+    ] }, { loadImage: ref => { refs.push(ref); return chosen(ref.mime, 'AAAA'); } });
     assert.deepEqual(refs.map(ref => ref.key), ['pics/user.png']);
-    // 下一步的请求（step/start 已落）：普通图也退出，不再重发旧图。
-    refs.length = 0;
-    const next = stepStartOf(events.at(-1)!.seq + 1, 1);
-    renderOnce({ events: [...events, next] }, { loadImage });
-    assert.deepEqual(refs, [], '下一步请求不再带上一轮/上一步的图');
   });
 
   test('refreshing or expiring a desktop image leaves previously rendered history byte-identical', () => {
@@ -2389,6 +2469,8 @@ describe('铁律 6 · 组装顺序', () => {
     const second = renderOnce({
       contact, turnBlock: null, taskCard: { ...card, step: 2 }, previousNowLayer: first.nowLayerFull, tools: NOW_LOOKUP_TOOLS,
     });
+    assert.ok(envLayer(first).includes('身为本机Agent'));
+    assert.doesNotMatch(envLayer(second), /身为本机Agent|其他会话用 read_channel/u);
     for (const request of [first, second]) {
       assert.ok(!request.input.some(isTurnBlock), '仅有联络事实时无需生成固定块');
       const now = envLayer(request);
@@ -2462,7 +2544,7 @@ describe('铁律 6 · 组装顺序', () => {
     assert.deepEqual(r.input.map(i => (i.type === 'message' ? i.role : i.type)), ['developer']);
     assert.equal(
       st,
-      `${NOW_LAYER_BANNER}\n时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`,
+      `${NOW_LAYER_FULL_BANNER}\n时刻：2020-06-01 17:00:00（周一 · ${TZ} · UTC+08:00）｜UTC ${NOW_A}`,
     );
   });
 
@@ -3003,6 +3085,87 @@ describe('可见性单向承诺与固定模板', () => {
   function pinnedItemOf(r: RenderedRequest): InputItem | undefined {
     return eventItems(r).find(item => JSON.stringify(item).includes(NEW_MESSAGE_ID));
   }
+
+  function placementFixture(burst: boolean) {
+    resetFactory();
+    const first = evt<WakeChannel>('wake/channel', {
+      channel: 'qq-official', chatType: 'c2c', person: 'A', chatId: 'A', text: '第一句', messageId: 'first', msgSeq: 1,
+    });
+    const middle = evt<UserMessage>('message/user', { text: '开轮前已有的输入', source: 'human' });
+    const other = evt<WakeChannel>('wake/channel', {
+      ...first.data, person: burst ? 'A' : 'B', text: '第二句', messageId: 'second', msgSeq: 2,
+    });
+    const start = evt<TurnStart>('turn/start', { turn: 1 });
+    const claim = evt<InputClaimed>('input/claimed', { turn: 1, wakeSeqs: [first.seq, other.seq], claimCounts: [0, 0] });
+    const pinnedWake = { event: first, beforeSeq: start.seq };
+    const live = renderOnce({ events: [middle, other, start, claim], pinnedWake });
+    const receipt = evt<StepStart>('step/start', {
+      turn: 1, step: 1, model: 'm', lane: 'heavy', personaHash: 'p', renderVersion: RENDER_VERSION,
+      ...(live.wakePlacement ? { wakePlacement: live.wakePlacement } : {}),
+    });
+    return { live, first, other, start, pinnedWake, events: [first, middle, other, start, claim, receipt], receipt };
+  }
+
+  for (const burst of [false, true]) {
+    test(`v118：跨轮重放只恢复实际钉住的${burst ? '连发成员' : '首条'}，不拖动其他输入`, () => {
+      const { live, first, other, start, events, receipt } = placementFixture(burst);
+      assert.deepEqual(receipt.data.wakePlacement, {
+        beforeSeq: start.seq, wakeSeq: first.seq, members: burst ? [first.seq, other.seq] : [first.seq],
+      });
+      const next = evt<WakeManual>('wake/manual', { note: '新一轮' });
+      const later = renderOnce({ events: JSON.parse(JSON.stringify(events)), pinnedWake: { event: next, beforeSeq: next.seq + 1 } });
+      assert.deepEqual(eventItems(later).slice(0, -1), eventItems(live));
+      assert.equal(eventItems(later).length, burst ? 3 : 4);
+      assert.equal(JSON.stringify(later.input).includes('wakePlacement'), false);
+      const legacy = { ...receipt.data, renderVersion: '117' };
+      delete legacy.wakePlacement;
+      assert.deepEqual(eventItems(renderOnce({ events: events.slice(0, -1) })),
+        eventItems(renderOnce({ events: [...events.slice(0, -1), { ...receipt, data: legacy }] })));
+    });
+  }
+
+  test('v118：压缩、屏蔽、重投与冲突收据都不能补回或误合并旧输入', () => {
+    const { first, other, events, receipt, start } = placementFixture(true);
+    const blocked = evt<InputClaimed>('input/claimed', { turn: 2, wakeSeqs: [other.seq], claimCounts: [0], reason: 'conversation-blocked' });
+    const summary = evt<CompactionSummary>('compaction/summary', { coveredUpToSeq: first.seq, summary: '摘要' });
+    const missing = renderOnce({ events: [...events, blocked] });
+    assert.doesNotMatch(dumpInput(missing), /第二句|同一会话连发/u);
+    assert.doesNotMatch(dumpInput(renderOnce({ events: [...events, summary] })), /第一句|同一会话连发/u);
+    const retry = { ...blocked, type: 'input/requeued', data: { wakeSeqs: [first.seq] } } as unknown as AppEvent;
+    const legacy = eventItems(renderOnce({ events: events.slice(0, -1) }));
+    assert.deepEqual(eventItems(renderOnce({ events: [...events, retry] })), legacy);
+    receipt.data.wakePlacement = { beforeSeq: start.seq + 1, wakeSeq: first.seq, members: [first.seq, other.seq] };
+    assert.deepEqual(eventItems(renderOnce({ events })), legacy);
+  });
+
+  test('v117：跨轮沿用首次入模时的消息头，裸地址同样冻结', () => {
+    const { events, pinned } = channelEvents();
+    for (const channelRender of [NAMED, null]) {
+      const first = renderOnce({ events, pinnedWake: pinned, channelRender });
+      assert.ok(first.channelHeaders?.some(x => x.seq === pinned.event.seq && x.named === !!channelRender));
+      const receipt = JSON.parse(JSON.stringify({
+        seq: pinned.event.seq + 1, type: 'step/start', data: { renderVersion: '117', channelRender, channelHeaders: first.channelHeaders },
+      }));
+      const later = renderOnce({ events: [...events, pinned.event, receipt], channelRender: null });
+      assert.deepEqual(pinnedItemOf(later), pinnedItemOf(first));
+      const renamed = renderOnce({ events: [...events, receipt], pinnedWake: pinned, channelRender: { ...NAMED, personLabel: '改名' } });
+      assert.deepEqual(pinnedItemOf(renamed), pinnedItemOf(first));
+      assert.equal(later.channelHeaders, undefined);
+    }
+  });
+
+  test('v117：已在另一轮按裸地址显示过，后来认领也不补名字', () => {
+    const { events, pinned } = channelEvents();
+    const earlier = renderOnce({ events: [...events, pinned.event], channelRender: NAMED });
+    const receipt = JSON.parse(JSON.stringify({
+      seq: pinned.event.seq + 1, type: 'step/start',
+      data: { renderVersion: '117', channelRender: NAMED, channelHeaders: earlier.channelHeaders },
+    }));
+    const claimed = renderOnce({ events: [...events, receipt], pinnedWake: pinned, channelRender: NAMED });
+    assert.ok(earlier.channelHeaders?.some(x => x.seq === pinned.event.seq && !x.named));
+    assert.deepEqual(pinnedItemOf(claimed), pinnedItemOf(earlier));
+    assert.doesNotMatch(textOfItem(pinnedItemOf(claimed), '先见后领'), /摸鱼群|小明/u);
+  });
 
   test('v76①：通道轮 ⇒ **本轮那条**带名字（v32 那句终于生效）', () => {
     const { events, pinned } = channelEvents();

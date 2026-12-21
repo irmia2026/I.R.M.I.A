@@ -14,6 +14,7 @@ export type CommandTiming = 'immediate' | 'turn-boundary' | 'background';
 export type CommandAgentAccess = 'allow' | 'confirm' | 'deny';
 
 export interface CommandContext {
+  signal?: AbortSignal;
   actor: 'agent' | 'human' | 'system';
   origin: string;
   turn?: number;
@@ -113,6 +114,11 @@ export function validateCommandArgs(def: CommandDefinition, args: Record<string,
 
 export class CommandRegistry {
   private readonly defs = new Map<string, CommandDefinition>();
+  private readonly unavailable = new Map<string, string>();
+
+  explainUnavailable(id: string, reason: string): void {
+    this.unavailable.set(id, reason);
+  }
 
   register(def: CommandDefinition): void {
     if (def.id.trim() === '' || !/^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)*$/u.test(def.id)) {
@@ -157,12 +163,17 @@ export class CommandRegistry {
       out.push(`${GROUP_LABELS[group] ?? group}：`);
       for (const def of list) out.push(`  ${def.slash} — ${def.summary}${def.effect === 'destructive' ? '（写操作）' : ''}`);
     }
+    if (this.unavailable.size) {
+      out.push('QQ 官机未授权（不可执行）：' + [...this.unavailable.keys()].join('、') + '。用 help 查看开启方式。');
+    }
     return out.join('\n');
   }
 
   formatHelp(rawName: string): CommandResult {
     const id = this.normalizeName(rawName);
     const def = this.defs.get(id);
+    const reason = this.unavailable.get(id);
+    if (!def && reason) return {ok:false,summary:reason,errorCode:'command-disabled'};
     if (def === undefined || def.agent === 'deny') {
       return { ok: false, summary: `没有对她开放的指令 ${rawName}。先用 command({action:"list"}) 看可用清单。`, errorCode: 'unknown-command' };
     }
@@ -190,6 +201,7 @@ export class CommandRegistry {
       }
     }
     if (def.examples !== undefined && def.examples.length > 0) lines.push(`示例：${def.examples.join('；')}`);
+    if (reason) lines.push(reason);
     if (def.agent === 'confirm') lines.push('权限：需要主人确认（当前不会直接执行）。');
     return { ok: true, summary: lines.join('\n') };
   }
@@ -198,6 +210,8 @@ export class CommandRegistry {
     const id = this.normalizeName(rawName);
     const def = this.defs.get(id);
     if (def === undefined) {
+      const reason = this.unavailable.get(id);
+      if (reason) return {ok:false,summary:reason,errorCode:'command-disabled'};
       return { ok: false, summary: `没有这个指令 ${rawName}。先用 command({action:"list"}) 看可用指令。`, errorCode: 'unknown-command' };
     }
     if (def.agent === 'deny') {

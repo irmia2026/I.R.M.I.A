@@ -56,13 +56,9 @@ def _with_image(result: dict, img) -> dict:
 def _with_encoded_image(result: dict, img) -> dict:
     """把结果升级为带图返回：附 PNG 标注图，server 层转成 ImageContent。"""
     if _cfg("image_encoding", "png") == "jpeg":
-        buf = io.BytesIO()
-        converted = img.convert("RGB")
-        try:
-            converted.save(buf, format="JPEG", quality=80)
-            result["_image"] = buf.getvalue()
-        finally:
-            converted.close()
+        from screenshot_codec import encode_screen
+        with img.convert("RGB") as converted:
+            result["_image"] = encode_screen(converted)
     else:
         result["_image"] = _png_bytes(img)
     result["image_note"] = (
@@ -837,7 +833,7 @@ def _stroke_bbox(points, margin=48):
 
 
 def _present_look_page(base: dict, page: dict, shot, origin: tuple,
-                       image: bool, view: str, max_image_size: int = 1280,
+                       image: bool, view: str, max_image_size: int = 1600,
                        grid_coordinates: str = "normalized") -> dict:
     numbered = page["elements"]
     if any(el.get("visible_label") for el in numbered) and not base.get("occlusion_warning"):
@@ -956,7 +952,7 @@ async def look(window: str = "", use_ocr: bool = True, use_cv: bool = True,
                scope: str = "window", focus: str = "auto",
                limit: Optional[int] = None, cursor: str = "",
                source: str = "all", kind: str = "all",
-               view: str = "selective", max_image_size: int = 1280,
+               view: str = "selective", max_image_size: int = 1600,
                grid_coordinates: str = "normalized", use_uia: bool = True, screen_region=None) -> dict:
     """观察目标窗口；grid 默认使用免换算的 0–1000 逻辑坐标。"""
     image=image and bool(_cfg("image_output",True))

@@ -6987,7 +6987,7 @@ class ZhStrings extends AppStrings {
   @override
   String get chanGroup => '群管理';
   @override
-  String get chanGroupHint => '勾选后保存并重启，模型可直接在所有已授权的群执行。请先核对 QQ 管理端和群主授权。';
+  String get chanGroupHint => '以下操作默认开启，模型可在 QQ 已授权的群直接执行。修改后保存并重启生效。';
   @override
   String get chanGroupEvents => '接收成员变动和入群申请（需订阅权限）';
   @override
@@ -11461,7 +11461,7 @@ class EnStrings extends AppStrings {
   @override
   String get chanGroup => 'Group management';
   @override
-  String get chanGroupHint => 'Save and restart to allow direct actions in all permitted groups. Check QQ console and group owner permissions first.';
+  String get chanGroupHint => 'Enabled by default in groups where QQ permits these actions. Save and restart to apply changes.';
   @override
   String get chanGroupEvents => 'Member and join request events (subscription required)';
   @override

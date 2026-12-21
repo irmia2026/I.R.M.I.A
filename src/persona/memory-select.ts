@@ -1,3 +1,6 @@
+/** 紧凑注入和旧版完整推荐共用此标题，避免回放按可变说明文字定位。 */
+export const MEMORY_RECOMMEND_PREFIX = '【可能相关的记忆】';
+
 /**
  * Irmia Agent — **框架推荐哪几条记忆**（阶段一，2026-10-15）
  *
@@ -313,7 +316,7 @@ export function selectAutomaticMemoryRecommendation(
     return `${item.index}. \`${item.ref}\`${location} ${excerpt}`;
   });
   return { ...picked, segment: lines.length === 0 ? ''
-    : `【可能相关的记忆】用 memory_read 的 index 回读，标出命中行时可加 line\n${lines.join('\n')}` };
+    : `${MEMORY_RECOMMEND_PREFIX}用 memory_read 的 index 回读，标出命中行时可加 line\n${lines.join('\n')}` };
 }
 
 // ──────────────────────────────── 渲染 ────────────────────────────────
@@ -331,7 +334,7 @@ export function selectAutomaticMemoryRecommendation(
  *     **宁少不凑**：凑到 6 条就要把 0 分的无关记忆推到她眼前，那正好抵消"与话题相关"。
  */
 export const MEMORY_RECOMMEND_BANNER_TEMPLATE =
-  '【可能相关的记忆】以下是框架按最近话题挑的 %N% 条，不一定都对；要哪条用 memory 工具取';
+  MEMORY_RECOMMEND_PREFIX + '以下是框架按最近话题挑的 %N% 条，不一定都对；要哪条用 memory 工具取';
 
 /** 标题行的兜底形态（条数未知时用；`renderMemoryRecommendation` 一律用带真实条数的那一份） */
 export const MEMORY_RECOMMEND_BANNER =
@@ -339,18 +342,6 @@ export const MEMORY_RECOMMEND_BANNER =
 export function recommendBannerFor(count: number): string {
   return MEMORY_RECOMMEND_BANNER_TEMPLATE.replace('%N%', String(count));
 }
-
-/**
- * 标题行的**固定前缀**（不含条数）：`【可能相关的记忆】以下是框架按最近话题挑的`。
- *
- * 为什么要给一个前缀出口：条数是变量（见上一条），而"这一段在不在"是判据——
- * 测试与界面预览要按它认这一段的身份，不能按一个会变的整串去 `includes`
- * （那样"条数从 6 变成 4"会让判据一起变红，而它红得没有意义）。
- */
-export const MEMORY_RECOMMEND_PREFIX = MEMORY_RECOMMEND_BANNER_TEMPLATE.slice(
-  0,
-  MEMORY_RECOMMEND_BANNER_TEMPLATE.indexOf('%N%'),
-);
 
 /** 一条推荐行：`1. `MEMORIES/facts.md:9` [!pinned] 摘要`（与索引里的行形态同构，便于对照） */
 function recommendationLine(item: MemoryRecommendationItem): string {

@@ -1,16 +1,19 @@
-"""Bounded image operations for Linux. Inputs are local files already fetched by IRMIA."""
+"""Bounded image operations for desktop clients. Inputs are local files already fetched by IRMIA."""
 
 import base64
 import json
 import os
-import resource
+import io
+import math
 import sys
 import warnings
 
-resource.setrlimit(resource.RLIMIT_AS, (224 * 1024 * 1024, 224 * 1024 * 1024))
-resource.setrlimit(resource.RLIMIT_FSIZE, (24 * 1024 * 1024, 24 * 1024 * 1024))
+if sys.platform != "win32":
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (320 * 1024 * 1024, 320 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (24 * 1024 * 1024, 24 * 1024 * 1024))
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps, features
 
 Image.MAX_IMAGE_PIXELS = 12_000_000
 warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -28,6 +31,73 @@ def flatten(image, background):
     rgb = Image.new("RGB", rgba.size, background)
     rgb.paste(rgba, mask=rgba.getchannel("A"))
     return rgb
+
+
+def vision_size(width, height):
+    """Flash V4.1 uses 14 px patches and 3x downsampling. Never upscale locally."""
+    ratio = min(1.0, 4096 / max(width, height))
+    while True:
+        w, h = max(1, int(width * ratio)), max(1, int(height * ratio))
+        tokens = math.ceil(h / 42) * (math.ceil(w / 42) + 1) + 2
+        if tokens <= 1024:
+            return w, h
+        ratio *= min(.995, math.sqrt(1024 / tokens))
+
+
+def encode_candidate(image, codec, **options):
+    buf = io.BytesIO()
+    image.save(buf, format=codec, **options)
+    return buf.getvalue()
+
+
+def context_image(src, dst, limit, precise):
+    """Choose once from the original. A static result means reuse the original."""
+    size = os.stat(src).st_size
+    with open_image(src) as raw:
+        if getattr(raw, "is_animated", False):
+            return {"static": True}
+        orient = raw.getexif().get(274, 1)
+        # Browser actions use the original viewport grid. Never rescale annotated observations.
+        target = raw.size if precise else vision_size(*raw.size)
+        safe_original = (raw.format in ("PNG", "JPEG", "WEBP", "GIF") and
+                         target == raw.size and orient in (0, 1) and size <= limit)
+        if safe_original and (size <= 300_000 or (raw.format == "JPEG" and size <= 600_000)):
+            return {"static": True}
+        fmt = raw.format
+        original = ImageOps.exif_transpose(raw)
+    alpha = "A" in original.getbands() or "transparency" in original.info
+    image = original.convert("RGBA" if alpha else "RGB")
+    original.close()
+    if alpha and image.getchannel("A").getextrema()[0] == 255:
+        image = image.convert("RGB")
+        alpha = False
+    browser = precise
+    sample = image.resize((128, 128), Image.Resampling.NEAREST)
+    dense = sample.getcolors(1024) is None
+    precise = browser or alpha or not dense
+    target = image.size if browser else vision_size(*image.size)
+    webp = features.check("webp")
+    for scale in ((1.0,) if browser else (1.0, .85, .70, .55, .40)):
+        dims = tuple(max(1, int(v * scale)) for v in target)
+        frame = image if dims == image.size else image.resize(dims, Image.Resampling.LANCZOS)
+        candidates = []
+        if precise or fmt == "PNG":
+            candidates.append(encode_candidate(frame, "PNG", compress_level=5))
+            if webp:
+                candidates.append(encode_candidate(frame, "WEBP", lossless=True, method=2))
+        if not alpha and (not candidates or min(map(len, candidates)) > 600_000):
+            quality = 92 if precise else 88
+            candidates.append(encode_candidate(frame, "JPEG", quality=quality, subsampling=0 if precise else 2))
+            if webp and not precise:
+                candidates.append(encode_candidate(frame, "WEBP", quality=quality, method=3))
+        best = min(candidates, key=len)
+        if safe_original and len(best) >= size * .9:
+            return {"static": True}
+        if len(best) <= limit:
+            with open(dst, "xb") as output:
+                output.write(best)
+            return {"width": frame.width, "height": frame.height, "bytes": len(best)}
+    raise ValueError("context-image-too-large")
 
 
 def resize(src, dst, max_edge, out_format, quality):
@@ -124,12 +194,14 @@ def gif_matrix(src, dst, maximum, target, heading):
             canvas.paste(frame, (x + (tile - frame.width) // 2, y + 30 + (tile - 30 - frame.height) // 2),
                          frame.getchannel("A"))
             draw.text((x + 8, y + 4), "#" + str(number + 1), font=font, fill="#334155")
-        canvas.save(dst, format="JPEG", quality=82)
+        canvas.save(dst, format="JPEG", quality=90)
         return {"frames": len(times), "selected": len(selected), "intervalMs": interval}
 
 
 def main(argv):
     operation, *args = argv
+    if operation == "context":
+        return context_image(args[0], args[1], int(args[2]), args[3] == "precise")
     if operation == "resize":
         resize(args[0], args[1], min(4096, max(1, int(args[2]))), args[3], int(args[4]))
         return {}

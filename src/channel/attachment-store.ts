@@ -13,10 +13,8 @@
  *   • 不带扩展名：MIME 由事件里的 `type` 给出，不靠文件名猜
  *   • 写失败/超时一律降级——那条消息退化成纯文字（仍能看到地址），不阻塞 turn
  *
- * **大图先压再进**（`compressForContext`）：图片每轮请求都要重发一次，一张 2.2MB 的 PNG
- * 转成 base64 是 3MB——那笔上传开销与等待时间全落在"她回一句话"上。而模型端本来就会把图
- * 缩到自己的输入尺寸，我们传原图只是在替它搬像素。实测 640×1138 的 PNG（1.07MB）缩到
- * 1024 长边、存成 JPEG 质量 75 之后是 81KB（8%），一次约 0.5 秒。
+ * 首次处理保留原件，按视觉预算生成 .ctx-v2，编码以文件头为准。
+ * 多帧 GIF 优先使用矩阵，缺少 Pillow 时 Windows 仍可走旧版 JPEG 压缩。
  *
  * 谁负责下载与压缩（见 real-loop 的 prewarmRecentAttachments）：**每一拍 + 每一 step 边界**
  * 补扫新到的附件（2026-10-21 起后者才是主路：一整个 turn 会占住 tick，tick 上的预取在
@@ -28,6 +26,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { IMAGE_BYTE_LIMIT, prepareImageFile } from '../media/context-image.ts';
 import { writePillowImage } from '../media/pillow.ts';
 import { isInside } from '../tools/boundary.ts';
 
@@ -53,25 +52,16 @@ export const ATTACHMENT_DIR_NAME = 'images';
  */
 export const DEFAULT_ATTACHMENT_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024;
 
-/**
- * 超过这个体积就先压一道。
- *
- * 定在 400KB 是因为它落在"base64 之后约 550KB"——一轮请求里带两张也就是 1MB 出头，
- * 而她一轮的正文本来就有十几 KB 到几十 KB。再大就该压，再小不值得起一次进程。
- */
+// 仅用于兼容旧压缩器和显式指定编码参数的调用方。
 export const CONTEXT_IMAGE_COMPRESS_ABOVE_BYTES = 400_000;
-
-/** 压缩后的最长边：模型看图的输入尺寸用不到比这更大，再大只是替它搬像素 */
 export const CONTEXT_IMAGE_MAX_EDGE = 1024;
-
-/** JPEG 质量：75 是"看不出差别"与"体积掉一个量级"之间的常用点 */
 export const CONTEXT_IMAGE_JPEG_QUALITY = 75;
 
 /**
  * 压缩后的兜底上限：压完仍然超过它就不进上下文（留地址 + 让她用 vision_read 转述）。
  * 正常压缩到这个数是不可能的（实测 1MB PNG → 81KB），所以它只是防"压缩器半死不活"。
  */
-export const CONTEXT_IMAGE_HARD_BYTES = 1_500_000;
+export const CONTEXT_IMAGE_HARD_BYTES = IMAGE_BYTE_LIMIT;
 
 /** 下载超时（毫秒）。等太久会把"回一句话"这件事拖成事故 */
 export const DEFAULT_ATTACHMENT_TIMEOUT_MS = 5_000;
@@ -406,6 +396,16 @@ export async function ensureAttachment(
 
   // 大图先压再算：压缩失败不算错——原件还在，进不进上下文由 readAttachmentImage 那一刻的字节头判断
   const size = downloaded.bytes ?? 0;
+  if (size >= 32 && compressor === defaultCompressor && options.maxEdge === undefined && options.quality === undefined) {
+    const dest = target + '.ctx-v2';
+    if (existsSync(dest) && readFileImage(dest, '', CONTEXT_IMAGE_HARD_BYTES).ok) return { ...result, compressed: true };
+    const prepared = await prepareImageFile(target, dest, false, options.compressTimeoutMs);
+    if ('changed' in prepared) return prepared.changed ? { ...result, compressed: true } : result;
+    // GDI+ is only a dependency fallback. Never bypass the decoder's pixel budget.
+    if (process.platform !== 'win32' || !prepared.error.includes('Python 3') || size <= CONTEXT_IMAGE_COMPRESS_ABOVE_BYTES) {
+      return { ...result, compressFailure: prepared.error };
+    }
+  }
   if (size > CONTEXT_IMAGE_COMPRESS_ABOVE_BYTES) {
     const compressed = await ensureCompressed(dataDir, key, options);
     result.compressed = compressed.ok;
@@ -485,7 +485,7 @@ async function ensureCompressed(
 /**
  * 把引用读成**能进请求体的图片**（渲染层的注入 loader 用它）。
  *
- * **优先读压缩产物**：有 `.ctx.jpg` 就用它——那份是专门为上下文准备的小图。
+ * 依次尝试 GIF 矩阵、按视觉预算处理的副本和旧版 JPEG。
  * 没有就退回原件，但原件超过 `CONTEXT_IMAGE_HARD_BYTES` 时不给（压缩都压不下来的东西，
  * 塞进每一轮请求只会更糟）：那时的降级是她仍能看到地址、用 `vision_read` 转述。
  *
@@ -499,7 +499,7 @@ async function ensureCompressed(
  * 返回 null 都表示"这张图这次不进上下文"，后果只是那条消息少一张图——比让整个请求 400 好得多。
  */
 export type AttachmentImageRead =
-  | { ok: true; image: ContextImageChosen; compressed: boolean }
+  | { ok: true; image: ContextImageChosen; compressed: boolean; path?: string }
   | { ok: false; reason: ContextImageSkipReason };
 
 export function readAttachmentImage(
@@ -525,16 +525,19 @@ export function readAttachmentImage(
   try {
     if (existsSync(matrix) && statSync(matrix).size > 0) {
       const read = readFileImage(matrix, 'image/jpeg', hardBytes);
-      if (read.ok) return { ...read, compressed: true };
-      rmSync(matrix, { force: true });
+      if (read.ok) return { ...read, compressed: true, path: matrix };
+      if (read.reason !== 'too-large') rmSync(matrix, { force: true });
     }
   } catch {
     // 矩阵读不到就按原图/压缩图走，不影响消息
   }
-  // 压缩产物是我们自己用 JPEG 编出来的：它一定在白名单里，不必再嗅一遍
+  const preparedPath = attachmentPath(dataDir, ref.key) + '.ctx-v2';
+  const prepared = readFileImage(preparedPath, '', hardBytes);
+  if (prepared.ok) return { ...prepared, compressed: true, path: preparedPath };
+  // 兼容旧版 JPEG 副本
   const small = compressedPath(dataDir, ref.key);
   try {
-    if (existsSync(small) && statSync(small).size > 0) {
+    if (existsSync(small) && statSync(small).size > 0 && statSync(small).size <= hardBytes) {
       return {
         ok: true,
         compressed: true,

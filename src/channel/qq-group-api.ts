@@ -27,6 +27,19 @@ const object = (v:unknown): Obj => v && typeof v === 'object' && !Array.isArray(
 const pathId = (v:unknown): v is string =>
   typeof v === 'string' && v !== '.' && v !== '..' && /^[a-zA-Z0-9._~+/=-]+$/.test(v);
 
+export function disabledGroupActions(grants: readonly string[]) {
+  const labels: Record<keyof typeof writes, string> = {
+    'group.mute':'禁言与解禁', 'group.kick':'移除成员', 'group.review':'审批入群申请',
+    'group.blacklistset':'修改 QQ 群黑名单', 'message.recall':'撤回群消息',
+  };
+  const reasons = new Map<string,string>();
+  for (const id of Object.keys(writes)) {
+    if (!grants.includes(id)) reasons.set(id,
+      `QQ 官机的 ${id} 未获本地授权。请用户在「消息适配器 → QQ 官方 → 通道配置 → 群管理」勾选「${labels[id]}」，保存并重启。平台权限另查 group.state。请勿自行改配置或改用脚本绕过授权。`);
+  }
+  return reasons;
+}
+
 export function hasGroupAction(id:string, grants:readonly string[]) {
   return Object.hasOwn(reads,id) || (Object.hasOwn(writes,id) && grants.includes(id));
 }

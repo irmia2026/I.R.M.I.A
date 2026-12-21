@@ -92,7 +92,7 @@ export function oversizeMessage(subject: string, size: number, limit: number): s
 
 // ──────────────────────────────── 内容规划 ────────────────────────────────
 
-export type EditMode = 'replace' | 'insert_at_line' | 'delete_lines';
+export type EditMode = 'append' | 'replace' | 'insert_at_line' | 'delete_lines';
 
 export interface EditRequest {
   mode: EditMode;
@@ -447,6 +447,18 @@ export function planEdit(original: string, request: EditRequest): PlanResult {
 
   const total = split.lines.length;
 
+  if (request.mode === 'append') {
+    if (!request.new) return { ok: false, code: FS_ERROR_CODES.INVALID_ARGS, message: 'append 需要非空 new' };
+    // 按行追加，不重建原文。已有末尾换行时保留该惯例，显式空行也保留。
+    const added = normalizeEol(request.new).replaceAll('\n', split.eol);
+    const separator = original && !split.trailingNewline ? split.eol : '';
+    const ending = split.trailingNewline && !added.endsWith(split.eol) ? split.eol : '';
+    return {
+      ok: true, text: original + separator + added + ending,
+      summary: '已在文末另起行追加', matchCount: 1, fuzzy: false,
+    };
+  }
+
   if (request.mode === 'insert_at_line') {
     const lineNo = request.line ?? 0;
     if (request.new === undefined) {
@@ -785,8 +797,8 @@ export function parseEditRequest(args: Record<string, unknown>): EditRequest | {
   const modeRaw = args['mode'];
   let mode: EditMode = 'replace';
   if (modeRaw !== undefined) {
-    if (modeRaw !== 'replace' && modeRaw !== 'insert_at_line' && modeRaw !== 'delete_lines') {
-      return { error: `mode 只能是 replace / insert_at_line / delete_lines，实际 ${String(modeRaw)}` };
+    if (modeRaw !== 'append' && modeRaw !== 'replace' && modeRaw !== 'insert_at_line' && modeRaw !== 'delete_lines') {
+      return { error: `mode 只能是 replace / insert_at_line / delete_lines / append，实际 ${String(modeRaw)}` };
     }
     mode = modeRaw;
   }
@@ -842,6 +854,12 @@ export function parseEditRequest(args: Record<string, unknown>): EditRequest | {
 
   if (mode === 'replace' && (request.old === undefined || request.old === '')) {
     return { error: 'replace 模式必须提供非空 old' };
+  }
+  if (mode === 'replace' && request.new === undefined) {
+    return { error: 'replace 缺少 new，删除匹配文本请显式传 new:""' };
+  }
+  if (mode === 'append' && (!request.new || ['old', 'line', 'start_line', 'end_line', 'occurrence', 'replace_all'].some(k => args[k] !== undefined))) {
+    return { error: 'append 仅需 path、mode 和非空 new，不接受替换或行号参数' };
   }
   // 互斥（devkit 同判据，`tools/safe_edit.py:183-189`）：两个都"指定第几处"的口径同时出现时，
   // 源仓库报错，旧实现**静默按 replace_all 执行、occurrence 被丢掉**——而 schema 描述里

@@ -190,7 +190,7 @@ export async function ensureGifMatrix(
     '}',
     "$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }",
     '$p = New-Object System.Drawing.Imaging.EncoderParameters 1',
-    '$p.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 85L',
+    '$p.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 90L',
     '$bmp.Save($dstPath, $codec, $p)',
     '$g.Dispose(); $bmp.Dispose(); $img.Dispose()',
     'if (-not (Test-Path -LiteralPath $dstPath -PathType Leaf)) { [Console]::Error.WriteLine($fail + "矩阵图没有生成：" + $dstPath); exit 2 }',

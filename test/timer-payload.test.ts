@@ -533,3 +533,16 @@ test('⑤ set 的回执自检：标题 · 时刻（周期）· 分类 · 是否�
   assert.match(bare.content, /分类：（没写，日程页不涂色）/u, bare.content);
   assert.match(bare.content, /上日程页的周历/u, bare.content);
 });
+
+test('timer list previews long payloads and list + timer_id retrieves the intact payload', async t => {
+  const rig = await makeRig(t);
+  const title = '日程'.repeat(100) + '终点';
+  await rig.call('set', { at: new Date(START_MS + 60000).toISOString(), payload: { title } });
+  const list = (await rig.call('list')).content;
+  assert.match(list, /timer_id/u);
+  assert.doesNotMatch(list, /终点/u);
+  const id = list.match(/\[用户向\] (\S+) /u)?.[1];
+  assert.ok(id);
+  assert.ok((await rig.call('list', { timer_id: id })).content.includes(title));
+  assert.equal((await rig.call('list', { timer_id: 'unknown' })).isError, true);
+});

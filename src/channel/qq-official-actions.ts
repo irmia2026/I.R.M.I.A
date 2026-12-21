@@ -1,14 +1,19 @@
 import type { ChannelActions } from '../commands/channel-actions.ts';
 import type { QqOfficialChannel } from './qq-official.ts';
 
-import { hasGroupAction, runGroupAction } from './qq-group-api.ts';
+import { disabledGroupActions, hasGroupAction, runGroupAction } from './qq-group-api.ts';
+export const defaultOfficialWrites = [
+  'group.mute', 'message.recall', 'group.review', 'group.kick', 'group.blacklistset',
+] as const;
+
 /** 只复用网关已持有的公开状态，不序列化含 sessionId 的整份快照。 */
 export function officialActions(channel: Pick<QqOfficialChannel,'name'|'selfIds'> & {
   requestGroup?: QqOfficialChannel['requestGroup'];
   snapshot(): {gateway: {connected:boolean; reconnectAttempts:number}};
-}, writes: readonly string[] = [], emit: Parameters<typeof runGroupAction>[4] = () => {}): ChannelActions {
+}, writes: readonly string[] = defaultOfficialWrites, emit: Parameters<typeof runGroupAction>[4] = () => {}): ChannelActions {
   return {
     channel: channel.name,
+    ...(channel.requestGroup ? { unavailable: disabledGroupActions(writes) } : {}),
     writes,
     supports: (id,kind) => id === 'channel.status' || id === 'channel.account' ||
       (!!channel.requestGroup && (!kind || kind==='group') && hasGroupAction(id,writes)),

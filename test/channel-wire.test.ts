@@ -750,13 +750,7 @@ test('界面预览（buildReplay）与运行期对同一批事件给出相同字
 // ──────────────── 历史段不吃本轮的显示名（2026-10-22，v76 那条"不引入中段改写"的验收） ────────────────
 
 test('⑧ 历史段逐字节相同：两轮之后，重放与运行期在**本轮那条之前**的每一项上一致', async (t) => {
-  // 为什么单开一条（⑥/⑦ 已经各有一条历史段断言）：那两条的夹具只有一轮，历史段是空的 ——
-  // `[] === []` 什么也锁不住。这里跑**两轮**：第一轮的通道消息真的躺进历史，第二轮那条才是
-  // "本轮新输入"。于是"历史段"里有一条**带 msg=m-first 的旧通道消息**，而本轮上下文
-  // （第二轮的会话名/sid）一旦漏进历史，就会在那条上多出 `session=`——这条当场红。
-  //
-  // 判据取自 §渲染规则：`channelRender` 只喂**钉住的那条**（render.ts 的 `contextFor` 按 seq 收口），
-  // 所以"历史段与本轮唤醒类型无关"必须是不变量，不是巧合。
+  // 两轮走真实认领链。第一轮展示过的名字和 sid 应原样留在历史里，重放也相同。
   const { dir, write, loop } = await makeReadyRig(t);
   writePersonaFixture(dir); // 界面/CLI 重建那条路从盘上读人格（与 ⑦ 同一条理由）
   const model = fakeDs('{"risky":false,"reason":"普通闲聊","quotes":[]}');
@@ -776,11 +770,9 @@ test('⑧ 历史段逐字节相同：两轮之后，重放与运行期在**本�
     liveHistory.includes('m-first'),
     `历史段里要真的有第一轮那条消息，否则这条断言什么也没锁：${liveHistory.slice(0, 300)}`,
   );
-  assert.equal(
-    liveHistory.includes('session='),
-    false,
-    '历史里那条旧通道消息仍按裸 openid 渲染——名字只属于本轮的 m-second',
-  );
+  const first = lastUserTextOf(model.requests[0]!);
+  assert.ok(first.includes('session='));
+  assert.ok(liveHistory.includes(JSON.stringify(first).slice(1, -1)), '历史保留第一次入模的完整消息头和正文');
 
   const built = await buildReplayReport(dir, 2, 1, { cwd: dir, timezone: TZ });
   assert.equal(built.ok, true, built.ok ? '' : built.error);

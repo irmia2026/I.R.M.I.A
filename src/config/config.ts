@@ -373,8 +373,7 @@ export interface VisionConfig {
   /**
    * 图片直通上下文（默认开）。
    *
-   * 开：人在 QQ 上发来的图片会**直接进上下文**（模型亲眼看），只进入紧接它后的下一次请求，
-   * 每次最多 `maxContextImages` 张；下一步 `step/start` 之后旧图自动摘除，不再每轮重发；
+   * 开：人在 QQ 上发来的图片会**直接进上下文**（模型亲眼看），每步最多新增 `maxContextImages` 张；
    * 同时 `vision_read` 多了一个 `inline` 参数——她可以把某张图从"转述"改成"我要原图"。
    * 关：图片一律不进上下文，只剩消息里的地址与 `vision_read` 的文字转述。
    *
@@ -383,10 +382,9 @@ export interface VisionConfig {
    */
   imagesToContext: boolean;
   /**
-   * 单次模型请求里最多带几张图片（默认 2）。
+   * 每步新增历史图片上限（默认 2）。
    *
-   * v110 起图片是**一次性的**：只进入产生它之后的下一次请求，下一步 `step/start` 后自动从
-   * 请求里摘除、历史退回文字占位。这里只是单次请求内并发到多张图时的上限。
+   * 普通图片随历史保留，电脑和浏览器截图单独放在下一次请求末尾。
    */
   maxContextImages: number;
 }
@@ -1351,7 +1349,7 @@ function buildDefaults(dir: string): AppConfig {
       // 加一件 = 一次缓存 miss + 常驻 token，所以要人显式要，而不是默认替所有人付）
       taskEnabled: false,
       browser: { enabled: false, executablePath: '', headless: false, idleTimeoutMin: 5 },
-      computer: { enabled: false, pythonPath: '', idleTimeoutMin: 3, maxImageSize: 1280, settleMs: 150 },
+      computer: { enabled: false, pythonPath: '', idleTimeoutMin: 3, maxImageSize: 1600, settleMs: 150 },
     },
     // 默认一个 server 都不声明（**不是"没有这个键"**）：`mcp` 入口工具照旧常驻，
     // 调用时如实回"没有已声明的 server"。理由见 McpConfig 的注释与 tools/mcp-entry.ts 判据 1。
@@ -1693,8 +1691,8 @@ function defaultDocument(dir: string): JsonObject {
     vision: {
       $comment: [
         '图片进上下文的两条途径（design.md §4.20）：聊天图片直接进上下文（模型亲眼看），以及 vision_read 的文字转述。',
-        'imagesToContext：默认 true。开 = QQ 发来的图片直接进上下文（下一次模型请求可见，单次最多 maxContextImages 张），且 vision_read 可用 inline 参数把指定图放进上下文；下一步后旧图自动摘除；关 = 图片一律不进，只剩地址与转述。',
-        'maxContextImages：单次模型请求里最多带几张图片（默认 2）。图片一次有效，上一步的图下一步自动摘除。',
+        'imagesToContext：默认 true。开 = QQ 发来的图片直接进上下文（每步最多新增 maxContextImages 张），且 vision_read 可用 inline 参数把指定图放进上下文；关 = 图片一律不进，只剩地址与转述。',
+        'maxContextImages：每步新增历史图片上限（默认 2）。图片随历史保留至压缩或重置。操作截图单独供下一步查看，设为 0 关闭全部图片直通。',
       ],
       imagesToContext: d.vision.imagesToContext,
       maxContextImages: d.vision.maxContextImages,
@@ -2738,7 +2736,7 @@ function parseAppConfig(doc: JsonObject, dir: string): AppConfig {
       enabled: pickBoolean(computerRaw['enabled'], 'tools.computer.enabled', false),
       pythonPath: pickString(computerRaw['pythonPath'], 'tools.computer.pythonPath', '').trim(),
       idleTimeoutMin: pickInt(computerRaw['idleTimeoutMin'], 'tools.computer.idleTimeoutMin', 3, 1, 60),
-      maxImageSize: pickInt(computerRaw['maxImageSize'], 'tools.computer.maxImageSize', 1280, 512, 2048),
+      maxImageSize: pickInt(computerRaw['maxImageSize'], 'tools.computer.maxImageSize', 1600, 512, 2048),
       settleMs: pickInt(computerRaw['settleMs'], 'tools.computer.settleMs', 150, 0, 2000),
     },
     browser: {

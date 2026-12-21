@@ -644,7 +644,7 @@ export function createWebSearchTool(
   return {
     name: WEB_SEARCH_TOOL_NAME,
     description:
-      '联网搜索（AnySearch）：给 query 拿回标题+链接+摘要的 Markdown。'
+      '联网搜索（AnySearch）：query 找标题、链接和摘要。已知网址用 http_get。'
       // v64（她的实测）：`domain` 本地有表（`WEB_SEARCH_DOMAINS`，handler 里校验），但
       // **`sub_domain`（tag）与它要求的参数没有本地表** ⇒ 配错拿到的是上游报错
       // （`code.repo` ⇒ `Invalid tag`；`finance.quote` ⇒ `Missing required params: type`）。

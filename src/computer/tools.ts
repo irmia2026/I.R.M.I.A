@@ -15,15 +15,34 @@ function usesCoordinates(args: Record<string, unknown>): boolean {
   return ['x', 'y', 'x1', 'y1', 'x2', 'y2', 'points'].some(key => args[key] !== undefined);
 }
 
+const BATCH_ACTIONS = ['launch', 'window', 'click', 'element', 'type', 'keys', 'scroll', 'drag', 'drag_path', 'finish_edit', 'append', 'set_value', 'wait', 'move', 'mouse_down', 'mouse_up', 'key_down', 'key_up', 'hold'];
+
 export function normalizeComputerCoordinates(args: Record<string, unknown>): Record<string, unknown> {
+  // 每个动作只接收联合参数表的一部分。整批先校验，避免前几步已经产生副作用。
+  if (args.what === 'find' && args.text !== undefined) {
+    throw new ToolArgumentError('text', 'find 按文字查找用 query，例：{what:"find",query:"保存"}');
+  }
+  if (args.what === 'look' || args.what === 'screen') {
+    if (args.offset !== undefined) throw new ToolArgumentError('offset', '翻页用上一屏返回的 cursor，不使用行号偏移');
+    if (args.detail !== undefined) throw new ToolArgumentError('detail', '完整元数据用 details:true');
+  }
+  if (args.action === 'keys' && args.count !== undefined) {
+    throw new ToolArgumentError('count', 'keys 不支持 count。重复按键用多个独立 steps，整批尚未执行。');
+  }
+  if (args.action === 'wait' && args.seconds !== undefined) {
+    throw new ToolArgumentError('seconds', 'wait 用 until 指定条件、timeout 指定最长秒数，不能用 seconds 固定延时。整批尚未执行。');
+  }
   const { coordinate_space: space, ...rest } = args;
   if (space !== undefined && space !== 'image' && space !== 'screen') throw new ToolArgumentError('coordinate_space', '只能使用 image 或 screen');
   if (space === 'screen' && args.image_id !== undefined) throw new ToolArgumentError('image_id', 'screen 坐标不能同时携带图内坐标编号');
   if (args.steps !== undefined) {
     if (!Array.isArray(args.steps) || args.steps.length < 1 || args.steps.length > 8) throw new ToolArgumentError('steps', '批次必须包含 1–8 步');
-    return { ...rest, steps: args.steps.map(raw => {
+    return { ...rest, steps: args.steps.map((raw, index) => {
       const step = { ...argsRecord(raw, 'steps') };
       if (step.steps !== undefined) throw new ToolArgumentError('steps', '不支持嵌套批次');
+      if (typeof step.action !== 'string' || !BATCH_ACTIONS.includes(step.action)) {
+        throw new ToolArgumentError(`steps[${index}].action`, `steps[${index}] 缺少或不支持此 action，管理和工作流动作请单独调用。整批尚未执行。`);
+      }
       if (usesCoordinates(step) && step.image_id === undefined) {
         if (step.coordinate_space === undefined && space === 'screen') step.coordinate_space = 'screen';
         else if (step.coordinate_space !== 'screen' && args.image_id !== undefined) step.image_id = args.image_id;
@@ -92,12 +111,13 @@ function prepareTextArgs(args: Record<string, unknown>): Record<string, unknown>
 function attach(session: ComputerSession, reply: ComputerReply, context: ToolContext, callback?: ComputerImageAttacher): void {
   const image = reply.image;
   if (!image) return;
-  if (!/^attachments\/computer\/[a-f0-9]{64}\.jpg$/u.test(image.key) || image.mime !== 'image/jpeg') {
+  const match = /^attachments\/computer\/[a-f0-9]{64}\.(jpg|webp)$/u.exec(image.key);
+  if (!match || image.mime !== (match[1] === 'webp' ? 'image/webp' : 'image/jpeg')) {
     throw new ComputerError('截图路径不合法。', 'COMPUTER_IMAGE');
   }
   const root = realpathSync(join(session.dataDir, 'workspace', 'attachments', 'computer'));
   const path = realpathSync(join(session.dataDir, 'workspace', image.key));
-  if (!isInsideRoot(root, path) || statSync(path).size > 2 * 1024 * 1024) throw new ComputerError('截图超出路径或大小限制。', 'COMPUTER_IMAGE');
+  if (!isInsideRoot(root, path) || statSync(path).size > 1_500_000) throw new ComputerError('截图超出路径或大小限制。', 'COMPUTER_IMAGE');
   const attached = callback?.({ key: image.key, mime: image.mime }, context) === true;
   reply.result.image_attached = attached;
   reply.result.image_key = image.key;
@@ -161,12 +181,12 @@ export function createComputerTools(session: ComputerSession, attachImage?: Comp
       details: { ...boolean, description: '完整元数据' },
       scope: { ...string, enum: ['window', 'screen'] },
       view: { ...string, enum: ['selective', 'annotated', 'raw', 'grid'], description: 'selective 默认简标，annotated 全标，raw 原图，grid 网格。' }, source: { ...string, enum: ['uia', 'ocr', 'cv', 'all'] },
-      query: string, control_type: string, color: string, shape: string, position: string, cell: string,
+      query: { ...string, description: 'find 的文字关键词' }, control_type: string, color: string, shape: string, position: string, cell: string,
       region: { type: 'array', items: integer, minItems: 4, maxItems: 4, description: 'inspect 图内 [x,y,w,h]，与 element/cell 三选一' }, zoom: { type: 'number', minimum: 1, maximum: 4 },
-      limit: { ...integer, minimum: 1, maximum: 200 }, cursor: string, focus: { ...string, enum: ['auto', 'always', 'never'] },
+      limit: { ...integer, minimum: 1, maximum: 200 }, cursor: { ...string, description: 'look 翻页照抄上次游标' }, focus: { ...string, enum: ['auto', 'always', 'never'] },
     }, ['what'], 'read'),
     make('computer_act', 'Windows 可用 click(target="保存")，或用 element/图号坐标。替换用 set_value(confirm_overwrite:true)，追加用 append。keys(element) 聚焦后发键。确定动作合并 steps；需要画面再 screenshot。派发后用状态或读回确认。action=status/release/close 管理本引擎（物理 Esc 暂停后需在界面恢复）。', {
-      action: { ...string, enum: ['launch', 'window', 'click', 'element', 'type', 'keys', 'scroll', 'drag', 'drag_path', 'finish_edit', 'append', 'set_value', 'wait', 'move', 'mouse_down', 'mouse_up', 'key_down', 'key_up', 'hold', 'remember', 'run_workflow', 'steps', 'status', 'release', 'close'] },
+      action: { ...string, enum: [...BATCH_ACTIONS, 'remember', 'run_workflow', 'steps', 'status', 'release', 'close'] },
       name: { ...string, maxLength: 64 }, workflow: string,
       template: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object' }, description: 'remember 上一已验证批次，限语义目标；text/expected 用 ${参数名}。' },
       values: { type: 'object', additionalProperties: string },
@@ -179,7 +199,7 @@ export function createComputerTools(session: ComputerSession, attachImage?: Comp
       scope: { ...string, enum: ['auto', 'application', 'control'], description: 'application 需非编辑焦点；自绘画布先 click(focus_target:application) 再用 auto。type 仅 auto/control。' },
       focus_target: { ...string, enum: ['auto', 'application', 'control'], description: 'application 明确点非输入目标' },
       method: { ...string, enum: ['tab', 'enter', 'ctrl+enter', 'escape', 'focus'], description: 'finish_edit 默认 focus，需 return_to；提交/取消须显式选择。' }, finish: string, return_to: { ...string, description: '选定的非输入控件编号' },
-      mode: { ...string, enum: ['insert', 'append'] }, confirm_overwrite: boolean, button: { ...string, enum: ['left', 'right', 'middle'] }, count: { ...integer, minimum: 1, maximum: 3 },
+      mode: { ...string, enum: ['insert', 'append'] }, confirm_overwrite: boolean, button: { ...string, enum: ['left', 'right', 'middle'] }, count: { ...integer, minimum: 1, maximum: 3, description: "点击次数，不用于 keys" },
       direction: { ...string, enum: ['up', 'down', 'left', 'right'] }, amount: integer, x1: integer, y1: integer, x2: integer, y2: integer,
       points: { type: 'array', minItems: 2, maxItems: 1024, items: { type: 'array', items: integer, minItems: 2, maxItems: 2 } },
       focus: { ...string, enum: ['auto', 'always', 'never'] }, screenshot: boolean,
@@ -187,7 +207,7 @@ export function createComputerTools(session: ComputerSession, attachImage?: Comp
       details: { ...boolean, description: '完整回执及耗时' },
       observation: { ...string, enum: ['look', 'screen'], description: '附图时 look 含控件，screen 纯画面。' },
       verify: { ...boolean, description: '额外比较像素/控件树，默认 false；安全检查始终启用。' },
-      timeout: { type: 'number', minimum: 0.1, maximum: 10 },
+      timeout: { type: 'number', minimum: 0.1, maximum: 10, description: 'wait 等条件的最长秒数' },
       until: { ...string, enum: ['stable', 'changed', 'value', 'element', 'window'] },
       expected: { ...string, description: 'wait until:value 的预期文字' },
       query: string, match: { ...string, enum: ['exact', 'contains'] },

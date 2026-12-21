@@ -22,6 +22,7 @@ export interface LinuxFindOptions {
   ext: string;
   fileType: 'all' | 'file' | 'folder';
   sortBy: SortKey;
+  descending?: boolean;
   maxResults: number;
   detail: boolean;
 }
@@ -56,12 +57,12 @@ function compare(a: Hit, b: Hit): number {
   return a.path < b.path ? -1 : a.path === b.path ? 0 : 1;
 }
 
-function keepHit(hits: Hit[], hit: Hit, limit: number): void {
+function keepHit(hits: Hit[], hit: Hit, limit: number, descending = false): void {
   let lower = 0;
   let upper = hits.length;
   while (lower < upper) {
     const middle = (lower + upper) >>> 1;
-    if (compare(hits[middle]!, hit) <= 0) lower = middle + 1;
+    if ((descending ? -1 : 1) * compare(hits[middle]!, hit) <= 0) lower = middle + 1;
     else upper = middle;
   }
   if (lower === limit) return;
@@ -110,7 +111,7 @@ async function scan(options: LinuxFindOptions): Promise<ScanResult> {
               date_modified: info?.mtimeMs ?? -1,
               date_accessed: info?.atimeMs ?? -1,
             };
-            keepHit(hits, { path, size, mtime: info?.mtimeMs ?? null, sortValue: values[sortBy] }, maxResults);
+            keepHit(hits, { path, size, mtime: info?.mtimeMs ?? null, sortValue: values[sortBy] }, maxResults, options.descending);
           }
         }
         if (folder) await visit(path, depth + 1);

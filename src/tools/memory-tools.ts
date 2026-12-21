@@ -183,9 +183,11 @@ function readByPointer(
 
   const head = `${result.path}:${result.line}${result.pinned ? ' **!pinned**' : ''}${expected ? ` id=${expected.id}` : ''} · `
     + `读 ${result.lines} 行 · 摘要「${result.summary}」`;
-  const tail = result.nextLine === null
-    ? '（已到文件末尾）'
-    : `（要接着读用 line=${result.nextLine}）`;
+  const tail = result.truncated ? ''
+    : result.nextLine === null ? '（已到文件末尾）'
+    : allowBodyLine && expected && result.nextLine > expected.endLine ? '（已到该条记忆末尾）'
+    : allowBodyLine && expected ? `（续读沿用 id，line=${result.nextLine}）`
+    : `（下一行 line=${result.nextLine}，非条目起始行用 safe_read）`;
   return ok(`${expected?.archived ? '[归档记忆，仅作历史参考]\n' : ''}${head}\n${result.text}\n${tail}`
     + (result.truncated ? '\n[截断] 内容超过 16000 字符，请缩小读取范围或使用 safe_read。' : ''));
 }
@@ -208,26 +210,24 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
     // 2026-10-15 扩三个入口时这里**只加了一句半**，靠的是把三个入口写成并列短句、
     // 且与参数描述**不重复**（"编号是当次索引的序号"这句必须在，它是判据不是废话：
     // 编号会随索引重建而变，跨轮引用要用 `路径:行号`）。
-    description:
-      '读长期记忆。query 按 BM25 全文查找（默认5条），id 读正文；index 是本轮编号，path+line 读指针。'
-      + 'archived 包含归档；history 列版本，revision 读旧版本。跨轮用 id，文件变动后核对引用。',
+    description: '回忆事实、约定或日记先用 query 搜，按 id 或本轮 index 读正文。已知索引指针用 path+line；编辑前核对连续原文用 safe_read。',
     parameters: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: '查询或读取回执中的内容指纹；可跨轮引用' },
+        id: { type: 'string', description: '照抄 20 位指纹，跨轮用它，失效重查' },
         archived: { type: 'boolean', description: 'query 是否包含归档，默认 false' },
         history: { type: 'boolean', description: '列出 path 的最近版本' },
         revision: { type: 'string', description: '读取 path 的历史版本，使用完整版本指纹' },
         // ── 三个入口（2026-10-15）──────────────────────────────────────────────
         // 参数描述**不进单件描述那份预算**，但**进清单总量**（catalogTokens 量的就是全段 JSON），
         // 所以这几格也按"一句话、不重复"写：`index` 与 `n` 的默认值/语义各写一遍就够。
-        index: { type: 'integer', description: '本轮推荐或 query 中的编号，1-based' },
+        index: { type: 'integer', minimum: 1, description: '本轮推荐或 query 中的编号，1-based' },
         query: { type: 'string', description: '自然语言查询，如 "用户喝什么茶"' },
-        n: { type: 'integer', description: `query 取几条，默认 ${MEMORY_QUERY_DEFAULT_N}，上限 ${MEMORY_QUERY_MAX_N}` },
+        n: { type: 'integer', minimum: 1, maximum: MEMORY_QUERY_MAX_N, description: `query 取几条，默认 ${MEMORY_QUERY_DEFAULT_N}，上限 ${MEMORY_QUERY_MAX_N}` },
         // ── 指针那条路（v42 起；两格的措辞跟着总量预算收过一轮，判据一个字没删）──
         path: { type: 'string', description: 'MEMORIES/ 或 diary/ 下的路径' },
-        line: { type: 'integer', description: '行号（1-based），照抄索引' },
-        lines: { type: 'integer', description: `读几行，默认 ${MEMORY_READ_DEFAULT_LINES}，最多 ${MEMORY_READ_MAX_LINES}` },
+        line: { type: 'integer', minimum: 1, description: '搭配 id/index 填命中行；搭配 path 填条目起始行' },
+        lines: { type: 'integer', minimum: 1, maximum: MEMORY_READ_MAX_LINES, description: `读几行，默认 ${MEMORY_READ_DEFAULT_LINES}，最多 ${MEMORY_READ_MAX_LINES}` },
       },
       // ⚠ **`required` 是空的**（2026-10-15 用户裁决，改掉原来那个 `['path','line']`）。
       //
@@ -349,7 +349,7 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
         if (focusedLine !== null && (focusedLine < current.line || focusedLine > current.endLine)) {
           return invalidArgs('memory_read', 'line 不在编号对应的条目范围内。');
         }
-        const count = focusedLine === null ? lines : Math.min(lines, current.endLine - focusedLine + 1);
+        const count = Math.min(lines, current.endLine - (focusedLine ?? current.line) + 1);
         return readByPointer(options, ctx, dataDir, current.path, focusedLine ?? current.line, count, current, true);
       }
 
@@ -372,13 +372,13 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
           const pinned = e.pinned ? ' **!pinned**' : '';
           let number = ref ? view.findIndex(item => item.id === ref.id) : index - 1;
           if (ref && number < 0 && view.length < 5000) { number = view.length; view.push(ref); }
-          const excerpt = match.excerpt === e.summary ? '' : ` · ${match.excerpt}`;
+          const excerpt = !match.excerpt || e.summary.includes(match.excerpt) ? '' : ` · ${match.excerpt}`;
           return `${number >= 0 ? number + 1 : '—'}. \`${e.path}:${e.line}\`${pinned} ${ref ? `id=${ref.id} ` : ''}`
             + `分数=${formatScore(score)} ${e.summary} · 命中行=${match.line}${excerpt}${ref?.archived ? ' [归档]' : ''}`;
         });
         return ok(
           `${rows.join('\n')}\n（共 ${search.total} 条里挑出 ${rows.length} 条；`
-          + `这是按相关度排的，不一定都对。优先用 id 读取；可带命中行的 line。${args.archived === true ? '包含归档，历史内容不保证仍然有效。' : ''}${search.incomplete ? '索引受容量上限限制，可用文件工具补查。' : ''}）`,
+          + `按相关度排序。核实原文用 id + line=命中行，跨轮勿用编号。${args.archived === true ? '包含归档，历史内容不保证仍然有效。' : ''}${search.incomplete ? '索引受容量上限限制，可用文件工具补查。' : ''}）`,
         );
       }
 
@@ -386,7 +386,7 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
       if (entry.path === null) {
         return invalidArgs(
           'memory_read',
-          '要给三个入口里的一个：`index`（编号）/ `query`（一句话）/ `path`+`line`（索引里的指针）。',
+          '查找用 `query`，读取用 `id`、本轮 `index` 或 `path`+`line`；查版本用 path+history。',
         );
       }
       if (entry.line === null) {

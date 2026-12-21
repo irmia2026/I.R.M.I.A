@@ -69,29 +69,31 @@ def compact_observation(result):
 
 def save_image(raw, directory):
     from PIL import Image
+    from screenshot_codec import MAX_BYTES, encode_screen
     with Image.open(io.BytesIO(raw)) as original:
-        if original.format == 'JPEG':
+        if original.format in ('JPEG', 'WEBP'):
             original.verify()
             data = raw
         else:
             with original.convert("RGB") as image:
-                stream = io.BytesIO()
-                image.save(stream, "JPEG", quality=80)
-                data = stream.getvalue()
-    if len(data) > 2 * 1024 * 1024:
-        raise ValueError("screenshot exceeds the 2 MiB image limit; choose a smaller view")
-    name = hashlib.sha256(data).hexdigest() + ".jpg"
+                data = encode_screen(image)
+    if len(data) > MAX_BYTES:
+        raise ValueError("screenshot exceeds the 1,500,000 byte image limit; choose a smaller view")
+    webp = data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    name = hashlib.sha256(data).hexdigest() + (".webp" if webp else ".jpg")
     file = directory / name
     if not file.exists():
         file.write_bytes(data)
     os.utime(file, None)
-    files = sorted((p for p in directory.glob("*.jpg") if len(p.stem) == 64), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted((p for p in directory.iterdir() if p.suffix in (".jpg", ".webp")
+                    and len(p.stem) == 64 and all(c in "0123456789abcdef" for c in p.stem)
+                    and p.is_file()), key=lambda p: (p == file, p.stat().st_mtime), reverse=True)
     total = 0
     for i, candidate in enumerate(files):
         total += candidate.stat().st_size
         if i >= 64 or total > 32 * 1024 * 1024:
             candidate.unlink(missing_ok=True)
-    return {"key": "attachments/computer/" + name, "mime": "image/jpeg", "bytes": len(data)}
+    return {"key": "attachments/computer/" + name, "mime": "image/webp" if webp else "image/jpeg", "bytes": len(data)}
 
 
 async def run_batch(steps, execute, is_paused):
@@ -243,7 +245,7 @@ async def serve(options):
         fields.setdefault("use_cv", source in ("cv", "all"))
         fields.setdefault("image", True)
         fields.setdefault("limit", 16)
-        fields.setdefault("max_image_size", cfg.get("maxImageSize", 1280))
+        fields.setdefault("max_image_size", cfg.get("maxImageSize", 1600))
         if fields.get("focus", "auto") != "never":
             blocked = await interaction.wait_idle(controller.is_paused)
             if blocked:

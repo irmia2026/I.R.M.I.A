@@ -37,6 +37,7 @@ import { FS_ERROR_CODES } from './fs/types.ts';
 // 进上下文的图片型别白名单：**只有一处**（`log/types.ts`）。inline 这条路的准入判据与渲染层
 // 挑图用的是同一个函数——两处各抄一份名单，必然漂成"回执说进了、请求体里没有"（2026-10-11 修）
 import { CONTEXT_IMAGE_MEDIA_TYPES, contextImageMimeAllowed } from '../log/types.ts';
+import { prepareImageBytes } from '../media/context-image.ts';
 import { ensureGifMatrix, gifMatrixPath, isGifFile } from '../channel/gif-matrix.ts';
 import { createFileLock } from '../config/file-lock.ts';
 import type { DsReasoningEffort, DsResponse } from '../model/ds-client.ts';
@@ -590,11 +591,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
 
   const visionRead: ToolDefinition = {
     name: 'vision_read',
-    description:
-      '读图入缓存或查缓存。action:"read"（默认，paths 必填）：图片路径/目录（png/jpg/webp/gif/bmp，递归），'
-      + '逐张读成 peek/text/tags 落 data/vision-cache/（SHA256 为键，命中不重读），只回计数与 peek；'
-      + 'inline:true 原图进上下文。action:"query"：按 query/filename/recent/result_id/offset/limit 查缓存；'
-      + '不带参数列全部。',
+    description: '读图传 paths，默认生成可检索的描述和摘要；细看截图或排版用 inline:true。已读图片用 action:"query" 查缓存，按 result_id 取全文。',
     parameters: {
       type: 'object',
       properties: {
@@ -612,8 +609,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
         inline: {
           type: 'boolean',
           description:
-            'read：true = 不转述，把原图直接放进你的上下文（你自己看）。默认 false 走转述（省 token、'
-            + '结果可检索）。只在你确实需要看清画面细节时用——比如表情包、截图、要看笔迹或版式。',
+            'true 把图片直接放入上下文，不写视觉缓存。默认 false 读缓存或转述。已在上下文看到的图无需重读。',
         },
         query: { type: 'string', description: 'query：关键词，空格分隔；全部命中（AND 子串匹配 peek/text/tags/文件名）' },
         filename: { type: 'string', description: 'query：文件名子串过滤' },
@@ -820,6 +816,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
 
             const note = gifNote ?? (mime === 'image/gif' ? 'GIF 仅首帧：按静态图读取，动图后续帧未分析' : undefined);
 
+            const prepared = visionFile === file && mime !== 'image/gif' ? await prepareImageBytes(bytes).catch(() => null) : null;
             const request: VisionGenerateRequest = {
               lane: 'light',
               model,
@@ -828,7 +825,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
                   role: 'user',
                   content: [
                     { type: 'input_text', text: question },
-                    { type: 'input_image', image_url: `data:${mime};base64,${bytes.toString('base64')}` },
+                    { type: 'input_image', image_url: prepared?.dataUrl ?? `data:${mime};base64,${bytes.toString('base64')}` },
                   ],
                 },
               ],

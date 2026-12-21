@@ -589,3 +589,19 @@ test('memory_read：访问账真的落进事件日志，且盘上没有正文', 
   assert.ok(!onDisk.includes('花生过敏'), `日志里不许有正文：\n${onDisk}`);
 });
 
+
+test('按 index 多读时不跨入下一条，接续指引只在条目范围内有效', async t => {
+  const h = await fixture(t);
+  const read = (args: Record<string, unknown>) => h.tool.handler(args, h.ctx);
+  const query = await read({ query: '阿岚' });
+  const hit = query.content.match(/(\d+)\. `MEMORIES\/facts\.md:7`.*?id=([a-f0-9]{20})/u);
+  assert.ok(hit, query.content);
+  const first = await read({ index: Number(hit[1]), lines: 1 });
+  assert.match(first.content, /沿用 id，line=8/u);
+  for (const args of [{ index: Number(hit[1]) }, { id: hit[2], line: 8 }]) {
+    const result = await read({ ...args, lines: 5 });
+    assert.match(result.content, /子项乙/u);
+    assert.doesNotMatch(result.content, /喝茶不挑|line=10/u);
+    assert.match(result.content, /该条记忆末尾/u);
+  }
+});

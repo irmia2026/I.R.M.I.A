@@ -11,6 +11,7 @@ export interface ActionContext {
 }
 
 export interface ChannelActions {
+  unavailable?: ReadonlyMap<string,string>;
   channel: string;
   writes: readonly string[];
   supports(id: string, kind?: string): boolean;
@@ -127,16 +128,23 @@ export function channelCommands(
       timing:'immediate', agent:'allow', effect: spec.write ? 'destructive' : 'read',
       args:{type:'object', properties:fields, required, additionalProperties:false},
       async handler(args, context) {
+        context.signal?.throwIfAborted();
+        const started = Date.now();
         const {channel, sid, ...params} = args;
         check(spec,params);
         const target = scoped ? await resolve(String(sid)) : undefined;
+        context.signal?.throwIfAborted();
         if (target && target.kind !== 'group' && target.kind !== 'c2c') invalid('不支持此会话类型');
         if (target && spec.scope !== 'any' && target.kind !== spec.scope)
           invalid('会话类型不匹配，需要 ' + spec.scope);
         const name = target?.channel ?? channel ?? names[0];
         const adapter = available.find(p => p.channel === name);
+        const reason = providers.find(p => p.channel === name)?.unavailable?.get(id);
+        if (!adapter && reason) return {ok:false,summary:reason,errorCode:'command-disabled'};
         if (!adapter || !adapter.supports(id,target?.kind)) invalid('该会话的适配器不支持或未授权 ' + id);
         const authorize = (t: Target) => {
+          context.signal?.throwIfAborted();
+          if (Date.now() - started >= 19_000) invalid('群操作准备超时，已停止发起请求');
           const policy = store.policy(externalKey(adapter.channel,t.kind,t.chatId));
           if (policy.blocked) invalid('目标会话已拉黑，操作已拒绝');
           if (!policy.proactive && proactiveAction(id))

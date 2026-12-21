@@ -2208,6 +2208,9 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
     // 就全被拒（那不是安全，是坏掉）。完全信任时照旧用 ctx.workspaceRoot。
     // 相对 workdir 与文件工具使用同一个基准；不能交给宿主 cwd 或持久会话再次解释。
     const workdir = resolve(ctx.workspaceRoot, requestedWorkdir ?? options.defaultWorkdir ?? boundary ?? '.');
+    if (typeof args['timeoutMs'] === 'number' && args['timeoutMs'] > PWSH_MAX_TIMEOUT_MS) {
+      throw new ToolArgumentError('timeoutMs', `timeoutMs 不得大于 ${PWSH_MAX_TIMEOUT_MS}，未执行。长任务去掉 timeoutMs，传 runInBackground:true，完成会唤醒。`);
+    }
     const timeoutMs = optionalInteger(args, 'timeoutMs', defaultTimeoutMs, {
       min: PWSH_MIN_TIMEOUT_MS,
       max: PWSH_MAX_TIMEOUT_MS,
@@ -2408,12 +2411,8 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
         onWarning: warn,
       }).then((outcome) => finishBackground(jobId, outcome, call.command));
 
-      const note = call.persistent
-        ? '\n[注] 后台任务使用独立进程，不共享持久会话的 cwd 与变量——需要状态请在同一条命令里完整带上。'
-        : '';
       return okResult(
-        `后台任务已启动：${jobId}（工作目录 ${call.workdir}，硬上限 ${maxBackgroundMs}ms）。`
-        + `完成后会写 job/finished 并唤醒你；这期间本 turn 可以继续做别的事。${note}`,
+        `后台任务已启动：${jobId} · 独立进程 · 工作目录 ${call.workdir} · 硬上限 ${maxBackgroundMs}ms · job/finished 唤醒`,
         extra,
       );
     }
@@ -2554,43 +2553,16 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
 
   return {
     name: PWSH_TOOL_NAME,
-    description:
-      '把整段脚本交给它跑（多行/引号/中文不用转义）：lang 选 pwsh（默认，保持会话 cwd 与变量）'
-      + '/python/node（每次新进程）。工作目录默认是工作根；超时 60s，输出头 8k 尾 2k。',
+    description: '跑程序、脚本或聚合。列目录、读文本用 safe_read，递归查名用 find，搜正文用 grep。',
     parameters: {
       type: 'object',
       properties: {
-        // 「危险命令会被拒并说明原因」这句**从工具描述挪到了这里**（v42）：`description` 那条
-        // <60 token 的收紧线（test/tool-catalog.test.ts）当时只剩 7 token 余量，而"列目录用
-        // Get-ChildItem"这半句要花 6——两件事放在同一格里必然顶线。挪进参数描述**不省常驻
-        // 开销**（参数 schema 同样随每次请求发送），但它是这句话本来就最该在的地方（黑名单
-        // 判的就是 command 这一格），也让描述那条线重新有了余量。
-        //
-        // v52 又挪了一次，同一笔账、同一个方向：新增 `lang` 与「列目录用 Get-ChildItem」
-        // 都要留在描述里就会顶线。留哪一句的判据是**她常常要用的那句**：「整段脚本怎么交」
-        // 每次调用都要用一次，"列目录用 Get-ChildItem"一个月用不上一次（`safe_read` 传目录
-        // 已经能列，v42 并进去的）⇒ 描述里留前者，后者进 `command` 的参数描述。
-        command: {
-          type: 'string',
-          description: '整段脚本正文（可多行）；危险命令会被拒并说明原因。列目录用 Get-ChildItem。'
-            + '脚本里可用 irmia-ptc list/describe/call 调只读工具（多读、大结果、循环聚合时用；单次小读、写操作、自适应判断直接调工具）',
-        },
-        lang: {
-          type: 'string',
-          enum: [...PWSH_LANGS],
-          // 三个取值写全（`enum` 里也有，但参数描述是她"决定填哪一格"时读到的那一行）。
-          // "每次新进程"与"cwd 不跟 shell 会话"是**会用错**的那两格：python/node 没有
-          // 持久会话，不说清她会以为上一次 `lang:python` 里定义的变量、或者 shell 里刚
-          // `Set-Location` 过的目录，在下一档里还算数——两者都不算数，实测用例钉着。
-          description: 'pwsh(默认) / python / node；后两档每次新进程、cwd 不跟 shell 会话',
-        },
-        workdir: { type: 'string', description: '工作目录，相对工作根；省略保留会话目录（首轮=工作根；受限时=边界根）' },
-        timeoutMs: {
-          type: 'integer',
-          description: `超时毫秒数（${PWSH_MIN_TIMEOUT_MS}..${PWSH_MAX_TIMEOUT_MS}），默认 ${PWSH_TIMEOUT_MS}`,
-        },
-        persistent: { type: 'boolean', description: '是否复用持久会话，默认 true；false 则每次开新进程' },
-        runInBackground: { type: 'boolean', description: '是否转入后台任务，默认 false；长命令用这个' },
+        command: { type: 'string', description: '脚本。隐藏项用 Get-ChildItem -Force；前台聚合可用 irmia-ptc 调只读工具。' },
+        lang: { type: 'string', enum: [...PWSH_LANGS], description: '默认 pwsh；python、node 每次新进程。' },
+        workdir: { type: 'string', description: '相对工作根或绝对路径。持久会话省略时通常沿用当前目录，受限时按边界执行。' },
+        timeoutMs: { type: 'integer', minimum: PWSH_MIN_TIMEOUT_MS, maximum: PWSH_MAX_TIMEOUT_MS, description: `前台默认 ${defaultTimeoutMs}，上限 ${PWSH_MAX_TIMEOUT_MS}ms。` },
+        persistent: { type: 'boolean', description: '仅前台 pwsh 默认复用目录和变量。false 用新进程。' },
+        runInBackground: { type: 'boolean', description: '耗时脚本设 true，省略 timeoutMs。独立进程，完成唤醒。' },
       },
       required: ['command'],
       additionalProperties: false,

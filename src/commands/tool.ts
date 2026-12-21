@@ -8,7 +8,7 @@ import { argsRecord, errorResult, okResult, requiredString, type ToolDefinition 
 import type { CommandRegistry } from './registry.ts';
 
 export const COMMAND_TOOL_DESCRIPTION =
-  '框架内指令：action=list 看当前可用（分组+风险）；help 看 name 用法；run 执行 name+args。'
+  '框架内指令：action=list 看当前可用（分组+风险）；不猜命令名，help 看 name 用法；run 执行 name+args。'
   + '含 compact（主动交接，可写交接内容）/restart（重启实例）/reset/dream/status/session.*。';
 
 export function createCommandTool(registry: CommandRegistry): ToolDefinition {
@@ -44,6 +44,7 @@ export function createCommandTool(registry: CommandRegistry): ToolDefinition {
           const result = await registry.run(name, args['args'], {
             actor: 'agent',
             origin: 'tool:command',
+            signal: ctx.signal,
             turn: ctx.turn,
             callId: ctx.callId,
           });

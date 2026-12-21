@@ -36,7 +36,7 @@ import { join } from 'node:path';
 import type { AppEvent, ChannelRenderContext, MemorySelected, ModelLane } from '../log/types.js';
 import { isTopLevelEvent } from '../log/types.ts';
 import type { InputItem, RenderPersona, RenderedRequest } from '../model/render.js';
-import { NOW_LAYER_BANNER, RENDER_VERSION, clipTaskTitle, inputContentText, mcpIndexOf, skillIndexOf, wakeTitle } from '../model/render.ts';
+import { NOW_LAYER_FULL_BANNER, NOW_LAYER_BANNER, RENDER_VERSION, clipTaskTitle, inputContentText, mcpIndexOf, skillIndexOf, wakeTitle } from '../model/render.ts';
 import type { ContactFacts } from '../model/self-brief.ts';
 import type { TurnBlockFacts } from '../model/render.js';
 import { channelRenderOf, collectSessions, parseAliases, parseMemberAliases, resolvePersonNameFromTables, type SessionAlias } from '../channel/sessions.ts';
@@ -1084,7 +1084,8 @@ function describeItem(item: InputItem): string {
       // v23 起此刻层以**固定段头**两行开头（51 + 53 字的分隔线与归属说明）。它对诊断没有信息量，
       // 却会把 60 字的预览位占满——终端上于是只剩一串破折号，看不出这是哪一拍的此刻层。
       // 所以预览时剥掉段头，从第一个字段（`时刻：…`）说起。
-      const body = text.startsWith(NOW_LAYER_BANNER) ? text.slice(NOW_LAYER_BANNER.length).trimStart() : text;
+      const banner = text.startsWith(NOW_LAYER_FULL_BANNER) ? NOW_LAYER_FULL_BANNER : NOW_LAYER_BANNER;
+      const body = text.startsWith(banner) ? text.slice(banner.length).trimStart() : text;
       const head = body.replace(/\s+/gu, ' ').slice(0, 60);
       return `message[${item.role}] ${head}${body.length > 60 ? '…' : ''}`;
     }

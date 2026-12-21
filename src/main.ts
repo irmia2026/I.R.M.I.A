@@ -74,7 +74,7 @@ import { RealLoop, memoryHostingEnabled } from './runtime/real-loop.ts';
 import { createUnifiedCommandRegistry } from './commands/unified.ts';
 import { createCommandTool } from './commands/tool.ts';
 import { oneBotActions } from './channel/onebot-actions.ts';
-import { officialActions } from './channel/qq-official-actions.ts';
+import { defaultOfficialWrites, officialActions } from './channel/qq-official-actions.ts';
 import { connectQQ } from './services/qq-bridge.ts';
 import { RelationshipBookStore } from './persona/relationship-book.ts';
 import { BudgetGuard } from './runtime/budget-guard.ts';
@@ -177,7 +177,7 @@ import {
  * （**具体是第几个内测版、版号是什么，以这一行的字面量为准**——别把版号抄进注释：
  * 出包脚本只改版号那一行、不改注释，抄一处就留一处对不上）。
  */
-export const AGENT_VERSION = '0.1.0-beta.31';
+export const AGENT_VERSION = '0.1.0-beta.32';
 /** 事件形状版本（docs/schema.md） */
 export const SCHEMA_VERSION = '1';
 export const DEFAULT_DATA_DIR_NAME = 'data';
@@ -1380,6 +1380,10 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   const { log, lock } = recovery;
   const externalConversations = new ExternalConversations(log, now);
   await externalConversations.start();
+  // 首次列会话需要回放历史。与启动并行，命令和 GUI 共用同一次索引。
+  void externalConversations.directory().catch(() => {
+    write('[会话] 预加载目录失败，下次查询时重试');
+  });
   const isExternalOwner = (message: { channel: string; chatType: 'private' | 'group'; chatId: string; senderId: string }): boolean => {
     if (message.chatType !== 'private') return message.senderId !== ''
       && ownerIdsFrom(config.persona.contacts, config.persona.owner).has(message.senderId);
@@ -2346,7 +2350,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       write,
     });
     if (check.found) {
-      write(`[安装自检] ${check.needsAttention ? '有未完成项' : '全部可用'}；Todo ${check.todoAdded ? '已加入' : '已存在或未写入'}`);
+      write(`[安装自检] ${check.needsAttention ? '有未完成项' : '全部可用'}；${check.errors.length ? '请查看自检错误' : '检查完毕'}`);
     }
   } catch (error) {
     // 自检单是附加信息；生成失败不能阻断主流程。
@@ -2945,7 +2949,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // 她自己在这个会话里说过的话（2026-10-04 用户："read channel 返回的结果里应该包含 bot
       // 自己的 speak"）。同一个循环层的口——它读的是 speak 的投递回执，工具层不碰日志。
       channelSpokenReader: async (sid) => await realLoopRef.current?.readChannelSpoken(sid) ?? [],
-      qqGroupRecall: !!qqChannel && !!config.channels.qqOfficial.commandWrites?.includes('message.recall'),
+      qqGroupRecall: !!qqChannel && (config.channels.qqOfficial.commandWrites ?? defaultOfficialWrites).includes('message.recall'),
       // 群里发生过的事（2026-10-11）：同一个循环层、同一个日志，只是**另一种事件**
       //（`channel/notice`：谁开了全员禁言、谁入群退群、谁撤回了一条……）。
       // 不接这一根线，notice 就"只进不出"——落库了、可见性也对，可她永远看不见。
@@ -3246,7 +3250,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // 假循环分支也注册：list/help/session/status 仍可用；compact/reset/dream 会如实说主循环未就绪。
   const commandRegistry = createUnifiedCommandRegistry({
     adapters: [
-      ...(qqChannel ? [officialActions(qqChannel, config.channels.qqOfficial.commandWrites ?? [],
+      ...(qqChannel ? [officialActions(qqChannel, config.channels.qqOfficial.commandWrites,
         (type, data, visibility) => { append(type, data, visibility); })] : []),
       ...(onebotChannel ? [oneBotActions(onebotChannel, config.channels.onebot.commandWrites ?? [],
         (type, data, visibility) => { append(type, data, visibility); })] : []),

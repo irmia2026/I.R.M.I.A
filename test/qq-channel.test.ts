@@ -1823,3 +1823,48 @@ test('ws-client：客户端 close() 走完关闭握手（对端回 close 后收�
   await waitFor(() => closes.length === 1, 10_000, 'close 超时强拆后收尾');
   assert.equal(closes[0]?.byLocal, true);
 });
+
+test('QQ media retries only real DNS failures once, preserving sequence and cancellation', async () => {
+  const dns = Object.assign(new Error('lookup'), { syscall: 'getaddrinfo', code: 'EAI_AGAIN' });
+  for (const mode of ['retry', 'cancel', 'timeout', 'text', 'persistent']) {
+    const calls: unknown[] = [];
+    let active = true;
+    const sender = new QqMessageSender({ token: async () => 'fake', http: async request => {
+      calls.push(request.jsonBody);
+      if (mode === 'timeout') throw new Error('ETIMEDOUT');
+      if (mode === 'text') throw new Error('getaddrinfo ENOTFOUND');
+      if (mode === 'cancel') active = false;
+      if (calls.length === 1 || mode === 'persistent') throw new Error('HTTP', { cause: dns });
+      return { status: 200, text: '', body: { id: 'ok' } };
+    } });
+    const result = sender.sendMedia('c2c', 'U1', 'FILE', { msgId: 'M', canSend: () => active });
+    if (mode === 'retry') {
+      assert.equal((await result).ok, true);
+      assert.deepEqual(calls[0], calls[1]);
+    } else if (mode === 'cancel') {
+      const outcome = await result;
+      assert.ok(!outcome.ok && outcome.cancelled);
+    } else await assert.rejects(result);
+    assert.equal(calls.length, ['retry', 'persistent'].includes(mode) ? 2 : 1);
+  }
+});
+
+test('QQ upload retries /files only, and cancels during backoff', async () => {
+  for (const cancel of [true, false]) {
+    let active = true;
+    const urls: string[] = [];
+    const sender = new QqMessageSender({ token: async () => 'fake', http: async request => {
+      urls.push(request.url);
+      if (urls.length === 1) {
+        if (cancel) setTimeout(() => { active = false; }, 10);
+        throw Object.assign(new Error('DNS'), { syscall: 'getaddrinfo', code: 'ENOTFOUND' });
+      }
+      return { status: 200, text: '', body: { file_info: 'FILE', file_uuid: 'UUID', ttl: 300 } };
+    } });
+    const result = await sender.uploadMedia('c2c', 'U', { fileType: 1, data: new Uint8Array([1]) }, () => active);
+    if (cancel) assert.ok(!result.ok && result.cancelled);
+    else assert.ok(result.ok);
+    assert.equal(urls.length, cancel ? 1 : 2);
+    assert.ok(urls.every(url => url.endsWith('/files')));
+  }
+});

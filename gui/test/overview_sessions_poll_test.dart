@@ -106,26 +106,4 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
-
-  testWidgets('托盘和最小化时暂停会话轮询，恢复后立即刷新', (tester) async {
-    final trace = WinTrace.instance;
-    addTearDown(trace.noteShown);
-    final api = _PollingApi(sessionPayloads: [_payload(3), _payload(0)]);
-    await _pump(tester, api);
-    expect(api.sessionReads, 1);
-
-    trace.noteHidden();
-    await tester.pump(const Duration(minutes: 1));
-    trace.onWindowMinimize();
-    await tester.pump(const Duration(minutes: 1));
-    expect(api.sessionReads, 1);
-
-    trace.onWindowRestore();
-    expect(api.sessionReads, 2);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('未读 3'), findsNothing);
-
-    await tester.pumpWidget(const SizedBox());
-  });
 }

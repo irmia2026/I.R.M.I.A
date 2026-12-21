@@ -118,6 +118,18 @@ test('工具清单：speak / report / send_media 都强制显式 to', async () =
   assert.match(String(registry.get('send_media')?.description), /to 必填/u);
 });
 
+test('联络工具的地址查找与翻页引导相互衔接', async () => {
+  const { registry } = await catalog();
+  for (const name of ['speak', 'report', 'send_media']) {
+    const props = registry.get(name)?.parameters['properties'] as Record<string, { description: string }>;
+    assert.match(props['to']!.description, /read_channel\(\{\}\)/u);
+  }
+  const read = registry.get('read_channel')!.parameters['properties'] as Record<string, { description: string; minimum: number }>;
+  assert.match(read['member_ids']!.description, /user_id.*不改已读/u);
+  assert.match(read['sid']!.description, /sid.*to/u);
+  assert.equal(read['before']!.minimum, 1);
+});
+
 test('工具清单：说话的两件工具必须在模型视线内（关不掉的是能力，不是提示词）', async () => {
   const { registry } = await catalog();
   const names = registry.listForModel({ includeDestructive: true }).map((tool) => tool.name);

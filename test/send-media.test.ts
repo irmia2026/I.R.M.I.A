@@ -184,6 +184,13 @@ test('★ v76 红检：成功回执必须说"已发出 N 条"+`投递成功`；�
   assert.match(String(same.content), /^已发出 1 条 · 投递成功 · 本会话 · id=·mPLAT-3$/u,
     `to 就是本轮会话 ⇒ 回执不许再印 sid：\n${String(same.content)}`);
 
+  for (const [failReason, code] of [['getaddrinfo ENOTFOUND host', 'E_MEDIA_DNS'], ['媒体发送超时', 'E_MEDIA_UNCONFIRMED']]) {
+    const failure = toolkit(() => {}, { failReason });
+    const out = await failure.tool.handler({ path: fileName, kind: 'image', to: 'qq:c2c:USER-1' }, OPEN_CTX);
+    assert.equal(out.error?.code, code);
+    if (code === 'E_MEDIA_UNCONFIRMED') assert.match(String(out.content), /勿直接重发/u);
+  }
+
   // ⑥ 失败那一路**保持详细**（原因 + 一条都没出去），不许压
   const failing = toolkit(() => {}, { failReason: '群已解散或机器人被移出' });
   const failed = await failing.tool.handler({ path: fileName, kind: 'image', to: 'qq:c2c:USER-1' }, OPEN_CTX);

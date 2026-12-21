@@ -2151,7 +2151,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         target: null,
         label: '',
         error: `to 不是合法的会话标识：${requestedTo}。`
-          + '会话的 sid 就在你上下文里的外部会话清单里（形如 qq:c2c:<会话 id>）。',
+          + '从外部会话清单或 read_channel({}) 复制完整 sid。',
       };
     }
     // 显式发给"本轮叫醒她的那个会话"时，它仍然是**对那条消息的回复**——带上 msg_id 走
@@ -2194,19 +2194,15 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   const writePersona: ToolDefinition = {
     name: 'write_persona',
-    description:
-      '改你自己的人格资产（persona/*.md）——persona/ 唯一写通道。'
-      + 'IDENTITY.md、CONSTITUTION.md 只读；STYLE.md 只能写 proposals/STYLE.md 提提案；'
-      + 'STATE.md、RELATIONSHIPS/*.md 可直接写。给 content 整体替换，或给 old/new 只换那一段'
-      + '（改动同样记 persona/updated）；关系本格式见 SELF_BRIEF；按需层超 2KB 警告。',
+    description: 'persona/ 唯一写入口。更新 STATE.md 或 RELATIONSHIPS/*.md 优先局部替换。IDENTITY.md、CONSTITUTION.md 只读；STYLE.md 走 proposals/STYLE.md。按需层超 2KB 警告。',
     parameters: {
       type: 'object',
       properties: {
         file: {
           type: 'string',
-          description: 'persona/ 内的相对路径，必须 .md，例如 "STATE.md"、"STYLE.md"、"RELATIONSHIPS/alex.md"',
+          description: '相对 persona/ 的 .md 路径。关系本格式见 SELF_BRIEF，个人必填 identities，群必填 sessions。同一身份或 sid 只归一本，先查已有本。',
         },
-        content: { type: 'string', description: '整体替换：文件完整的新内容（与 old/new 二选一）' },
+        content: { type: 'string', description: '新建或整篇重写的完整内容，与 old/new 互斥' },
         old: { type: 'string', description: '局部替换：要被替换的原文（与 new 配对；唯一命中才动手）' },
         new: { type: 'string', description: '局部替换：替换后的新文本（空串 = 删掉这一段）' },
       },
@@ -2621,10 +2617,12 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   /** action=list：列出未触发的（含周期条的下一拍），按到期先后——每行都带 id，撤销要用它 */
   const listTimersAction = (args: Record<string, unknown>): ToolHandlerResult => {
-    // 这个动作没有自己的参数；多给的字段照旧不认（additionalProperties:false 是 schema 那一侧的事，
-    // 这里只确认入参是个对象——判据与另外两个动作同一条入口）
-    void args;
     const entries = timers.list();
+    if (args['timer_id'] !== undefined) {
+      const id = requiredString(args, 'timer_id').trim();
+      const match = entries.find(entry => entry.timerId === id);
+      return match ? okResult(describeTimer(match, true)) : errorResult(`未找到待触发定时器 ${id}`, 'E_NOT_FOUND');
+    }
     if (entries.length === 0) {
       return okResult(
         '当前没有任何未触发的定时器。布防用同一条工具的 action=set（at 一次性 / cron 周期）；'
@@ -2639,12 +2637,12 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       `定时器 ${entries.length} 个（用户向 ${ownerFacing.length} 个在前，你自己的 ${mine.length} 个在后）：`,
     ];
     if (ownerFacing.length > 0) {
-      blocks.push(`【给用户的】（日程页的周历会画它们）\n${ownerFacing.map(describeTimer).join('\n')}`);
+      blocks.push(`【给用户的】（日程页的周历会画它们）\n${ownerFacing.map(entry => describeTimer(entry)).join('\n')}`);
     }
     if (mine.length > 0) {
-      blocks.push(`【你自己的事】（不上日程页的周历）\n${mine.map(describeTimer).join('\n')}`);
+      blocks.push(`【你自己的事】（不上日程页的周历）\n${mine.map(entry => describeTimer(entry)).join('\n')}`);
     }
-    blocks.push('撤销用 action=cancel 加那一行的 id。');
+    blocks.push('查看全文用 list + timer_id，撤销用 action=cancel 加那一行的 id。');
     return okResult(blocks.join('\n'));
   };
 
@@ -2699,7 +2697,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           type: 'number',
           description: 'wait：时长（分钟，可为小数；与 seconds 同时给会相加）',
         },
-        timer_id: { type: 'string', description: 'cancel：要撤的那个 id（各动作的回执里都有）' },
+        timer_id: { type: 'string', description: 'list 查单条完整内容 / cancel 撤销' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -2724,37 +2722,22 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   // ── speak ──
 
+  const targetHint = '目标会话 sid，回复也必填。找不到时用 read_channel({}) 查。';
   const speak: ToolDefinition = {
     name: 'speak',
-    description:
-      '跟人说话用这个：整段交给它，自动断句发出去。'
-      + 'text、to 必填；to 填目标会话 sid（见外部会话清单）。例：{text:"在呢",to:"qq:c2c:OWNER"}',
-    // 描述不许写长：它进 tools 那一段（请求的缓存前缀），且 `tool-catalog` 有一条
-    // **<60 token** 的硬线（本轮口径，与另外六件一起算）。所以分段的细则
-    // （顿号不断、成对符号里不断、不足 12 字整段一条）**只写在 `chat-split.ts` 里**，
-    // 不往这里塞——那些是她写标点时自然就会写对的规则，不需要她背。
-    //
-    // **"口语化、允许残缺/倒装/省略"那一句放在 `text` 参数的描述里**（参数不进那份 <60 预算，
-    // 这是既有先例）：那句话要说清"这是聊天消息、可以不成句"，两三句才够，塞进总描述会顶破线。
-    // 但"**聊天用、不是写正式句子**"这半句必须留在总描述里——她读的第一句就是它。
-    //
-    // **两个数都由常量拼进来**（`SPEAK_TEXT_SUGGESTED_MAX` 与 `SPEAK_TEXT_MAX`），不许在描述里
-    // 手写：描述与判据必须同源。建议线同时是**说话风格目标**（用户定的 25 字、短句、像打字聊天），
-    // 不是从实测分布里挑的分位数——别照着日志里的 p90 把它放宽（那一版被纠过，见该常量的注释）。
+    description: '发口语短消息，整段交给框架自动断句。text、to 必填。例：{text:"在呢",to:"qq:c2c:OWNER"}',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
           description:
-            '要说的内容，一句话（自动断句，不必自己拆）。聊天消息：短、口语，'
-            + '允许残缺/倒装/省略。'
-            + `超 ${SPEAK_TEXT_MAX} 字直接退回（不截断）；长内容用 report。`,
+            `口语短句，允许残缺、倒装、省略。超 ${SPEAK_TEXT_MAX} 字退回，长文用 report。`,
         },
         to: {
           type: 'string',
           // 参数格只回答"填什么"：平台权限、配额与回执承诺不放在这里。
-          description: '必填：发给哪个会话（sid 见外部会话清单）；回本轮会话也要显式填它的 sid。',
+          description: targetHint,
         },
         level: {
           type: 'string',
@@ -3059,22 +3042,14 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   const report: ToolDefinition = {
     name: 'report',
-    /**
-     * v74（用户口径「desc 只留怎么调，不留该怎么想」）：**指导性内容搬到 `SELF_BRIEF` §2.1**
-     * （什么时候用、写多长、别重复发、和 speak 的分工），这里只留：干什么、参数、一行示例。
-     * 收益口径如实说：**真正省的是回执**（4 行 → 5–12 字），搬 desc 只是把它压到最小；
-     * `catalogTokens` 因此下降，腾出的额度给了 `find` 的 desc（两件同批、总数仍 ≤5500）。
-     */
-    description:
-      '发正式内容用这个：Markdown 原样保留、不切分、不限长。'
-      + 'text、to 必填；to 填目标会话 sid（见外部会话清单）。例：{text:"**进度**：42 个文件",to:"qq:group:G1"}',
+    description: '发长文、清单或代码，Markdown 原样保留、不切分。text、to 必填。例：{text:"**进度**：已完成",to:"qq:group:G1"}',
     parameters: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: '要发的内容（Markdown 原样保留，可长）' },
+        text: { type: 'string', description: '完整正文，保留换行和排版。' },
         to: {
           type: 'string',
-          description: '必填：发往哪个会话（sid 见外部会话清单）；回本轮会话也要显式填它的 sid。',
+          description: targetHint,
         },
         level: {
           type: 'string',
@@ -3176,9 +3151,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   const todo: ToolDefinition = {
     name: 'todo',
     description:
-      `省略 items 查询完整清单。传 items 写进 STATE.md 的「## ${TODO_SECTIONS[0]}」「## ${TODO_SECTIONS[1]}」两节`
+      `多步任务。省略 items 查清单，传入写 STATE.md 的「## ${TODO_SECTIONS[0]}」「## ${TODO_SECTIONS[1]}」两节`
       + '（全量替换，[] 清空）：第一项进前者，记 `- [ ]`/`- [~]`/`- [x]`。'
-      + '只动这两节，其余字节不变；两节不在就报错。',
+      + '仅改两节，缺节报错。',
     parameters: {
       type: 'object',
       properties: {
@@ -3775,42 +3750,6 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   const readChannel: ToolDefinition = {
     name: 'read_channel',
-    // 描述瘦身（2026-10-06）：当时 98/100 token —— 距硬门只剩 2 token，再顺手加半句话就会
-    // `register` 抛错、被 `buildCatalogRegistry` 记进 problems 并**跳过注册**（工具静默少一件，
-    // 只能从行为异常反推）。压到 64 的做法是**把 sid/limit 的细节挪进参数描述**
-    // （参数不进 `MAX_DESCRIPTION_TOKENS` 那份预算，而她两个都看得到：schema 与描述一起进清单）。
-    //
-    // 2026-10-08 两条口径改在这里，**细节一律进参数描述**（同一条纪律）：
-    //   • 默认那一屏 = **未读里只给"点了她的那些"+每条之前十条**（用户的原话：「未读也是只读提及
-    //     和之前十条」）——描述里只说结论（"只给点你的那些和它们之前十条"），
-    //     "之前十条""未读装得下就全给""她自己发的那条也带上下文"这三条边界跟着回执与代码注释走
-    //     （判据在 handler 里那份"五个分支"上，逐条写清了为什么）；
-    //   • 往回翻页 = 给 `before` 游标、每页 15 条、**不改已读位**——细节全在 `before` 的参数描述里。
-    // 留在描述里的每一句都仍然是**她据此决定行为**的：读什么、含她自己的话（怎么认）、
-    // 已读只按她真看过的那些推进、没有新消息时回什么（并给她出路）。
-    //
-    // **2026-10-16（v66）：`sid` 从必填变可选**——不给 sid + 不给 before ⇒ **列会话簿**
-    // （外面有哪些会话、类型、未读、最后活跃、在聊什么）。为什么要它：此刻层那张清单是
-    // **有窗口的**（私聊常驻、群聊只列她 7 天内回过话或 1 小时内有人 @ 她的），清单末尾写着
-    // 「还有 N 个会话没列」——那就必须有一个"看全部"的出口，否则那句话是空头支票。
-    // **不新增动作名**：工具清单的每个字节都是冻结前缀的成本（`catalog.ts` 那份预算），
-    // 而这一支与"读某个会话"本来就是同一件事的两种入口（一个给 sid、一个不给）。
-    // 描述仍然 ≤100 token（它是硬门，见上面那段）：加的那半句只写"怎么用"，细节在参数里。
-    //
-    // ⚠ **2026-10-17（v67）：描述与行为不符，这一处是那次修正的落点**。
-    // 行为在 `fceeffe` 已换成"默认只给**上次查看之后**的增量"（见 handler 里
-    // `incrementalWindow` 与 `prevSeq` 那两段），而描述还停在 2026-10-08 那版口径
-    // （"默认只给未读里点你的那些和它们之前十条"）——**她只能靠描述理解这条能力**，
-    // 一句错的描述会让她按旧口径去猜"为什么没给全"、进而往前翻（正是 `fceeffe` 要治的病）。
-    // 新描述逐字对齐四件事实，判据在 `test/read-channel-incremental.test.ts` ⑦ 里按**字**钉住：
-    //   (a) 默认 = "上次查看之后"的新消息，一条没有就一句话；
-    //   (b) 要翻历史是**她自己填参数**（`before`），且**翻历史不改已读**；
-    //   (c) 提及行带 `▶` 与相对时间、**旧提及明写"不是新消息"**（措辞见 `renderReadBatch` 框外那句）；
-    //   (d) **看过的标已读**（原句保留）。
-    // 代价如实说：**84 → 90 token**（硬门 100，余量 10 = `test/tool-catalog.test.ts` 那条
-    // "距硬门不足 10 token 就红"的线本身，判据是 `MAX − tokens < 10` ⇒ 10 正好不红）。
-    // 腾出来的是"每页 15 条"那半句——它本来就逐字写在 `before` 的参数描述里
-    //（参数不进 `MAX_DESCRIPTION_TOKENS` 那份预算，而她两个都看得到）。
     description:
       '看某个会话的消息（**也包括你自己说过的**，行首 `（我）`）。'
       + '不给 sid 则列出全部会话（未读、最后活跃、在聊什么）。'
@@ -3822,16 +3761,17 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       properties: {
         sid: {
           type: 'string',
-          description: '会话标识，形如 qq:group:<群 id>（见外部会话清单）。'
-            + '不给它就是"列会话簿"：返回每个会话的类型、未读数、最后活跃与在聊什么',
+          description: '传完整会话 sid 读消息。用 {} 查会话簿，返回的 sid 可直接填入发送工具的 to。',
         },
-        member_ids: { type: 'boolean', description: '官机群管理时附发言人的 user_id，默认关闭' },
+        member_ids: { type: 'boolean', description: 'QQ 官机群管理查 user_id 用 true，读取最近消息（含已读），不改已读。' },
         before: {
-          type: 'number',
-          description: '翻页游标：取**比它更早**的那些（seq，从上一屏页脚抄）。'
-            + `给了就进翻页模式：一页 ${READ_CHANNEL_PAGE_SIZE} 条、读全部历史、**不改已读**；不给就是上面那个默认`,
+          type: 'integer', minimum: 1,
+          description: '翻历史时带 sid，照抄页脚 before 的数字，取更早的消息，不改已读。',
         },
-        limit: { type: 'number', description: `这一屏最多几行（缺省 ${READ_CHANNEL_DEFAULT_LIMIT}、翻页一页 ${READ_CHANNEL_PAGE_SIZE}、上限 ${READ_CHANNEL_MAX_LIMIT}）；你自己的发言也占行、一次回复只占一行` },
+        limit: {
+          type: 'integer', minimum: 1, maximum: READ_CHANNEL_MAX_LIMIT,
+          description: `默认 ${READ_CHANNEL_DEFAULT_LIMIT} 行，翻页 ${READ_CHANNEL_PAGE_SIZE} 行。自己的发言也占行，一次回复合为一行。`,
+        },
       },
       required: [],
       additionalProperties: false,
@@ -3868,7 +3808,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         const parsed = parseSid(sid);
         if (parsed === null) {
           return errorResult(
-            `sid 不是合法的会话标识：${sid}。它就在你上下文的外部会话清单里（形如 qq:group:<群 id>）。`,
+            `sid 不是合法的会话标识：${sid}。从外部会话清单或 read_channel({}) 复制完整 sid。`,
             TOOL_ERROR_CODES.invalidArgs,
           );
         }
@@ -4035,7 +3975,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           return okResult(
             `没有新消息：${sid} 里没有取到消息`
             + '（这个会话可能还没有过消息，或者 sid 写错了一位）。'
-            + '外部会话清单上现在有哪些会话，看当前状态层那一段。',
+            + '用 read_channel({}) 查看外部会话清单并核对 sid。',
           );
         }
         // 这一屏的候选池：外部消息 + 群里动静 + 她自己的动作 + 她的行，按时间轴（**同一套排序**）
@@ -4374,19 +4314,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   // "图配文"变成一条没有文字的消息。分开两件，各做各的一件事。
   const sendMedia: ToolDefinition = {
     name: 'send_media',
-    description:
-      '把一个媒体（图片/语音/视频/文件）发给某个会话：to 必填；本机文件用 path、网上的用 url。'
-      + '一次一个文件；要配说明文字就另外调一次 speak。'
-      // **"哪条通道发得了媒体"不进描述**（2026-10-07 用户的口径）：那是通道专属的机制，
-      // 而这里的话对每条通道一起说。**做不到时不假装**——发不出去就由回执如实说清是哪条通道、
-      // 为什么不行；她据此决定要不要换个会话或换个方式，不必先背一张通道能力表。
-      + '有通道发不了媒体——回执会如实说明。'
-      // v72：能力披露进描述（实测 +31 token，单件 51 → 82，硬门 100 仍过）。它原先只在**回执**里
-      // 说，于是"先答应再发现撤不掉"这件事只在她动手**之后**才被纠正；而 `description` 是她动手
-      // 之前唯一会读到的常驻文本。判据与回执同源：回执里那串就是 `MESSAGE_ID_MARK` + id
-      // （`mediaReceiptIdLine`），`read_channel` 行尾也是同一串 ⇒ 三处同一个串。
-      // 代价：`tools` 段换代（v72 那一批），pin 见 `tool-catalog` / `read-channel-incremental` / `send-media`。
-      + '想之后撤回的话，发之前先确认这条通道会返回消息 id（回执里带 ·m<id> 才算）：不返回就别承诺能撤。',
+    description: '发图片、语音、视频或文件。to 必填，path、url 二选一。一次一件，配文另用 speak。'
+      + '先确认通道支持撤回且返回消息 id（·m<id>），否则别承诺能撤。',
     parameters: {
       type: 'object',
       properties: {
@@ -4397,7 +4326,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           enum: ['image', 'video', 'voice', 'file'],
           description: '媒体类型，默认 image',
         },
-        to: { type: 'string', description: '必填：目标会话 sid（见外部会话清单）；回本轮会话也要显式填写' },
+        to: { type: 'string', description: targetHint },
       },
       required: ['to'],
       additionalProperties: false,
@@ -4560,15 +4489,20 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             ...(fileType === 4 ? { name: basename(absolute) } : {}),
           }),
       };
-      const outcome = await mediaPoster.post(target, media);
+      const outcome = await mediaPoster.post(target, media, () => !ctx.signal.aborted);
       if (!outcome.ok) {
         options.onDeliveryFailure?.({
           where: 'send_media', target: target.url, reason: outcome.reason, sent: 0, total: 1,
         });
-        // **失败那一路保持详细**（v76 的边界，与成功那行相反）：她要知道"一条都没出去"和原因。
-        // 单条媒体只有 0/1 两种可能，所以这里写死 0 条；原因沿用通道原话（那是她判断
-        // "换条通道 / 换个会话 / 稍后再试"的唯一依据，压不得）。
-        return errorResult(`已发出 0 条 · 发送失败：${outcome.reason}`, TOOL_ERROR_CODES.notConfigured);
+        const reason = outcome.reason;
+        if (outcome.cancelled) return errorResult(reason, 'E_MEDIA_CANCELLED');
+        if (/超时|timeout|ETIMEDOUT|ECONNRESET|socket hang up|EPIPE|aborted/iu.test(reason)) {
+          return errorResult(`投递状态未知，先核对会话，勿直接重发：${reason}`, 'E_MEDIA_UNCONFIRMED');
+        }
+        if (/getaddrinfo (?:ENOTFOUND|EAI_AGAIN)/u.test(reason)) {
+          return errorResult(`域名解析失败，检查网络后再试：${reason}`, 'E_MEDIA_DNS');
+        }
+        return errorResult(`已发出 0 条 · 发送失败：${reason}`, 'E_MEDIA_DELIVERY');
       }
       // 同一条凭据判据（`deliverToSession`）：媒体没有正文，`text` 给**这一行的可读摘要**
       // ——它同样是"她发出去过"的事实，`read_channel` 的"我说过什么"里该有一行。
@@ -5009,15 +4943,18 @@ function readTodoItems(raw: unknown): TodoItem[] {
   });
 }
 
-function describeTimer(entry: StoredTimerEntry): string {
+function describeTimer(entry: StoredTimerEntry, full = false): string {
   const kind = entry.cron === undefined ? '一次性' : `周期 ${entry.cron}`;
   const skipped = entry.skipped > 0 ? `，已跳过 ${entry.skipped} 拍` : '';
   const payload = entry.payload === null || entry.payload === undefined
     ? '（无 payload）'
-    : `payload=${safeJson(entry.payload)}`;
+    : `payload=${JSON.stringify(entry.payload)}`;
+  const preview = !full && payload.length > 96
+    ? payload.slice(0, 96).replace(/[\uD800-\uDBFF]$/u, '') + '…'
+    : payload;
   // 每行自己带"是不是给用户的"（v59）：她扫一眼就知道日程页的周历会画哪几行
   const mark = isOwnerFacingTimer(entry.payload) ? '[用户向]' : '[你自己的·不上周历]';
-  return `- ${mark} ${entry.timerId} | ${kind} | 下次 ${entry.at}${skipped} | ${payload}`;
+  return `- ${mark} ${entry.timerId} | ${kind} | 下次 ${entry.at}${skipped} | ${preview}`;
 }
 
 function describeTodo(item: TodoItem): string {

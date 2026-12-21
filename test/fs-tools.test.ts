@@ -8,8 +8,10 @@
  * `..`、真的跟一遍符号链接，才能证明「拒绝」不是因为路径拼错。
  */
 
+import { offloadIfLarge } from '../src/state/blob-store.ts';
+import { createGrepTool, createFindTool } from '../src/tools/fs/search-tools.ts';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
@@ -644,6 +646,27 @@ describe('safe_read', () => {
 });
 
 describe('safe_read 的目录形态（v42：list_dir 并入这里）', () => {
+  it('单层取最新文件先筛选、排序再截断，隐藏项和下层不参与', async () => {
+    await withHarness(async h => {
+      await mkdir(join(h.root, 'logs/sub.log'), {recursive: true});
+      for (const [i, name] of ['a.log','c.log','b.log','z.txt','.private.log','sub.log/d.log'].entries()) {
+        const file = join(h.root, 'logs', name);
+        await writeFile(file, 'x'.repeat(9-i));
+        await utimes(file, 1700000000, 1700000000 + Math.min(i, 1));
+      }
+      const read = (args: Record<string, unknown>) => h.tool('safe_read').handler({path:'logs', ...args}, h.ctx);
+      const recent = await read({glob:'*.log', sort_by:'date_modified', limit:2});
+      assert.match(recent.content, /b\.log[\s\S]*c\.log/u);
+      assert.doesNotMatch(recent.content, /a\.log|z\.txt|private|sub\.log|d\.log/u);
+      assert.match(recent.content, /截断/u);
+      assert.match((await read({glob:'*', sort_by:'size', limit:1})).content, /a\.log/u);
+      assert.match((await read({glob:'none*'})).content, /无匹配/u);
+      for (const args of [{depth:2,glob:'*'}, {glob:'../*'}, {glob:42}, {sort_by:'foo'}, {path:'logs/a.log',sort_by:'size'}]) {
+        assert.equal((await read(args)).error?.code, FS_ERROR_CODES.INVALID_ARGS);
+      }
+    });
+  });
+
   it('列出类型、大小与时间，depth 控制递归', async () => {
     await withHarness(async (h) => {
       await mkdir(join(h.root, 'pkg/nested'), { recursive: true });
@@ -713,14 +736,25 @@ describe('grep（条件注册）', () => {
     }, { ripgrepPath: null });
   });
 
+  it('grep 重叠窗口只展示一份源码，保留列号和行号', async () => {
+    await withHarness(async h => {
+      const res = await h.tool('grep').handler({ pattern: 'TODO', context: 1 }, h.ctx);
+      for (const line of ['TODO first', 'middle', 'TODO last']) {
+        assert.equal(res.content.split(line).length, 2);
+      }
+      assert.match(res.content, /2:4/u);
+      assert.match(res.content, /4:4/u);
+    }, { everythingPath: null }, { runProcess: fakeRipgrep('a.ts\u00002:// TODO first\na.ts\u00003-middle\na.ts\u00004:// TODO last\n') });
+  });
+
   it('有引擎时调用它并标注 engine（解析与形状都不变）', async () => {
     await withHarness(async (h) => {
       const res = await h.tool('grep').handler({ pattern: 'TODO', context: 1 }, h.ctx);
       assert.match(res.content, /^engine: ripgrep/u);
-      assert.match(res.content, /a\.ts:2:4/u);
+      assert.match(res.content, /a\.ts\n[\s\S]*> 2:4/u);
       // 上下文行与匹配行同形：前一行带行号管道符，命中行带冒号
       assert.match(res.content, /1\| const a = 1;/u);
-      assert.match(res.content, /2: \/\/ TODO fix/u);
+      assert.match(res.content, /2:4: \/\/ TODO fix/u);
     }, { everythingPath: null }, { runProcess: fakeRipgrep('a.ts\u00001-const a = 1;\na.ts\u00002:// TODO fix\n') });
   });
 
@@ -732,8 +766,8 @@ describe('grep（条件注册）', () => {
       await writeFile(join(h.root, 'a.ts'), 'const a = 1;\n// TODO fix\nconst b = 2;\n', 'utf8');
       const res = await h.tool('grep').handler({ pattern: 'TODO', context: 1 }, h.ctx);
       assert.match(res.content, /^engine: ripgrep/u);
-      assert.match(res.content, /a\.ts:2:4/u);
-      assert.match(res.content, /2: \/\/ TODO fix/u);
+      assert.match(res.content, /a\.ts\n[\s\S]*> 2:4/u);
+      assert.match(res.content, /2:4: \/\/ TODO fix/u);
     });
   });
 
@@ -1229,7 +1263,7 @@ describe('safe_edit', () => {
           ['safe_read', '列目录的出口是 safe_read（传目录即列目录）'],
           ['depth', '递归要看 depth，这个参数名必须说出口'],
           ['limit', '条数上限要看 limit，这个参数名必须说出口'],
-          ['Get-ChildItem', '递归/隐藏/按时间排归 pwsh，这三件 safe_read 不做'],
+          ['Get-ChildItem', '隐藏项归 pwsh'],
         ] as const) {
           assert.ok(res.content.includes(needle), `回执里必须出现「${needle}」（${why}）：\n${res.content}`);
         }
@@ -1961,6 +1995,12 @@ describe('fsTools 注册', () => {
     assert.deepEqual(
       aliases.map((a) => [a.prefix, a.root]),
       [
+        ['workspace', root],
+        ['data/workspace', root],
+        ['data/browser', join(root, 'data', 'browser')],
+        ['data/subagents', join(root, 'data', 'subagents')],
+        ['data/skills', join(root, 'data', 'skills')],
+        ['data/persona', join(root, 'data', 'persona')],
         ['MEMORIES', join(root, 'data', 'workspace', 'MEMORIES')],
         ['diary', join(root, 'data', 'workspace', 'diary')],
         ['persona', join(root, 'data', 'persona')],
@@ -1975,11 +2015,13 @@ describe('fsTools 注册', () => {
     // 内容寻址的 blob 指针也优先取框架保存的真实文件。
     assert.deepEqual(
       aliases.filter((a) => a.mode !== undefined).map((a) => [a.prefix, a.mode]),
-      [['blobs', 'alias-first'], ['skills', 'alias-first'], ['.agents/skills', 'alias-first']],
+      [
+        ...['workspace', 'data/workspace', 'data/browser', 'data/subagents', 'data/skills', 'data/persona']
+          .map(prefix => [prefix, 'always']),
+        ['blobs', 'alias-first'], ['skills', 'alias-first'], ['.agents/skills', 'alias-first'],
+      ],
     );
-    // 别名表**刻意不含 workspace/**：仓库根真的有一个同名目录（http_download 的落点），
-    // 别名它会制造歧义——那个问题归"描述说清根在哪"，不归别名表。
-    assert.equal(aliases.some((a) => a.prefix.toLowerCase() === 'workspace'), false);
+    assert.equal(aliases.some(a => a.prefix === 'data'), false, '不能把整个数据根暴露为别名');
   });
 
   it('别名：首段命中且主根没有这个目标时才改写', async () => {
@@ -2083,15 +2125,15 @@ describe('fsTools 注册', () => {
     });
   });
 
-  it('完整前缀 data/workspace/MEMORIES/ 照旧解析到主根（别名不参与）', async () => {
+  it('完整前缀 data/workspace/MEMORIES/ 指向生效工作根，避免再嵌套 data/workspace', async () => {
     await withHarness(async (h) => {
-      const memoryDir = join(h.root, 'data', 'workspace', 'MEMORIES');
+      const memoryDir = join(h.root, 'MEMORIES');
       await mkdir(memoryDir, { recursive: true });
       await writeFile(join(memoryDir, 'facts.md'), '完整前缀这一份\n', 'utf8');
 
       const env = createEnv({ dataDir: join(h.root, 'data') }, { now: () => new Date(0) });
       const full = 'data/workspace/MEMORIES/facts.md';
-      assert.equal(expandAliases(full, env.pathAliases(h.ctx), h.root), full, '首段是 data，不该被改写');
+      assert.equal(expandAliases(full, env.pathAliases(h.ctx), h.root), join(memoryDir, 'facts.md'));
 
       const result = await h.tool('safe_read').handler({ path: full }, h.ctx);
       assert.equal(result.isError, undefined);
@@ -2515,5 +2557,165 @@ describe('参数契约与默认值（照 devkit 对齐）', () => {
       const listArgs = calls.at(-1) ?? [];
       assert.equal(listArgs[listArgs.indexOf('-n') + 1], '100', '默认值保持 100（与源同值）');
     }, { everythingPath: 'C:\\fake\\es.exe' }, { runProcess: fakeEs });
+  });
+});
+
+describe('结构化搜索和续读', () => {
+  it('先完整解析 500 行，再裁切预览，保留花括号 glob', async () => {
+    await withHarness(async h => {
+      const res = await runProcessDefault(process.execPath, ['-e',
+        "for(let i=1;i<=500;i++)console.log('a.ts'+String.fromCharCode(0)+i+':MARKER '+'x'.repeat(50))",
+      ], { timeoutMs: 10000 });
+      let args: string[] = [];
+      const env = createEnv({}, { runProcess: async (_cmd, argv) => { args = argv; return res; } });
+      const tool = createGrepTool(env, { available: true, command: 'rg', label: 'test', reason: '' });
+      const r = await tool.handler({ pattern: 'MARKER', glob: '*.{ts,js},*.md', max_results: 500 }, h.ctx);
+      assert.match(r.content, /命中 500 处 \/ 文件 1 个/u);
+      assert.match(r.content, /已展示/u);
+      assert.doesNotMatch(r.content, /已达上限/u);
+      assert.deepEqual(args.filter((_, i) => args[i-1] === '--glob'), ['*.{ts,js}', '*.md']);
+    });
+  });
+
+  it('采集过大时明确失败', async () => {
+    const res = await runProcessDefault(process.execPath,
+      ['-e', 'process.stdout.write("x".repeat(8388609))'], { timeoutMs: 10000 });
+    assert.equal(res.failed, true);
+    assert.match(res.stderr, /8 MiB/u);
+  });
+
+  it('Everything 限量只报下限，旧版不支持计数开关时完整统计', async () => {
+    await withHarness(async h => {
+      const calls: string[][] = [];
+      const env = createEnv({}, { runProcess: async (_cmd, argv) => {
+        calls.push(argv);
+        const count = argv.includes('-get-result-count');
+        const stdout = Array.from({ length: argv.includes('-n') ? 1 : 263 },
+          (_, i) => join(h.root, 'record-' + i + '.ts')).join('\r\n');
+        return { code: count ? 6 : 0, stdout: count ? '' : stdout, stderr: '', failed: count, timedOut: false };
+      } });
+      const tool = createFindTool(env, { available: true, command: 'es', label: 'test', reason: '' });
+      const args = { pattern: '*.ts', sort_by: 'size', order: 'desc' };
+      const first = await tool.handler({ ...args, max_results: 1 }, h.ctx);
+      assert.match(first.content, /至少 1 个/u);
+      assert.ok(calls[0]!.includes('size-descending'));
+      const total = await tool.handler({ ...args, max_results: 0 }, h.ctx);
+      assert.match(total.content, /命中 263 个/u);
+      assert.equal(calls.length, 3);
+      assert.ok(!calls[2]!.includes('-n'));
+    });
+  });
+
+  it('本地扫描先排序再取第一条', async () => {
+    await withHarness(async h => {
+      await writeFile(join(h.root, 'small.txt'), '1');
+      await writeFile(join(h.root, 'large.txt'), '123456');
+      const tool = createFindTool(createEnv(), null);
+      for (const order of ['asc','desc']) {
+        const r = await tool.handler({ pattern: '*.txt', order, sort_by: 'size', max_results: 1 }, h.ctx);
+        assert.match(r.content, order === 'desc' ? /large\.txt/u : /small\.txt/u);
+      }
+    });
+  });
+
+  it('外置结果逐页恢复，单页不会再次外置', async () => {
+    await withHarness(async h => {
+      const dataDir = join(h.root, 'data');
+      const raw = 'abc😊长行'.repeat(12000) + '\r\nEND';
+      const ref = await offloadIfLarge(raw, { dataDir });
+      const path = 'blobs/' + ref.contentRef!.blobId;
+      let cursor: string | undefined;
+      let recovered = '';
+      for (let i = 0; i < 50; i++) {
+        const page = await h.tool('safe_read').handler({ path, cursor }, h.ctx);
+        assert.equal(page.isError, undefined, page.content.slice(0, 120));
+        assert.equal((await offloadIfLarge(page.content, { dataDir })).contentRef, undefined);
+        const boundary = page.content.indexOf('\n');
+        recovered += page.content.slice(boundary + 1);
+        cursor = /cursor=(b-[a-f0-9-]+)/u.exec(page.content.slice(0, boundary))?.[1];
+        if (!cursor) break;
+      }
+      assert.equal(recovered === raw, true);
+    });
+  });
+
+  it('超长行逐页无损拼接，游标不可跨版本或混用范围', async () => {
+    await withHarness(async h => {
+      const raw = '中文😊abc'.repeat(2400);
+      const path = 'long.txt';
+      await writeFile(join(h.root, path), raw);
+      const tool = h.tool('safe_read');
+      let cursor: string | undefined;
+      let first: string | undefined;
+      let recovered = '';
+      for (let i = 0; i < 15; i++) {
+        const r = await tool.handler({ path, cursor }, h.ctx);
+        assert.equal(r.isError, undefined);
+        recovered += r.content.split('\n')[1]!.split('│ ')[1];
+        cursor = /cursor=(r-[a-f0-9-]+)/u.exec(r.content)?.[1];
+        if (!cursor) break;
+        first ??= cursor;
+      }
+      assert.ok(first);
+      assert.equal(recovered === raw, true);
+      assert.equal((await tool.handler({ path, cursor: first, offset: 1 }, h.ctx)).isError, true);
+      await writeFile(join(h.root, path), raw + 'changed');
+      assert.equal((await tool.handler({ path, cursor: first }, h.ctx)).isError, true);
+      await writeFile(join(h.root, path), 'x'.repeat(8388609));
+      assert.equal((await tool.handler({ path, tail: 1 }, h.ctx)).isError, true);
+    });
+  });
+});
+
+describe('编辑工具与读取工具的行号一致', () => {
+  it('文件末尾有换行时，回执的末行直接用于下一次插入', async () => {
+    await withHarness(async h => {
+      const path = 'rows.txt';
+      const file = join(h.root, path);
+      await writeFile(file, 'x\r\n'.repeat(53));
+      const edit = h.tool('safe_edit');
+      const replace = await edit.handler({ path, old: 'x', new: 'first', occurrence: 1 }, h.ctx);
+      assert.match(replace.content, /行数 53 → 53/u);
+      const insert = await edit.handler({ path, mode: 'insert_at_line', line: 53, new: 'tail' }, h.ctx);
+      assert.match(insert.content, /行数 53 → 54/u);
+      const tail = await h.tool('safe_read').handler({ path, tail: 1 }, h.ctx);
+      assert.match(tail.content, /54│ tail/u);
+    });
+  });
+
+  it('追加保留原换行，不凭空加空白行，混用范围及漏传 new 均拒绝', async () => {
+    await withHarness(async h => {
+      const path = 'notes.md';
+      const file = join(h.root, path);
+      const edit = h.tool('safe_edit');
+      for (const [before, added, expected] of [
+        ['', '第一行', '第一行'], ['a', 'b', 'a\nb'], ['a\n', 'b\n', 'a\nb\n'],
+        ['a\r\n', 'b\nc', 'a\r\nb\r\nc\r\n'], ['a\n\n', 'b', 'a\n\nb\n'],
+      ] as const) {
+        await writeFile(file, before);
+        const result = await edit.handler({ path, mode: 'append', new: added }, h.ctx);
+        assert.equal(result.isError, undefined, result.content);
+        assert.equal(await readFile(file, 'utf8'), expected);
+      }
+      for (const args of [{ old: 'a' }, { mode: 'append', line: 3, new: 'b' }, { mode: 'append', new: '' }]) {
+        assert.equal((await edit.handler({ path, ...args }, h.ctx)).isError, true);
+      }
+      assert.equal(await readFile(file, 'utf8'), 'a\n\nb\n');
+    });
+  });
+
+  it('同一文件的路径写法不同仍依次叠加，失败整批不写', async () => {
+    await withHarness(async h => {
+      const file = join(h.root, 'target.txt');
+      await writeFile(file, 'A\n');
+      const batch = h.tool('multi_edit');
+      const edits = [{ file: 'target.txt', old: 'A', new: 'B' }, { file, old: 'B', new: 'C' }];
+      const fail = await batch.handler({ edits: [...edits, { file, old: 'absent', new: 'D' }] }, h.ctx);
+      assert.equal(fail.isError, true);
+      assert.equal(await readFile(file, 'utf8'), 'A\n');
+      const ok = await batch.handler({ edits }, h.ctx);
+      assert.match(ok.content, /2 处编辑 · 行数 1 → 1/u);
+      assert.equal(await readFile(file, 'utf8'), 'C\n');
+    });
   });
 });

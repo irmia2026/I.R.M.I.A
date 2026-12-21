@@ -10,6 +10,10 @@
  * 而不是等它被某个 turn 认领。
  */
 
+import { execFileSync, spawnSync } from 'node:child_process';
+import { canReuseImage, prepareImageBytes } from '../src/media/context-image.ts';
+import { ensureAttachment, readAttachmentImage } from '../src/channel/attachment-store.ts';
+import { serializeRequest } from '../src/model/transport/request-body.ts';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -573,7 +577,109 @@ test('真链路：turn 运行期间到达的图，同一 turn 的**下一拍**�
   assert.ok(second.includes('input_image'), '**同一 turn 的下一拍**必须带图（主修的那一条）');
   assert.ok(second.includes('data:image/jpeg;base64,'), '带进去的是宿主 loader 给的 data URL');
 
+  // 持久化路径：下一轮从 step/start 读取首次选择；不能在日志保存 base64。
+  const recorded = (await rig.readAll()).filter(e => e.type === 'step/start');
+  const receipt = recorded.at(-1)?.data.historyImages;
+  assert.match(receipt?.[0]?.hashes[0] ?? '', /^[0-9a-f]{64}$/);
+  assert.ok(!JSON.stringify(recorded).includes('base64,'));
+  rig.restart();
+  rig.write('wake/manual', {note:'再看看', person:'用户', dedupeKey:'k-next'});
+  await rig.loop().tickOnce();
+  assert.ok(JSON.stringify(requests[2]).includes('data:image/jpeg;base64,'));
+
   // 留痕：这一张进得去，不该有 skip/compress 的痕（只有 stdout 那行诊断）
   const traces = (await rig.readAll()).filter((event) => event.type === 'image/trace');
   assert.deepEqual(traces, [], '进得去就不留"没进"的痕（留痕不该变成噪音）');
+});
+
+const python = process.env['IRMIA_IMAGE_PYTHON'] || (process.platform === 'win32' ? 'python' : 'python3');
+const pillow = spawnSync(python, ['-I', '-c', 'from PIL import Image'], { windowsHide: true }).status === 0;
+function fixture(script: string, ...args: string[]): Buffer {
+  return execFileSync(python, ['-I', '-c', 'from PIL import Image; import sys; ' + script, ...args], { windowsHide: true });
+}
+
+test('附件保留原图，长透明图按视觉预算处理，read_channel 可读取同一个副本', { skip: !pillow }, async t => {
+  const rig = await makeRig(t);
+  const url = 'https://example.org/image.png';
+  const bytes = fixture("Image.new('RGBA',(600,5500),(30,80,120,128)).save(sys.stdout.buffer,'PNG')");
+  const result = await ensureAttachment(rig.dir, url, { fetchImpl: async () => new Response(new Uint8Array(bytes)) });
+  assert.equal(result.compressed, true);
+  assert.deepEqual(readFileSync(attachmentPath(rig.dir, url)), bytes);
+  const read = readAttachmentImage(rig.dir, { source: 'remote', key: url, mime: 'image/png' });
+  assert.ok(read.ok && read.path);
+  assert.equal(read.image.dataUrl, 'data:' + read.image.mediaType + ';base64,' + readFileSync(read.path).toString('base64'));
+  fixture("im=Image.open(sys.argv[1]); assert im.height<=4096 and im.width<=600 and im.convert('RGBA').getpixel((0,0))[3]==128", read.path);
+  assert.equal(readAttachmentImage(rig.dir, { source: 'remote', key: url, mime: 'image/png' }, 15).ok, false);
+});
+
+test('工具图片只处理首次，重启并替换原文件后请求继续复用冻结的图', { skip: !pillow }, async t => {
+  const requests: string[] = [];
+  const rig = await makeRig(t, { modelFor: () => 'fake-model', stream: async (r: unknown) => {
+    requests.push(JSON.stringify(r));
+    return textStreamResult('收到');
+  } });
+  const file = join(rig.dir, 'tool.png');
+  fixture("Image.new('RGB',(2000,1200),'white').save(sys.argv[1],compress_level=0)", file);
+  assert.ok(readFileSync(file).length > 1_500_000);
+  rig.write('image/attached', { key: file, mime: 'image/png', callId: 'tool' });
+  rig.write('wake/manual', { note: '看图', person: '用户', dedupeKey: 'first' });
+  await rig.loop().tickOnce();
+  const data = requests[0]?.match(/data:image\/[a-z]+;base64,[a-zA-Z0-9+/=]+/)?.[0];
+  assert.ok(data);
+  fixture("Image.new('RGB',(100,100),'black').save(sys.argv[1])", file);
+  rig.restart();
+  rig.write('wake/manual', { note: '继续', person: '用户', dedupeKey: 'second' });
+  await rig.loop().tickOnce();
+  assert.ok(requests.at(-1)?.includes(data) && requests.length >= 2);
+});
+
+test('EXIF 转正、浏览器网格不变、小图复用、无法解码时可回退', { skip: !pillow }, async t => {
+  const rig = await makeRig(t);
+  const jpeg = fixture("im=Image.new('RGB',(100,200)); ex=im.getexif(); ex[274]=6; im.save(sys.stdout.buffer,'JPEG',exif=ex)");
+  const corrected = await prepareImageBytes(jpeg);
+  assert.ok(corrected);
+  fixture("import io,base64; im=Image.open(io.BytesIO(base64.b64decode(sys.argv[1]))); assert im.size==(200,100)", corrected.dataUrl.split(',')[1]!);
+  const file = join(rig.dir, 'screen.png');
+  fixture("Image.new('RGB',(1920,1080),'white').save(sys.argv[1],compress_level=0)", file);
+  const browser = await prepareImageBytes(readFileSync(file), true);
+  assert.ok(browser);
+  fixture("import io,base64; im=Image.open(io.BytesIO(base64.b64decode(sys.argv[1]))); assert im.size==(1920,1080)", browser.dataUrl.split(',')[1]!);
+  assert.equal(await prepareImageBytes(fixture("Image.new('RGB',(18,18)).save(sys.stdout.buffer,'PNG')")), null);
+  assert.equal(await prepareImageBytes(jpeg.subarray(0, 36)), null);
+});
+
+test('DeepSeek 请求按 UTF-8 字节拦截超限，其他地址不受限', () => {
+  const body = { text: '图'.repeat(16 * 1024 * 1024) };
+  assert.throws(() => serializeRequest('https://api.deepseek.com/v1/responses', body), { code: 'request_too_large' });
+  assert.ok(serializeRequest('https://example.org/v1/responses', body).length > body.text.length);
+});
+
+test('没有 Python 时不阻断小附件原件读取', async t => {
+  const rig = await makeRig(t);
+  const old = process.env['IRMIA_IMAGE_PYTHON'];
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/w8AAgMBAp83n0kAAAAASUVORK5CYII=', 'base64');
+  try {
+    process.env['IRMIA_IMAGE_PYTHON'] = join(rig.dir, 'no-python');
+    const url = 'https://example.org/tiny.png';
+    await ensureAttachment(rig.dir, url, { fetchImpl: async () => new Response(new Uint8Array(bytes)) });
+    const read = readAttachmentImage(rig.dir, { source: 'remote', key: url, mime: 'image/png' });
+    assert.ok(read.ok && read.image.dataUrl.endsWith(bytes.toString('base64')));
+  } finally {
+    if (old === undefined) delete process.env['IRMIA_IMAGE_PYTHON'];
+    else process.env['IRMIA_IMAGE_PYTHON'] = old;
+  }
+});
+
+test('小图快速通道跳过无须处理的常规 JPEG 和 PNG，方向信息、长图和截断段仍走解码器', { skip: !pillow }, () => {
+  for (const format of ['JPEG', 'PNG']) {
+    const image = fixture("Image.new('RGB',(800,600)).save(sys.stdout.buffer,sys.argv[1])", format);
+    assert.equal(canReuseImage(image), true);
+    const tall = fixture("Image.new('RGB',(400,5000)).save(sys.stdout.buffer,sys.argv[1])", format);
+    assert.equal(canReuseImage(tall), false);
+    const rotated = fixture("im=Image.new('RGB',(30,50)); ex=im.getexif(); ex[274]=6; im.save(sys.stdout.buffer,sys.argv[1],exif=ex)", format);
+    assert.equal(canReuseImage(rotated), false);
+  }
+  const broken = Buffer.alloc(64);
+  broken.set([255, 216, 255, 224, 255, 255]);
+  assert.equal(canReuseImage(broken), false);
 });

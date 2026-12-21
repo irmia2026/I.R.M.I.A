@@ -227,7 +227,24 @@ export interface ChannelRenderContext {
   personLabel?: string;
 }
 
+/** 首次渲染的实际入选结果，空列表也冻结。日志不写图片字节。 */
+export interface HistoryImageDecision {
+  seq: number;
+  hashes: string[];
+}
+
+// 本轮实际钉住的单个 user 条目。members 按正文顺序排列，不等于整批认领列表。
+export interface WakePlacement {
+  beforeSeq: number;
+  wakeSeq: number;
+  members: number[];
+}
+
 export interface StepStart extends EventEnvelope<'step/start', {
+  wakePlacement?: WakePlacement;
+  historyImages?: HistoryImageDecision[];
+  /** 首次渲染的外部消息头。named 引用本步 channelRender，false 固定裸地址。 */
+  channelHeaders?: Array<{ seq: number; named: boolean }>;
   relationshipScope?: string | null;
   affect?: AffectStepReceipt;
   /** 独立亲密层的本步渲染收据；老日志与关闭/非私聊轮次没有。 */
@@ -1224,6 +1241,7 @@ export interface TimerCancelled extends EventEnvelope<'timer/cancelled', { timer
 // ──────────────────────────────── 预算 ────────────────────────────────
 
 export interface BudgetConsumed extends EventEnvelope<'budget/consumed', {
+  prefixAudit?: import('../model/prefix-audit.ts').PrefixAudit;
   /** Auxiliary affect light evaluation: account tokens without changing global failStreak. */
   affectEvaluation?: true;
   /** Auxiliary intimacy light judgement (separate from affect for audit). */

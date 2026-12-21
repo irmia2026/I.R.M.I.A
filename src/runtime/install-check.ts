@@ -233,7 +233,8 @@ function ensureTodo(dataDir: string): boolean {
   const parsed = extractTodoItems(stateText);
   const item: TodoItem = { content: INSTALL_CHECK_TASK, status: 'pending' };
   const planned = planTodoWrite(stateText, [...parsed.items, item]);
-  if (!planned.ok || !planned.changed) return false;
+  if (!planned.ok) throw new Error(planned.message);
+  if (!planned.changed) return false;
   atomicWrite(statePath, planned.text);
   return true;
 }
@@ -291,6 +292,7 @@ export async function ensureInstallCheck(options: EnsureInstallCheckOptions): Pr
 
   const lines = [
     '# 安装自检',
+    '<!-- install-check: receipt-v1 -->',
     '',
     `生成时间：${options.now().toISOString()}`,
     `总体：${needsAttention ? '需要处理' : '全部可用'}`,
@@ -313,15 +315,33 @@ export async function ensureInstallCheck(options: EnsureInstallCheckOptions): Pr
     '',
   ];
   const checkPath = join(options.dataDir, 'workspace', INSTALL_CHECK_FILE);
-  atomicWrite(checkPath, lines.join('\n'));
-  let todoAdded = false;
+  // 待办是可销项的工作，不是持久去重标记。安装器会重写 profile，故按数据目录记账。
+  // 老版本先写检查单再加待办，已有生成单视为已提醒。不要碰用户保留或改过的任务。
+  const receipt = join(options.dataDir, 'install-check-reminded.json');
+  const previous = existsSync(checkPath) ? readFileSync(checkPath, 'utf8') : '';
+  const legacy = previous.startsWith('# 安装自检') && previous.includes('检查单路径：')
+    && !previous.includes('<!-- install-check: receipt-v1 -->');
+  const reminded = existsSync(receipt);
   const errors: string[] = [];
+  let todoAdded = false;
+  const fresh = !reminded && !legacy;
+  // 生成时间指最近一次报告内容变更，普通重启不再触碰工作区文件。
+  const text = lines.join('\n');
+  const unchanged = previous.replace(/^生成时间：.*$/mu, '') === text.replace(/^生成时间：.*$/mu, '');
+  if (!unchanged) atomicWrite(checkPath, text);
   try {
-    todoAdded = ensureTodo(options.dataDir);
+    if (fresh) todoAdded = ensureTodo(options.dataDir);
+    if (!reminded) {
+      atomicWrite(receipt, JSON.stringify({
+        recordedAt: options.now().toISOString(),
+        source: legacy ? 'legacy-check' : todoAdded ? 'created' : 'existing-todo',
+      }) + '\n');
+    }
+    options.write?.(`[安装自检] persona/STATE.md → 首步[当前状态]：${todoAdded ? '首次加入自检待办' : '已提醒，不再补写'}`);
   } catch (error) {
-    errors.push(`写 Todo 失败：${error instanceof Error ? error.message : String(error)}`);
+    errors.push(`记录自检提醒失败：${error instanceof Error ? error.message : String(error)}`);
   }
   for (const line of errors) options.write?.(`[安装自检] ${line}`);
-  options.write?.(`[安装自检] 已生成 ${checkPath}；${needsAttention ? '有待处理项' : '全部可用'}`);
+  options.write?.(`[安装自检] ${unchanged ? '沿用' : '已生成'} ${checkPath}；${needsAttention ? '有待处理项' : '全部可用'}`);
   return { found: true, checkPath, needsAttention, todoAdded, errors, relationshipMigration };
 }

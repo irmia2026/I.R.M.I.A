@@ -970,7 +970,7 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
       type: 'object',
       properties: {
         url: { type: 'string', description: '目标 http/https 绝对地址' },
-        body: { type: 'string', description: '请求体；传对象会自动序列化为 JSON' },
+        body: { type: 'string', description: '请求体字符串，JSON 请先序列化' },
         content_type: { type: 'string', description: 'Content-Type，默认 application/json' },
         max_chars: { type: 'integer', description: `返回正文最大字符数，默认 ${DEFAULT_MAX_CHARS}` },
         headers: { type: 'object', description: '附加请求头（键值字符串）' },

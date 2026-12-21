@@ -15,7 +15,7 @@
  * 4. 配对完整：input 内每个 function_call 必须配对 function_call_output（开放 call 断言）。
  * 5. 遮蔽点冻结：compaction/summary 之后，被覆盖区间恒渲染为摘要形态。
  */
-import type { AppEvent, ChannelMessage, ChannelRenderContext, ModelLane } from '../log/types.js';
+import type { AppEvent, InputClaimed, TurnStart, WakePlacement, ChannelMessage, ChannelRenderContext, ModelLane } from '../log/types.js';
 import { humanAskSourceOf, isImageAttachment, contextImageAdmission, contextImageMimeAllowed, JOB_WAKE_EXCERPT_CHARS } from '../log/types.ts';
 import type { ContextImageChosen } from '../log/types.ts';
 import { noteForFlagged, ruleNoteFor, type InjectionWarnFacts } from '../channel/injection.ts';
@@ -2142,7 +2142,9 @@ import { orderToolBatchEvents } from './tool-batch-events.ts';
 // v112: now-layer session list gets per-type quotas — at most 3 private + 3 group chats; frequency top-3 is per type.
 // v113: file relationship-book cards accumulate and freeze inside the context window (no current-scope filtering); legacy event-book cards keep old scope filter.
 // v114: desktop SELF_BRIEF master 2026-12-16 14:58 — §7 rewritten (facts auto-maintained; episodes append-only; STATE editable from context; relationship updates only in idle/compaction windows).
-export const RENDER_VERSION = '114';
+// v116：冻结首次入选的历史图片，电脑和浏览器观察仅在尾部出现。
+// v118：按开轮首步收据恢复历史唤醒位置和实际合并成员。
+export const RENDER_VERSION = '118';
 
 // ──────────────── MCP 常驻索引那一段：唯一来源是日志里的快照（v46） ────────────────
 
@@ -2309,22 +2311,10 @@ export const LAYER_RULES = {
 } as const;
 
 // ──────────────────────────────── 此刻层：段头与字段 ────────────────────────────────
-/**
- * 此刻层的段头（两行，2026-10-02 用户给的原话，逐字）。
- *
- * 它同时是一句**归属声明**：下面这一整段是框架提供的，不是谁在跟她说话。所以它必须排在最前面，
- * 且不能与任何人的话混在同一行里——她（与事后读日志的人）要能一眼分清"这段是谁说的"。
- *
- * 第一行 = 18 个破折号 + `以下为框架提供的此刻层`（11 字）+ 22 个破折号，共 51 字符：
- * 照原话一字不动，测试里那一条逐字断言按这三个数锁着。
- *
- * **2026-10-12 v56 改的是它的第一行**（用户：「提示词里**每一层都要有明确的分割线**……
- * 不然容易看串」）：那一行从"18 破折号 + 以下为框架提供的此刻层 + 22 破折号"换成统一的
- * 分割线 `────【此刻】────`（`layerRule`，与其余各层同一套写法）——**换的是分割线本身**，
- * 下面那行说明仍是原话、一个字节没动。旧那句"51 字符"的逐字断言随之作废（见测试）。
- */
-export const NOW_LAYER_BANNER = [
-  LAYER_RULES.now,
+// 两种形态共用明确的层边界。首步与差分基线保留完整归属说明，续步省略说明。
+export const NOW_LAYER_BANNER = LAYER_RULES.now;
+export const NOW_LAYER_FULL_BANNER = [
+  NOW_LAYER_BANNER,
   '（身为本机Agent应当自己领会，但并不与用户、话题、任务直接相关，非必要时也不需要特别与用户提及的信息）',
 ].join('\n');
 
@@ -2392,12 +2382,7 @@ export const TURN_BLOCK_BANNER = [
 export const TASK_TITLE_CHARS = 80;
 
 /**
- * 单次模型请求里默认最多带几张图片。
- *
- * 图片比文字贵得多：v110 起每张图只进入产生它之后的下一次请求（见 `pickImages`），不再每轮
- * 重发旧图；一次请求里若同时到多张，仍用这个上限兜底。取 2 是"够用又不失控"的数——她真正
- * 要"亲眼看"的通常是刚收到的那张（表情包、截图），再往前的图有 `vision_read` 的转述与
- * 本地文件兜底。
+ * 每步新增的历史图片名额。已冻结的图片及操作观察不占用该名额。
  */
 export const IMAGE_INJECT_MAX = 2;
 
@@ -2445,7 +2430,9 @@ function segmentOfItems(items: readonly InputItem[]): ContextSegment & { items: 
   let bytes = 0;
   for (const item of items) {
     const text = itemText(item);
-    tokens += estimateTokens(text);
+    const cost = estimateTokens(text);
+    measuredTokens.set(item, cost);
+    tokens += cost;
     bytes += Buffer.byteLength(text, 'utf8');
   }
   return {
@@ -2460,6 +2447,12 @@ function segmentOfItems(items: readonly InputItem[]): ContextSegment & { items: 
 // ── DS Responses API 的 input item 形状（子集，与 ds-client 对齐） ──
 
 /** 图片块：`image_url` 是 data URL（字节由宿主注入的 loader 提供，渲染层自己不读文件） */
+export const imageDigests = new WeakMap<InputImagePart, string>();
+const measuredTokens = new WeakMap<InputItem, number>();
+export function itemTokens(item: InputItem): number {
+  return measuredTokens.get(item) ?? estimateTokens(itemText(item));
+}
+
 export interface InputImagePart {
   type: 'input_image';
   image_url: string;
@@ -2726,8 +2719,9 @@ export interface RenderInput {
    * 关在注入点之外，是为了让「渲染层不碰文件系统」这条实现约束继续成立，测试也能拿一个
    * 假 loader 精确断言图片到底进没进上下文。缺省/undefined = 本次渲染不带图片。
    */
+  historyImages?: import('../channel/history-images.ts').HistoryImages;
   loadImage?: ((ref: RenderImageRef) => ContextImageChosen | null) | null;
-  /** 最多把几张图片放进上下文（默认 IMAGE_INJECT_MAX；0 = 一张都不放，全走文字与读图工具） */
+  /** 每步最多新增几张历史图片（默认 IMAGE_INJECT_MAX；0 = 一张都不放，全走文字与读图工具） */
   maxContextImages?: number;
   /**
    * **思维链回传的上限与范围**（v73；v68 那顶"最近 3 条 / 单条 20k"的帽子已废，见文件头 v73 那一篇）。
@@ -2751,13 +2745,7 @@ export interface RenderInput {
    * 而 render 是纯函数（缓存铁律 1）——它不读文件、不查会话簿。真源只有一处
    * （sessions.ts 的 `resolveSessionName`），这里只接收结论。
    *
-   * ⚠ **v76 起它只作用于"本轮那条"**（见 `renderEvents` 的 `contextFor`）：`pinnedWake` 钉住的
-   * 那条唤醒、或老调用点走 `wakeEvent` 通道的那条**本轮新输入**。**历史唤醒一律不吃它**
-   * （传了也按 `undefined` 渲染）——否则一份上下文套全部历史，通道轮与心跳轮交替时历史逐字节
-   * 不同、前缀缓存整段作废（`_research/KV-AUDIT-2026-10-21.md` 的 P0 就是这么写的）。
-   * v32 想要的那句"本轮通道消息带名字"因此**从 v76 起真的生效**；历史里的 `person=` 仍是裸
-   * openid（这是刻意的：那不是这一轮的事）。
-   *
+   * 只用于本轮唤醒首次显示。历史从对应 step/start 取首次快照，不查当前通讯录。
    * 缺省时渲染退回 openid（与旧行为一致），所以重放/诊断场景不传也照常工作。
    */
   channelRender?: RenderChannelContext | null;
@@ -2821,7 +2809,13 @@ export interface RenderInput {
   previousNowLayer?: string | null;
 }
 
+type HistoryImageDecision = import('../log/types.ts').HistoryImageDecision;
 export interface RenderedRequest {
+  /** 随 step/start 记录，仅含本步新决定的事件编号和内容指纹。 */
+  historyImages?: HistoryImageDecision[];
+  /** 仅宿主记录，不发给模型。 */
+  wakePlacement?: WakePlacement;
+  channelHeaders?: Array<{ seq: number; named: boolean }>;
   model: string;
   instructions: string;
   input: InputItem[];
@@ -2847,14 +2841,7 @@ export interface RenderedRequest {
   /**
    * **这一步改写了哪几条"已经发出去过"的历史 item**（v70，P1-02 / P1-03；**观测字段，不进请求体**）。
    *
-   * 思维链窗口（v68）与图片窗口都会在第 N+1 条到达时挤掉最老那条——那一条在之前几步的请求里
-   * 已经发过了，所以它一变，**它之后的一切重编码**（KV 前缀命中的分界线就在它那里）。铁律 2
-   * "只追加"在这两处被有界窗口咬出洞来，这份读数的职责就是**不许那件事静默发生**：空 = 这一步
-   * 一条都没改写；非空 = 这几条（`seq` 指得到原话），口径与"为什么取消不了"写在
-   * {@link WindowRewrites} 的注释里。
-   *
-   * 它与 `nowLayerFull` 同一条纪律：**不参与序列化**（`ds-client.buildRequestBody` 的白名单里
-   * 没有它）⇒ 加它本身不改请求字节；它是事件的纯函数 ⇒ 重放/预览读到同一个答案。
+   * v116 起新增图片不驱逐旧图。对照使用中的历史副本检测缺失，避免静默改写前缀。
    */
   windowRewrites: WindowRewrites;
   /**
@@ -3095,6 +3082,29 @@ export function render(input: RenderInput): RenderedRequest {
   // v113：文件化关系本卡按用户设计在**当前上下文窗口内冻结累积**——A 首次说话注入 A 卡，
   // B 首次说话追加 B 卡；之后切换回 A 时，A/B 卡都留在原位，不再按当前 scope 隐藏/重现。
   // 旧事件本（无 source 或 source:'legacy'）保留 v103 的 scope 过滤，旧日志回放字节不变。
+  // 只冻结展示，权限和回投仍走实时通道。升级前已在历史中的裸地址不批量补写。
+  const headers = new Map<number, RenderChannelContext | undefined>();
+  const channelHeaders: NonNullable<RenderedRequest['channelHeaders']> = [];
+  let legacyThrough = coveredUpToSeq;
+  for (const e of events) {
+    if (e.type !== 'step/start' || e.seq <= coveredUpToSeq) continue;
+    if (Number(e.data.renderVersion) < 117) legacyThrough = Math.max(legacyThrough, e.seq);
+    for (const { seq, named } of e.data.channelHeaders ?? []) {
+      if (seq > coveredUpToSeq && seq < e.seq && !headers.has(seq)) {
+        headers.set(seq, named ? e.data.channelRender ?? undefined : undefined);
+      }
+    }
+  }
+  const contextFor = (e: AppEvent): RenderChannelContext | undefined => {
+    if (e.type !== 'wake/channel') return undefined;
+    if (headers.has(e.seq)) return headers.get(e.seq);
+    const current = e.seq === (pinnedWake?.event ?? wakeEvent)?.seq;
+    if (!current && e.seq <= legacyThrough) return undefined;
+    const context = current ? input.channelRender ?? undefined : undefined;
+    headers.set(e.seq, context);
+    channelHeaders.push({ seq: e.seq, named: context !== undefined });
+    return context;
+  };
   const rendered = renderEvents(
     events.filter(event => {
       if (event.type !== 'external/relationship-context') return true;
@@ -3105,7 +3115,7 @@ export function render(input: RenderInput): RenderedRequest {
         || (event.data.source === undefined && event.data.text.startsWith('【关系本 · '))) return true;
       return event.data.scope === input.relationshipScope;
     }),
-    coveredUpToSeq, requeued, images, input.channelRender ?? undefined, channelNotes,
+    coveredUpToSeq, requeued, images, contextFor, channelNotes,
     input.mentionNotice ?? null, input.warnExempt ?? null, reasoningEcho, pinnedWake,
     reasoningRegionStartSeq, input.relationshipScope,
   );
@@ -3149,7 +3159,7 @@ export function render(input: RenderInput): RenderedRequest {
         requeued,
         // 老调用点（无 `pinnedWake`）的"本轮新输入"：它同样是**这一轮**那条，所以照旧吃名字。
         // 与 `renderEvents` 的 `contextFor` 同一判据的两种形态（那条路按 seq 钉住、这条路按参数）。
-        input.channelRender ?? undefined,
+        contextFor(wakeEvent),
         wakeNote,
         input.warnExempt ?? null,
       );
@@ -3230,8 +3240,7 @@ export function render(input: RenderInput): RenderedRequest {
   if (hint !== null && hint !== '') {
     items.push({ type: 'message', role: 'developer', content: `${LAYER_RULES.hint}\n\n${hint}` });
   }
-  const desktopObservation = images.desktopObservation();
-  if (desktopObservation !== null) items.push(desktopObservation);
+  items.push(...images.observations());
   const hintSegment = segmentOfItems(items.slice(hintStart));
 
   const historySegment = segmentOfItems(historyItems);
@@ -3239,17 +3248,12 @@ export function render(input: RenderInput): RenderedRequest {
     type: 'function' as const, name: t.name, description: t.description, parameters: t.parameters,
   }));
 
-  // ⑦ **窗口改写的读数**（v70，P1-02 / P1-03；观测，不进请求体）：这一步把哪几条已经发出去过的
-  //    历史 item 改写掉了。判据与"为什么取消不了"见 `WindowRewrites`。放在这里是因为它要的
-  //    三样（事件表、遮蔽点、两顶帽子的参数）在这个函数里刚好都是现成的；`loadImage` 为 null
-  //    （图片直通关掉）时图片那一格自动为空——没有图进去，也就没有图被挤出来。
+  // ⑦ 观测思维链回传变化和丢失的图片副本，不进入请求体。
   const windowRewrites = windowRewritesOf(
     // v74：本轮唤醒不再走 `wakeEvent` 那条独立通道（钉在事件流里了），但"上一步看得见的集合"
     // 仍然要把它算进去——所以把钉住的那条递给同一个判据（它只关心 reasoning/图片两扇窗）。
     events, pinnedWake?.event ?? wakeEvent, coveredUpToSeq, reasoningEcho,
-    input.loadImage === null || input.loadImage === undefined
-      ? 0
-      : (input.maxContextImages ?? IMAGE_INJECT_MAX),
+    images.missing,
     // 2026-10-21：区外开关打开时，"上一步回传过、这一步没了"的那批条目要按同一个区边界算
     reasoningRegionStartSeq,
   );
@@ -3270,6 +3274,9 @@ export function render(input: RenderInput): RenderedRequest {
     // 这一层**完整**的文本（v69，观测字段：不进请求体）：下一步的比对基线。
     // 为什么不是"这一步真发出去的那几行"：被省掉的字段在下一步的基线里就不存在了，判据会落到
     // "上一步没有它 ⇒ 发它"，于是同一行**隔步重发**（v66 的实测形状：第 1/3/5 步发）。
+    ...(rendered.wakePlacement ? { wakePlacement: rendered.wakePlacement } : {}),
+    ...(channelHeaders.length ? { channelHeaders } : {}),
+    ...(images.decisions.length ? { historyImages: images.decisions } : {}),
     nowLayerFull: nowLayer.full,
     // 这一步被窗口挤出去的那几条（v70，观测字段：不进请求体）
     windowRewrites,
@@ -3502,8 +3509,8 @@ function renderNowLayer(
 ): { text: string; full: string } {
   const previous = previousNowLayer === null ? new Map<string, string>() : nowFieldsOf(previousNowLayer);
   const continuation = previous.size > 0;
-  const full = [NOW_LAYER_BANNER];
-  const sent = [NOW_LAYER_BANNER];
+  const full = [NOW_LAYER_FULL_BANNER];
+  const sent = [continuation ? NOW_LAYER_BANNER : NOW_LAYER_FULL_BANNER];
   const hasChanged = (label: string, text: string): boolean => previous.get(label) !== `\n${text}`;
   const push = (label: string, text: string, unchanged = '', detail = text): void => {
     full.push(text);
@@ -3521,8 +3528,8 @@ function renderNowLayer(
     const sid = replyableContactSid(contact.wakeChannel);
     if (continuation && lookup.canReadChannels) {
       const routing = sid === null
-        ? '通道：本轮无可回投。外部会话的 sid 用 read_channel 查。'
-        : `通道：本轮可回投 ${sid}。其他会话用 read_channel 查 sid。`;
+        ? '通道：本轮无可回投'
+        : `通道：本轮可回投 ${sid}`;
       push(NOW_LABEL.channel, routing, routing);
     } else {
       const channel = renderContactNote(contact, {
@@ -3998,7 +4005,7 @@ function clockLine(now: string, timezone: string, compact: boolean): string {
   if (local === null) {
     return `${now}（${timezone}${week === null ? '' : `，${week}`}）`;
   }
-  if (compact) return `${local.wall}（${timezone} · ${local.offset}）`;
+  if (compact) return `${local.wall.slice(5)} ${local.offset}`;
   const head = `${local.wall}（${week === null ? '' : `${week} · `}${timezone} · ${local.offset}）`;
   return `${head}｜UTC ${now}`;
 }
@@ -4101,14 +4108,13 @@ function humanBytes(bytes: number): string {
 /**
  * 图片注入器：决定"哪些事件的图片进上下文"，并把引用换 data URL。
  *
- * 图片是**一次性的**：只进入产生它之后的下一次模型请求（`step/start` 之前产生、上一次
- * `step/start` 之后到达的那批）；下一条 `step/start` 一落，旧图不再进入请求，历史 item
- * 退回纯文本占位。每次请求仍最多 IMAGE_INJECT_MAX 张。它按"从后往前数"算，所以是确定的——
- * 同一批事件永远选出同一批图片，缓存前缀稳定。
+ * 历史附图与操作截图分别管理。前者只决定一次，后者不改变历史 item。
  */
 interface ImageInjector {
+  decisions: HistoryImageDecision[];
+  missing: Set<number>;
   partsFor(e: AppEvent): InputImagePart[];
-  desktopObservation(): InputItem | null;
+  observations(): InputItem[];
 }
 
 /**
@@ -4151,13 +4157,14 @@ function imagesOf(e: AppEvent): RenderImageRef[] {
 }
 
 /**
- * "最近 `max` 张图"落在**哪些事件**上（**唯一实现**：注入器与 v70 的改写读数都用它）。
- *
- * 从后往前数、数满 `max` 就停；桌面截图只留一个当前画面，并在后续操作后失效。
- * 其余准入、可见性与遮蔽点仍由 `imagesOf` / `isModelVisible` 判断。
+ * browser_read 只返回文件路径，vision_read inline 时可能是 ../browser/screenshots 或绝对路径。
  */
-function isDesktopImage(event: AppEvent): event is AppEvent & { type: 'image/attached' } {
-  return event.type === 'image/attached' && event.data.key.startsWith('attachments/computer/');
+function observationOf(event: AppEvent): 'desktop' | 'browser' | null {
+  if (event.type !== 'image/attached') return null;
+  const path = event.data.key.replaceAll('\\', '/');
+  if (/(^|\/)attachments\/computer\//i.test(path)) return 'desktop';
+  if (/(^|\/)browser\/screenshots\//i.test(path)) return 'browser';
+  return null;
 }
 
 function supersedesDesktopImage(event: AppEvent): event is AppEvent & { type: 'tool/call' } {
@@ -4173,35 +4180,64 @@ function supersedesDesktopImage(event: AppEvent): event is AppEvent & { type: 't
 }
 
 export function pickedImageSeqs(events: readonly AppEvent[], coveredUpToSeq: number, max: number): Set<number> {
-  return pickImages(events, coveredUpToSeq, max).picked;
+  const result = new Set<number>();
+  if (max <= 0) return result;
+  const { selected, frozen, desktopImage, browserImage } = pickImages(events, coveredUpToSeq, max);
+  for (const [seq, refs] of selected) if (refs.length) result.add(seq);
+  for (const [seq, hashes] of frozen) if (hashes.length) result.add(seq);
+  if (desktopImage) result.add(desktopImage.seq);
+  if (browserImage) result.add(browserImage.seq);
+  return result;
+}
+
+export function stepImageRefs(events: readonly AppEvent[], max: number): RenderImageRef[] {
+  if (max <= 0) return [];
+  const { selected, browserImage } = pickImages(events, 0, max);
+  const refs = [...selected.values()].flat();
+  return browserImage ? [...imagesOf(browserImage), ...refs] : refs;
 }
 
 function pickImages(events: readonly AppEvent[], coveredUpToSeq: number, max: number) {
-  const picked = new Set<number>();
-  let desktopImage: (AppEvent & { type: 'image/attached' }) | null = null;
+  const selected = new Map<number, RenderImageRef[]>();
+  const frozen = new Map<number, string[]>();
+  let lastStep = 0;
+  let legacyThrough = 0;
+  for (const event of events) {
+    if (event.type !== 'step/start' || event.seq <= coveredUpToSeq) continue;
+    lastStep = Math.max(lastStep, event.seq);
+    // 升级前的旧请求没有图片收据，不向已发送过的旧历史回填图片。
+    if (Number(event.data.renderVersion) < 116) legacyThrough = Math.max(legacyThrough, event.seq);
+    for (const decision of event.data.historyImages ?? []) {
+      if (decision.seq > coveredUpToSeq) frozen.set(decision.seq, decision.hashes);
+    }
+  }
   let count = 0;
+  let desktopImage: AppEvent | null = null;
+  let browserImage: AppEvent | null = null;
+  let browserInvalidated = false;
   let desktopInvalidated = false;
   let desktopBoundaryChecked = false;
   let lastDesktopResult: { seq: number; callId: string } | null = null;
-  // v110：图片只留到"产生它的那一步"的下一次请求。当前请求是在本步 step/start 写入**之前**
-  // 渲染的，所以事件流里最新那条 step/start = 上一步；只选 seq 大于它的图片（即上一步开始后
-  // 新到/新产生的图）。下一步一写 step/start，这批图就自然退出请求，历史里只剩文字占位。
-  let lastStepStartSeq = 0;
-  for (const event of events) {
-    if (event.type === 'step/start' && event.seq > lastStepStartSeq) lastStepStartSeq = event.seq;
-  }
-  for (let index = events.length - 1; index >= 0 && count < max; index -= 1) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
     const e = events[index]!;
-    if (e.seq <= coveredUpToSeq || e.seq <= lastStepStartSeq) continue;
-    if (e.type === 'turn/end') desktopInvalidated = true;
-    if (!isModelVisible(e)) continue;
-    if (!desktopInvalidated && supersedesDesktopImage(e)) desktopInvalidated = true;
+    if (e.seq <= coveredUpToSeq || e.seq <= legacyThrough) continue;
+    // 同一步取最新 N 张。重建没有收据的独立渲染时也按步分组。
+    if (e.type === 'step/start') { count = 0; continue; }
+    if (e.type === 'turn/end') desktopInvalidated = browserInvalidated = true;
+    if (!isModelVisible(e) || frozen.has(e.seq)) continue;
+    if (supersedesDesktopImage(e)) desktopInvalidated = true;
+    if (e.type === 'tool/call' && (e.data.name === 'browser_act' || e.data.name === 'browser_open')) browserInvalidated = true;
+    if (e.type !== 'image/attached' && e.type !== 'wake/channel') continue;
+    const observation = observationOf(e);
+    if (observation && e.seq <= lastStep) continue;
     const refs = imagesOf(e);
-    if (refs.length === 0) continue;
-    // Desktop state is superseded by the next computer snapshot. Keep one current
-    // desktop image while preserving the normal quota for other user attachments.
-    const desktop = isDesktopImage(e);
-    if (desktop && (desktopImage !== null || desktopInvalidated)) continue;
+    if (!refs.length) continue;
+    if (observation === 'browser') {
+      if (!browserInvalidated && !browserImage) browserImage = e;
+      continue;
+    }
+    const desktop = observation === 'desktop';
+    if (desktop && (desktopImage || desktopInvalidated)) continue;
     if (desktop && !desktopBoundaryChecked) {
       desktopBoundaryChecked = true;
       const calls = new Set<number>();
@@ -4212,47 +4248,99 @@ function pickImages(events: readonly AppEvent[], coveredUpToSeq: number, max: nu
     }
     if (desktop && lastDesktopResult && lastDesktopResult.seq > e.seq
       && (e.type !== 'image/attached' || e.data.callId !== lastDesktopResult.callId)) continue;
-    if (desktop) desktopImage = e;
-    picked.add(e.seq);
-    count += refs.length;
+    if (desktop) { desktopImage = e; continue; }
+    const chosen = count >= max ? [] : refs.slice(-(max - count));
+    selected.set(e.seq, chosen);
+    count += chosen.length;
   }
-  return { picked, desktopImage };
+  return { selected, frozen, desktopImage, browserImage };
 }
+
+// 内联请求还需容纳文本、工具、临时观察。预算用完时只拒绝新增图片，不移除历史。
+const HISTORY_IMAGE_BYTES = 24 * 1024 * 1024;
+const HISTORY_IMAGE_COUNT = 128;
 
 function makeImageInjector(
   events: readonly AppEvent[],
   coveredUpToSeq: number,
   input: RenderInput,
 ): ImageInjector {
-  const load = input.loadImage ?? null;
-  const { picked, desktopImage } = pickImages(
-    events, coveredUpToSeq, load === null ? 0 : (input.maxContextImages ?? IMAGE_INJECT_MAX),
-  );
+  const decisions: HistoryImageDecision[] = [];
+  const missing = new Set<number>();
+  const store = input.historyImages;
+  store?.retire(coveredUpToSeq);
+  const load = input.loadImage;
+  const max = input.maxContextImages ?? IMAGE_INJECT_MAX;
+  const { selected, frozen, desktopImage, browserImage } = pickImages(events, coveredUpToSeq, max);
+  const memo = new Map<number, InputImagePart[]>();
+  let bytes = 0;
+  let count = 0;
+  const part = (url: string, digest?: string): InputImagePart => {
+    const image: InputImagePart = { type: 'input_image', image_url: url };
+    if (digest) imageDigests.set(image, digest);
+    return image;
+  };
 
-  function loadParts(e: AppEvent): InputImagePart[] {
-    if (load === null || !picked.has(e.seq)) return [];
-    const parts: InputImagePart[] = [];
-    for (const ref of imagesOf(e)) {
-      const chosen = load(ref);
-      if (chosen !== null && chosen !== undefined && typeof chosen.dataUrl === 'string' && chosen.dataUrl !== '') {
-        parts.push({ type: 'input_image', image_url: chosen.dataUrl });
+  // 已经确认的历史优先占用预算，不能让新插入的消息挤掉它。
+  if (store && load && max > 0) {
+    for (const [seq, hashes] of frozen) {
+      const parts: InputImagePart[] = [];
+      for (const hash of hashes) {
+        const url = store.read(seq, hash);
+        if (!url) { missing.add(seq); continue; }
+        bytes += url.length;
+        count++;
+        parts.push(part(url, hash));
       }
+      memo.set(seq, parts);
     }
-    return parts;
   }
-
   return {
+    decisions, missing,
     partsFor(e) {
-      return isDesktopImage(e) ? [] : loadParts(e);
+      const prior = memo.get(e.seq);
+      if (prior) return prior;
+      const refs = selected.get(e.seq);
+      if (!refs) return [];
+      const parts: InputImagePart[] = [];
+      memo.set(e.seq, parts);
+      const hashes: string[] = [];
+      if (store) decisions.push({ seq: e.seq, hashes });
+      if (!load || max <= 0) return parts;
+      for (const ref of refs) {
+        if (count >= HISTORY_IMAGE_COUNT) {
+          store?.noteLimit(e.seq);
+          break;
+        }
+        const url = load(ref)?.dataUrl;
+        if (!url) continue;
+        if (bytes + url.length > HISTORY_IMAGE_BYTES) {
+          store?.noteLimit(e.seq);
+          continue;
+        }
+        const hash = store?.save(e.seq, url);
+        if (store) {
+          if (!hash) continue;
+          hashes.push(hash);
+        }
+        bytes += url.length;
+        count++;
+        parts.push(part(url, hash ?? undefined));
+      }
+      return parts;
     },
-    desktopObservation() {
-      if (desktopImage === null) return null;
-      const parts = loadParts(desktopImage);
-      if (parts.length === 0) return null;
-      return { type: 'message', role: 'user', content: [
-        { type: 'input_text', text: '[当前桌面截图 · 工具观察]' },
-        ...parts,
-      ] };
+    observations() {
+      const items: InputItem[] = [];
+      if (!load || max <= 0) return items;
+      for (const event of [desktopImage, browserImage]) {
+        if (!event) continue;
+        const ref = imagesOf(event)[0];
+        const url = ref && load(ref)?.dataUrl;
+        if (!url) continue;
+        const text = event === desktopImage ? '[当前桌面截图 · 工具观察]' : '[浏览器截图 · 工具观察]';
+        items.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text }, part(url)] });
+      }
+      return items;
     },
   };
 }
@@ -4707,8 +4795,7 @@ function normalizeEchoLimit(value: number | null | undefined, fallback: number |
  *     来源，见文件头 v73 那一篇）；②（2026-10-21，仅当 `outOfRegion:'omit'`）**区边界往前挪**：
  *     上一轮还在区内的 reasoning，下一轮变成区外、被有意不传（**这不算丢组**，正文与工具往来都在，
  *     但前缀确实在"上一轮第一条 reasoning"那里断了一次——所以必须在这份读数里说出来）；
- *   · `image` —— 图片按"最近 `IMAGE_INJECT_MAX` 张"注入，第 N+1 张到达时最老那个事件
- *     的 item 从 `[文本+图]` 退回成纯文本（P1-03 说的正是这一条）。
+ *   · `image` —— 已经注入的历史图片副本不可用。
  */
 export interface WindowRewrite {
   /** 哪一个窗口把它挤出去的 */
@@ -4723,42 +4810,8 @@ export interface WindowRewrite {
 }
 
 /**
- * **这一步改写了哪几条"已经发出去过"的历史 item**（v70，P1-02 / P1-03 的口径）。
- *
- * ## 这份读数是什么、不是什么
- *
- * 铁律 2 说"只追加"：**历史 item 一旦发出去，字节就该永远不动**。v73 之前有两扇滑窗
- * （思维链"最近 3 条"与图片"最近 N 张"）把这条铁律咬了两个洞；**v73 起思维链那一扇关掉了**
- * （改为"全量 + 超硬限整组丢"，见文件头那一篇），所以现在只剩图片那一扇是"每步都可能改写"。
- * 思维链那一条读数仍然保留、仍然会触发——但只在**撞硬上限**的那一拍（极端长历史），
- * 那时被移出请求的是**整个 assistant 组**（正文 + 思维链 + 工具往来），不是"只少一条思维链"。
- * 这份读数就是不许那件事静默发生：`items` 空 = 这一步一条都没有改写（前缀是干净的延长）；
- * 非空 = 这几条（`seq` 指得到原话）。
- *
- * ## 为什么图片那一扇的"挤出去"没法取消（这一段是结论，不是借口）
- *
- * 图片那一扇仍然是**函数**：给定日志 ⇒ 选出哪几张。于是"不发已发出的那几张"与"有界"不可兼得：
- *   · 要**完全不改写** ⇒ 窗口只能单调增长（发过的永远发）⇒ 上下文无界。v68 量过全量回传的账
- *     （每请求 p50 ≈7.2 万 / 平均 ≈8.9 万 token，p99 ≈38 万、max ≈49 万）——当时据此认定"不能走"；
- *     **v73 改了结论**：官方上下文是 **1M token**，而服务端**要求**完整回传 ⇒ 全量是唯一正确的路，
- *     "有界"交给压缩线（200,000 估算 token）与总字符硬上限（300,000）去兜，不再靠丢思维链；
- *   · 图片那一扇仍然要保持有界 ⇒ 一定有条目被挤出去 ⇒ 一定有一次改写。挤出去的位置离尾巴越近
- *     越便宜，所以"挤掉窗口里最老的那张"已经是**每次改写最便宜**的挤法（被改写的永远只有 1 条）。
- * 本版能做的仍然只有两处：① **一条不多改写**（挤法只有"最老那条"，用例钉住"除这条之外两串
- * 字节相同"）；② **不许静默**——这份读数就是那句话，读数见 `test/reasoning-echo.test.ts`
- * 与 `test/render.test.ts` 的读数断言。
- *
- * ⚠ **`unknown: true` 不是"没有改写"**：日志里认不出"上一步"（没有 `step/start`，
- * 例如单测夹具、子代理、诊断、`render()` 的裸调用）时不知道，就如实说不知道 —— 与
- * "没有"分开两格，免得把"没量到"读成"没发生"。
- *
- * ## 怎么认出"上一步"（纯函数，不用额外状态）
- *
- * `TurnRunner.runStep` 的顺序是**先 `deriveAt`（= render）再写 `step/start`** ⇒ 渲染这一刻，
- * 日志里**最新那条 `step/start`** 就是上一步的起点，而"seq 小于它的事件"正好是上一步渲染时
- * 看得见的那一批（上一轮第 1 步那条唤醒虽然当时是**单独**递进去的，但它的 seq 早于那一步的
- * `step/start`、位置也在末尾 ⇒ 同一批、同一个顺序）。所以上一步的窗口集合可以**原样重算**，
- * 不必记在进程里、也不必落库：重放与界面预览读到的是同一个答案。
+ * 用上一步 step/start 还原思维链窗口，图片对照当时冻结的收据。
+ * 正常的图片追加、截图刷新和过期均不算历史改写。
  */
 export interface WindowRewrites {
   /** 这一步被挤出去的那几条（按 seq 升序）。**空 = 一条都没有改写** */
@@ -4773,7 +4826,7 @@ function windowRewritesOf(
   wakeEvent: AppEvent | null,
   coveredUpToSeq: number,
   reasoningEcho: ReasoningEchoPolicy,
-  imageMax: number,
+  missingImages: ReadonlySet<number>,
   /** 区边界（2026-10-21；只在 `outOfRegion:'omit'` 时有意义）：本拍的边界由 `render()` 算好递进来 */
   regionStartSeq: number,
 ): WindowRewrites {
@@ -4806,14 +4859,8 @@ function windowRewritesOf(
   for (const entry of reasoningEchoOf(previousEvents, coveredUpToSeq, reasoningEcho, previousRegion)) {
     if (!echoedNow.has(entry.seq)) items.push({ kind: 'reasoning', seq: entry.seq, chars: entry.text.length });
   }
-  // ② 历史图片：桌面像素放在请求尾部，移除时没有改写历史。
-  const pickedNow = pickedImageSeqs(currentEvents, coveredUpToSeq, imageMax);
-  const previousImages = pickImages(previousEvents, coveredUpToSeq, imageMax);
-  for (const seq of previousImages.picked) {
-    if (seq !== previousImages.desktopImage?.seq && !pickedNow.has(seq)) {
-      items.push({ kind: 'image', seq, chars: 0 });
-    }
-  }
+  // 正常新增图片和截图过期都不改写历史。仅记录已冻结的文件丢失。
+  for (const seq of missingImages) items.push({ kind: 'image', seq, chars: 0 });
   items.sort((a, b) => a.seq - b.seq);
   return { items, unknown: false };
 }
@@ -5294,21 +5341,81 @@ function isMidBatchAssistant(
   return false;
 }
 
+/**
+ * 仅调整历史展示。先让原有逻辑决定本轮的可见性、连发和工具配对，再恢复历史
+ * user 条目。不能按整批认领移动，也不能把原始事件流排序后送回队列或投影。
+ */
+function restoreWakePlacements(
+  events: readonly AppEvent[], visible: AppEvent[], batches: Map<number, AppEvent[]>,
+  bySeq: ReadonlyMap<number, AppEvent>, current: PinnedWake | null, requeued: ReadonlySet<number>,
+): AppEvent[] {
+  // 重投只淘汰退回之前的收据。重新认领后的首步可以生成新位置，不能永久排除。
+  const lastReturn = new Map<number, number>();
+  if (requeued.size) {
+    for (const e of events) {
+      if (e.type === 'input/requeued') for (const seq of e.data.wakeSeqs) lastReturn.set(seq, e.seq);
+    }
+  }
+  const starts = new Map<number, TurnStart>();
+  const claims = new Map<number, InputClaimed>();
+  const delayed = new Set<number>();
+  const placements: Array<{ before: number; group: AppEvent[] }> = [];
+  for (const event of events) {
+    if (event.type === 'turn/start') starts.set(event.seq, event);
+    if (event.type === 'input/claimed' && !event.data.reason) claims.set(event.data.turn, event);
+    if (event.type !== 'step/start' || !event.data.wakePlacement || event.data.step !== 1) continue;
+    const { beforeSeq, wakeSeq, members } = event.data.wakePlacement;
+    if (current && beforeSeq >= current.beforeSeq) continue;
+    const start = starts.get(beforeSeq);
+    const claim = claims.get(event.data.turn);
+    if (!start || start.data.turn !== event.data.turn || !claim || claim.seq <= beforeSeq
+      || start.parentCallId !== event.parentCallId || claim.parentCallId !== event.parentCallId
+      || claim.data.wakeSeqs[0] !== wakeSeq || !Array.isArray(members) || !members.includes(wakeSeq)) continue;
+
+    // 不从收据取回被挡住的消息。成员缺失、重投、跨会话或与现有分组冲突时整组回退。
+    const lead = bySeq.get(wakeSeq);
+    if (!lead) continue;
+    const sender = userInputSender(lead);
+    const group: AppEvent[] = [];
+    for (const seq of members) {
+      const e = bySeq.get(seq);
+      if (!e || !e.type.startsWith('wake/') || e.parentCallId !== event.parentCallId
+        || seq >= beforeSeq || seq <= (group.at(-1)?.seq ?? 0)
+        || seq === current?.event.seq || delayed.has(seq) || (lastReturn.get(seq) ?? 0) >= beforeSeq
+        || !claim.data.wakeSeqs.includes(seq)
+        || (members.length > 1 && (sender === null || userInputSender(e) !== sender))
+        || batches.get(seq)?.some(other => !members.includes(other.seq))) break;
+      group.push(e);
+    }
+    if (group.length !== members.length) continue;
+    for (const e of group) {
+      delayed.add(e.seq);
+      if (group.length > 1) batches.set(e.seq, group);
+    }
+    placements.push({ before: beforeSeq, group });
+  }
+  if (!placements.length) return visible;
+  // 顺序扫描，保留已配对的工具批次原顺序。原 seq 仍用于图片、权限及回执关联。
+  const ordered: AppEvent[] = [];
+  let index = 0;
+  for (const e of visible) {
+    if (delayed.has(e.seq)) continue;
+    while (index < placements.length && placements[index]!.before <= e.seq) {
+      ordered.push(...placements[index++]!.group);
+    }
+    ordered.push(e);
+  }
+  for (; index < placements.length; index++) ordered.push(...placements[index]!.group);
+  return ordered;
+}
+
 function renderEvents(
   events: AppEvent[],
   coveredUpToSeq: number,
   /** **只给本轮新输入用**的重投集合（v74）：流里的历史唤醒一律 `NO_REQUEUED`（v49 那条纪律不变） */
   wakeRequeued: ReadonlySet<number>,
   images: ImageInjector,
-  /**
-   * 本轮唤醒的通道上下文（v76；见 {@link RenderInput.channelRender}）。
-   *
-   * ⚠ **只喂钉住的那一条**（`pinnedWake.event`）。这是 v76 的全部要点：
-   * 历史里那些 `wake/channel` 一律按"没有名字"渲染（退回 openid），
-   * 于是"历史段的字节与本轮唤醒类型无关"成为**不变量**而不是巧合——
-   * 通道轮与心跳轮交替时，历史一个字节都不会变（见下面 `contextFor`）。
-   */
-  wakeChannelContext: RenderChannelContext | undefined,
+  contextFor: (event: AppEvent) => RenderChannelContext | undefined,
   channelNotes: ReadonlyMap<string, string>,
   mentionNotice: { messageId: string; text: string } | null,
   /** 豁免判据（见 `RenderInput.warnExempt`）：逐条通道消息透传给 `renderWake`——名单是**消息**的属性 */
@@ -5328,6 +5435,7 @@ function renderEvents(
   orphanAssistants: Array<{ seq: number; chars: number }>;
   /** 钉住的唤醒渲染出来的那个 item（没有就是 null）：给 `wake` 段归因用 */
   wakeItem: InputItem | null;
+  wakePlacement?: WakePlacement;
 } {
   const out: InputItem[] = [];
   /**
@@ -5455,20 +5563,6 @@ function renderEvents(
    * 完全同口径）；流里的历史唤醒一律 `NO_REQUEUED`（v49：历史 item 的字节永不被后来的 requeue 改写）。
    */
   /**
-   * **哪条唤醒能吃 `channelRender`**（v76，唯一判据）：只有**钉住的那条本轮唤醒**。
-   *
-   * 为什么不是"全部历史"（接线前那版是）：`channelRender` 是**这一轮**那个会话的名字
-   * （`real-loop` 每轮现算、心跳轮没有），而历史里混着别的会话、别的轮次的消息。
-   * 一份上下文套全部历史 = 通道轮与心跳轮交替时**整段历史逐字节不同** ⇒ 前缀缓存全 miss
-   * （审计 `_research/KV-AUDIT-2026-10-21.md` 的 P0，读数与机制都在那里）。
-   *
-   * 所以**在这里收口**：`e.seq === pinnedWake.event.seq` 才给上下文，其余一律 `undefined`。
-   * 历史段因此与本轮唤醒的类型无关——`test/render.test.ts` 的 v76 那组用例逐字节钉着它。
-   */
-  const contextFor = (e: AppEvent): RenderChannelContext | undefined =>
-    pinnedWake !== null && e.seq === pinnedWake.event.seq ? wakeChannelContext : undefined;
-
-  /**
    * **同一 `input/claimed` 批次 = 一段话**（v98）。
    *
    * 一个 turn 只吃开轮那一批输入；批次里的连续同会话消息在模型眼里必须是一条 user utterance，
@@ -5479,8 +5573,8 @@ function renderEvents(
    * 避免把两段真实的对话缝成一段。
    */
   const batchMembers = new Map<number, AppEvent[]>();
+  const bySeq = new Map(visible.map(e => [e.seq, e] as const));
   {
-    const bySeq = new Map(visible.map(e => [e.seq, e] as const));
     // 钉住的那条被调用方从事件流里摘掉了；批次分组必须把它算进来，否则“批首 + 后续”永远合不上。
     if (pinnedWake !== null) bySeq.set(pinnedWake.event.seq, pinnedWake.event);
     const visibleIndex = new Map(visible.map((e, i) => [e.seq, i] as const));
@@ -5585,6 +5679,7 @@ function renderEvents(
    * 现场：turn 2901/2902/2904/2905/2909/2910/2912/2913/2919/2920/2931/2932 全是这一支。
    */
   let wakeItem: InputItem | null = null;
+  let wakePlacement: WakePlacement | undefined;
   let wakeEmitted = false;
   const emittedBurst = new Set<number>();
   const emitPinnedWake = (): void => {
@@ -5594,11 +5689,16 @@ function renderEvents(
     const group = batchMembers.get(pinnedWake.event.seq);
     if (group !== undefined) for (const event of group) emittedBurst.add(event.seq);
     const item = wakeItemOf(pinnedWake.event, wakeRequeued);
+    const members = group?.map(event => event.seq) ?? [pinnedWake.event.seq];
+    if (members.every(seq => seq < pinnedWake.beforeSeq)) {
+      wakePlacement = { beforeSeq: pinnedWake.beforeSeq, wakeSeq: pinnedWake.event.seq, members };
+    }
     out.push(item);
     wakeItem = item;
   };
 
-  for (const e of visible) {
+  const ordered = restoreWakePlacements(events, visible, batchMembers, bySeq, pinnedWake, wakeRequeued);
+  for (const e of ordered) {
     if (pinnedWake !== null && !wakeEmitted && e.seq >= pinnedWake.beforeSeq) emitPinnedWake();
     // 钉住的那条被调用方从事件流里摘掉了；万一没摘（老调用点），别渲染第二遍。
     if (pinnedWake !== null && e.seq === pinnedWake.event.seq) continue;
@@ -5791,7 +5891,7 @@ function renderEvents(
   // v77 的组级断言：`fc,fc,…,out,out` 之外的一律在**出渲染层之前**就抛（详见那个函数的注释）。
   // 放在这里而不是 `toDsRequest`：只有这一层知道"组"的边界（enforce 之后下标会位移，来不及）。
   assertGroupToolCallContiguity(out, groups);
-  return { items: out, groups, plan, orphanAssistants, wakeItem };
+  return { items: out, groups, plan, orphanAssistants, wakeItem, ...(wakePlacement ? { wakePlacement } : {}) };
 }
 
 /**

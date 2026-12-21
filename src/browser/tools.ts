@@ -93,7 +93,7 @@ export function createBrowserTools(session: BrowserSession): ToolDefinition[] {
         default: throw new ToolArgumentError('what', 'what 必须是 snapshot、find、screenshot、logs、network 或 tabs。');
       }
     }, false),
-    make('browser_act', '顺序操作，失败即停。元素引用 eN_M 在节点存在时有效，也可用截图坐标。fill 替换、type 插入。默认回报页面增删及内容/状态变化，导航或换轮时回全量。browser_read 可重读。支持按键、拖动、上传、脚本和历史导航。', {
+    make('browser_act', '顺序操作，失败即停。元素引用 eN_M 在节点存在时有效，也可用截图坐标。fill 替换、type 插入，建议用 ref 指定输入框。默认回报页面增删及内容/状态变化，导航或换轮时回全量。browser_read 可重读。支持按键、拖动、上传、脚本和历史导航。', {
       tab: tabProperty,
       observation: { type: 'string', enum: ['auto', 'full'], description: 'auto 默认增量，full 强制全量' },
       steps: { type: 'array', minItems: 1, maxItems: 20, items: {
@@ -193,7 +193,7 @@ async function act(session: BrowserSession, tab: BrowserTab, step: Record<string
       if (step.ref !== undefined) await click(session, tab, await point(session, tab, step, signal), signal);
       if (step.action === 'fill') {
         const focused = await session.evaluate(tab, "!!(document.activeElement && (document.activeElement.matches('input,textarea') || document.activeElement.isContentEditable))", signal);
-        if (!focused) throw new BrowserError('请用 ref 指定输入框。', 'BROWSER_ELEMENT');
+        if (!focused) throw new BrowserError('请用 ref 指定输入框。先用 browser_read 的 find 或 snapshot 找到输入框的最新引用。', 'BROWSER_ELEMENT');
         await press(session, tab, process.platform === 'darwin' ? 'Meta+a' : 'Control+a', signal);
         await press(session, tab, 'Backspace', signal);
       }

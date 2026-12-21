@@ -448,5 +448,10 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
 export function createUnifiedCommandRegistry(options: UnifiedCommandOptions): CommandRegistry {
   const registry = new CommandRegistry();
   for (const def of createUnifiedCommands(options)) registry.register(def);
+  if (options.external) {
+    for (const adapter of options.adapters ?? []) {
+      for (const [id, reason] of adapter.unavailable ?? []) registry.explainUnavailable(id, reason);
+    }
+  }
   return registry;
 }

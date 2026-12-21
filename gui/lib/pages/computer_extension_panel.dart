@@ -23,7 +23,7 @@ class _ComputerExtensionPanelState extends State<ComputerExtensionPanel> {
   bool dirty = false;
   String? error;
   int idle = 3;
-  int imageSize = 1280;
+  int imageSize = 1600;
   int settle = 150;
   Map<String, dynamic> get config =>
       (widget.view['config'] as Map? ?? const {}).cast<String, dynamic>();
@@ -42,7 +42,7 @@ class _ComputerExtensionPanelState extends State<ComputerExtensionPanel> {
   void sync() {
     path.text = (config['pythonPath'] ?? '').toString();
     idle = (config['idleTimeoutMin'] as num?)?.toInt() ?? 3;
-    imageSize = (config['maxImageSize'] as num?)?.toInt() ?? 1280;
+    imageSize = (config['maxImageSize'] as num?)?.toInt() ?? 1600;
     settle = (config['settleMs'] as num?)?.toInt() ?? 150;
   }
 

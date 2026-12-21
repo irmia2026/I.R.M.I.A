@@ -162,8 +162,8 @@ describe('① 全量回传：历史里有几条，请求里就有几条（v73 �
   });
 
   test('当前请求模板为 v100（临时提示的分割线与外部消息边界）', () => {
-    // v114：桌面 SELF_BRIEF §7 长期记忆/文件维护新口径（2026-12-16 14:58）。
-    assert.equal(RENDER_VERSION, '114');
+    // v118：历史唤醒沿用首次入模位置和实际连发分组。
+    assert.equal(RENDER_VERSION, '118');
     assert.equal(render(baseInput(logOfSteps(['x']))).context.renderVersion, RENDER_VERSION);
   });
 

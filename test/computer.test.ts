@@ -398,3 +398,21 @@ test('native region capture owns its pixel data and releases handles on every fa
   const result = spawnSync(python, ['-B', fileURLToPath(new URL('./computer-capture.test.py', import.meta.url))], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
+
+test('电脑观察参数给出具体更正，批次中的错误在任何动作派发前拒绝', () => {
+  assert.throws(() => normalizeComputerCoordinates({ what: 'find', text: '保存' }), /query/u);
+  assert.throws(() => normalizeComputerCoordinates({ what: 'look', offset: 12 }), /cursor/u);
+  assert.throws(() => normalizeComputerCoordinates({ what: 'look', detail: true }), /details/u);
+  for (const step of [{ action: 'keys', keys: ['A'], count: 2 }, { action: 'wait', seconds: 1 }]) {
+    assert.throws(() => prepareComputerArgs({ action: 'steps', steps: [{ action: 'click', target: '保存' }, step] }), /整批尚未执行/u);
+  }
+  assert.doesNotThrow(() => prepareComputerArgs({ action: 'steps', steps: [
+    { action: 'click', target: '保存', count: 2 }, { action: 'wait', until: 'stable', timeout: 2 },
+  ] }));
+});
+
+test('批次缺动作、未知动作或管理动作不能等前一步执行后才失败', () => {
+  for (const step of [{}, {action:'typo'}, {action:'close'}, {action:'steps'}, {action:'status'}]) {
+    assert.throws(() => prepareComputerArgs({action:'steps', steps:[{action:'click', target:'保存'}, step]}), /steps\[1\]/u);
+  }
+});

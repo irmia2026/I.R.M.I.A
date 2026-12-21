@@ -2543,7 +2543,7 @@ describe('pwsh：整段脚本与 lang（v52）', () => {
     for (const lang of ['pwsh', 'python', 'node'] as const) {
       const tooBig = await tool.handler({ command: 'x', lang, timeoutMs: 60_001 }, ctx);
       assert.equal(tooBig.isError, true, `${lang} 档的 timeoutMs 上限要一样`);
-      assert.match(tooBig.content, /timeoutMs/u);
+      assert.match(tooBig.content, /timeoutMs.*60000.*runInBackground/u);
     }
   });
 

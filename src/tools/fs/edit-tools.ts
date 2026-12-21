@@ -26,7 +26,7 @@ import {
 } from './edit-core.ts';
 import { insideAnyResolved, readOnlyPrefixOfWrite } from './path-guard.ts';
 import { memoryPathForAbsolute, recordMemoryChanges } from '../../persona/memory-history.ts';
-import { decodeText, encodeText, formatBytes, previewLine, type DetectedEncoding } from './text-codec.ts';
+import { decodeText, encodeText, formatBytes, previewLine, splitLines, type DetectedEncoding } from './text-codec.ts';
 import {
   ABORTED_RESULT,
   FS_ERROR_CODES,
@@ -114,37 +114,18 @@ function undoLine(input: { skippedReason: string | undefined; snapshotFailed: bo
 export function createSafeEditTool(env: FsEnv): ToolDefinition {
   return {
     name: 'safe_edit',
-    description:
-      '已有文件精确替换（先备份，改坏自动回滚）。old 里抄自 safe_read 的行号前缀自动剥掉。'
-      + '多匹配用 occurrence:N 或 replace_all。'
-      + 'insert_at_line 插第 line 行后、delete_lines 含两端；拼不出替换，用 old/new。',
+    description: '已有文件局部替换用 old/new，多处用 multi_edit。文末用 append。insert_at_line 插第 line 行后，delete_lines 含两端，二者拼不出替换。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: `文件路径（相对或绝对）。${PATH_HINT}` },
-        // mode 这一格的描述是**两个行模式的语义本身**（见下面三段注释）。为什么不写进工具描述：
-        // `safe_edit` 是 `test/tool-catalog.test.ts` 里被压到 <60 token 的那六件之一，而
-        // "把两个方向各写一句 + 点明拼不出替换"至少要 20 个 token——工具描述只塞得下那句
-        // 结论（"insert_at_line 插第 line 行后、delete_lines 含两端；拼不出替换，用 old/new"），
-        // 例子与理由放这里（参数描述不进门禁，模型每次请求同样看得到）。
-        //
-        // 压缩（v55，2026-10-13）：这一格原本 66 token，是本批压得最狠的一格。删掉的是**重复**
-        // （"默认 replace"在 `enum` 里、"line:0=文件开头"与默认值在 `line` 那一格已各有一句）
-        // 与**废话**（"1-based"由 `line`/`start_line` 那两格承担）。
-        // ⚠ **那句错位例子必须留**——`test/fs-tools.test.ts` 有一条锁专门判它
-        // （"mode 描述里要给出那个错位的具体例子"）：它是 2026-10-05 实测那个静默错位坑的判据本身，
-        // 不是可删的废话。**两个方向的语义一个没删**：insert 是"**之后**"、delete 是"**含两端**"、
-        // 替换走 replace——三条逐字保留。
         mode: {
           type: 'string',
-          enum: ['replace', 'insert_at_line', 'delete_lines'],
-          description:
-            'insert_at_line：new 插在第 line 行**之后**（line:0=文件开头）；delete_lines：'
-            + '删 start_line..end_line、**含两端**。两者拼不出「替换第 N 行」'
-            + '（删 2-2 再插 line:2，new 落到原第 3 行之后），替换请走 replace + old/new。',
+          enum: ['replace', 'insert_at_line', 'delete_lines', 'append'],
+          description: '默认 replace。append 在文末另起行加 new，无需行号。替换第 N 行用 old/new，删 2-2 再插 line:2 会错位。',
         },
         old: { type: 'string', description: 'replace 模式：被替换的原文（行号前缀自动剥掉）' },
-        new: { type: 'string', description: 'replace 模式：新文本；insert_at_line：插入的文本' },
+        new: { type: 'string', description: '替换、插入或追加的文本。删除匹配内容显式传空串。' },
         // 这两格（v55，2026-10-13）：删的是重复的"与 occurrence 互斥"与括注里的默认值——
         // `replace_all` 的 `false`、`occurrence` 的 `0` 都在这里逐字写着，再括注一遍是同一件事写两遍。
         // **互斥这条边界换一处说**：`occurrence` 那一格仍写着"与 replace_all 互斥"（边界没删）。
@@ -170,7 +151,7 @@ export function createSafeEditTool(env: FsEnv): ToolDefinition {
         // `mode` 那一格说清（"第几行之后"与"line:0=文件开头"），这里只留**边界**"越界报错"。
         line: {
           type: 'integer',
-          description: 'insert_at_line：插到第几行**之后**（越界报错）',
+          description: '插在第 N 行之后，0 为开头，文末直接用 mode=append',
         },
         // （v55）两格各留一句：`start_line` 说"起始行、含"，`end_line` 只说"结束行、含"——
         // 原来两格都把"delete_lines 模式"写了一遍，同一件事写两遍。**含两端这条边界一个字没删。**
@@ -234,8 +215,8 @@ export function createSafeEditTool(env: FsEnv): ToolDefinition {
       const result = await guardedWrite(env, ctx, [target]);
       if (!result.ok) return fail(result.code, result.message);
 
-      const beforeLines = decoded.text === '' ? 0 : decoded.text.split('\n').length;
-      const afterLines = plan.text === '' ? 0 : plan.text.split('\n').length;
+      const beforeLines = splitLines(decoded.text).lines.length;
+      const afterLines = splitLines(plan.text).lines.length;
       const backup = result.backups[0];
       const verdict = result.verdicts[0];
       // 语法那一档只有两种可见状态：查过（通过）⇒ 单独一行报 checker；
@@ -270,10 +251,7 @@ export function createSafeEditTool(env: FsEnv): ToolDefinition {
 export function createSafeWriteTool(env: FsEnv): ToolDefinition {
   return {
     name: 'safe_write',
-    description:
-      '新建或整体覆盖文本文件：自动建父目录，写前做语法检查（.ts/.js/.json），失败即中止并保留原文件。' +
-      '**已存在的文件默认拒绝覆盖**（返回现有内容预览）——改局部内容请用 safe_edit，' +
-      '确需整体覆盖请显式给 overwrite:true（会先备份，可用 safe_rollback 恢复）。',
+    description: '新建文本文件，自动建父目录。已有文件默认拒绝覆盖；局部修改或文末追加用 safe_edit。确需整篇重写才用 overwrite:true，先备份并检查支持的语法。',
     parameters: {
       type: 'object',
       properties: {
@@ -563,16 +541,13 @@ export function createSafeRollbackTool(env: FsEnv): ToolDefinition {
 export function createMultiEditTool(env: FsEnv): ToolDefinition {
   return {
     name: 'multi_edit',
-    description:
-      '一次提交跨文件的多处替换，原子性：全部替换与语法检查都通过才落盘，任一失败则全量回滚'
-      + '（落盘前自动留备份，可 safe_rollback 撤）。同一文件的多个 edits 按数组顺序叠加。'
-      + '只改**已存在**的文件（新建用 safe_write）；edits 上限 200 项。',
+    description: '多个确定的 old/new 一起提交，同文件按顺序叠加，可跨文件。只改已有文件，任一匹配失败全部不写。新建用 safe_write。',
     parameters: {
       type: 'object',
       properties: {
         edits: {
           type: 'array',
-          description: '编辑列表，按顺序应用；上限 200 项',
+          minItems: 1, maxItems: 200,
           items: {
             type: 'object',
             properties: {
@@ -583,7 +558,7 @@ export function createMultiEditTool(env: FsEnv): ToolDefinition {
               replace_all: { type: 'boolean', description: '替换全部匹配，默认 false；与 occurrence 互斥' },
               occurrence: { type: 'integer', description: '只替换第 N 处匹配（1-based）；0 = 未指定（默认）' },
             },
-            required: [],
+            required: ['old', 'new'],
             additionalProperties: false,
           },
         },
@@ -629,15 +604,17 @@ export function createMultiEditTool(env: FsEnv): ToolDefinition {
           return invalidArgs('multi_edit', `edits[${index}] 缺少 file`);
         }
 
-        let entry = files.get(fileInput);
+        const guarded = await resolveGuarded(env, ctx, fileInput, { purpose: 'multi_edit', access: 'write' });
+        if (!guarded.ok) {
+          const hint = guarded.code === FS_ERROR_CODES.NOT_FOUND
+            ? '；multi_edit 只改已存在的文件，新建文件请用 safe_write。'
+            : '';
+          return fail(guarded.code, `edits[${index}]（${fileInput}）被拒绝：${guarded.reason}${hint}`);
+        }
+        // 同一文件可由相对路径、绝对路径或别名指向。每项独立鉴权，按实际路径叠加。
+        const key = guarded.path;
+        let entry = files.get(key);
         if (entry === undefined) {
-          const guarded = await resolveGuarded(env, ctx, fileInput, { purpose: 'multi_edit', access: 'write' });
-          if (!guarded.ok) {
-            const hint = guarded.code === FS_ERROR_CODES.NOT_FOUND
-              ? '；multi_edit 只改已存在的文件，新建文件请用 safe_write。'
-              : '';
-            return fail(guarded.code, `edits[${index}]（${fileInput}）被拒绝：${guarded.reason}${hint}`);
-          }
           const read = await readTargetFile(guarded.path, env.maxEditBytes);
           if (read.error !== undefined) {
             return fail(read.code ?? FS_ERROR_CODES.IO_ERROR, `读取 ${guarded.relPath} 失败：${read.error}`);
@@ -655,8 +632,8 @@ export function createMultiEditTool(env: FsEnv): ToolDefinition {
             original: read.buffer,
             applied: 0,
           };
-          files.set(fileInput, entry);
-          order.push(fileInput);
+          files.set(key, entry);
+          order.push(key);
         }
 
         const plan = planEdit(entry.text, parsed);
@@ -693,8 +670,8 @@ export function createMultiEditTool(env: FsEnv): ToolDefinition {
 
       const rows = order.map((key, index) => {
         const entry = files.get(key) as PendingFile;
-        const before = entry.original === null ? 0 : decodeText(entry.original).text.split('\n').length;
-        const after = entry.text === '' ? 0 : entry.text.split('\n').length;
+        const before = entry.original === null ? 0 : splitLines(decodeText(entry.original).text).lines.length;
+        const after = splitLines(entry.text).lines.length;
         const verdict = result.verdicts[index]?.verdict;
         return `  ${entry.relPath} · ${entry.applied} 处编辑 · 行数 ${before} → ${after} · ${verdict === undefined ? '' : describeVerdict(verdict)}`;
       });

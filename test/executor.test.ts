@@ -377,6 +377,15 @@ test('M2-5 屏障生效：exclusive 执行期间没有其他工具在跑', async
   assert.ok(elapsed >= 560, `屏障生效时应串行三组，实测 ${elapsed}ms`);
 });
 
+test('pwsh 外层超时提示先检查已执行的工作，避免重复启动', async t => {
+  const registry = new ToolRegistry();
+  registry.register(makeTool({ name: 'pwsh', timeoutMs: 60, handler: () => new Promise<ToolHandlerResult>(() => {}) }));
+  const h = await setup(t, registry);
+  const [record] = await executeToolCalls([call('slow', 'pwsh')], h.ctx);
+  assert.equal(record!.result.error?.code, 'TOOL_TIMEOUT');
+  assert.match(record!.result.content, /先检查.*勿直接重跑.*runInBackground/u);
+});
+
 test('M2-6 超时处理：超时得 timeout 结果，循环继续', async (t) => {
   const registry = new ToolRegistry();
   registry.register(makeTool({

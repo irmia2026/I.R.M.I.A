@@ -66,6 +66,7 @@ import type { FsEnv } from './env.ts';
 import { resolveGuarded } from './env.ts';
 import { LINUX_FIND_SORT_KEYS, runLinuxFind, type LinuxFindOptions } from './linux-find.ts';
 import { buildMatcher } from './search-core.ts';
+import { estimateTokens } from '../registry.ts';
 import { formatBytes } from './text-codec.ts';
 import {
   ABORTED_RESULT,
@@ -97,25 +98,90 @@ interface SearchHit {
   contextAfter: Array<{ line: number; text: string }>;
 }
 
+// 只拆顶层列表，不破坏 rg 的 {ts,js}、[a,b] 和转义逗号。
+function splitGlobs(input: string): string[] {
+  const parts: string[] = [];
+  let braces = 0, start = 0, inClass = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '\\') { i++; continue; }
+    if (inClass) { if (ch === ']') inClass = false; continue; }
+    if (ch === '[') inClass = true;
+    else if (ch === '{') braces++;
+    else if (ch === '}' && braces) braces--;
+    else if (ch === ',' && !braces) { parts.push(input.slice(start, i)); start = i + 1; }
+  }
+  return [...parts, input.slice(start)].map(g => g.trim()).filter(Boolean);
+}
+
+function listPreview(rows: string[]): string {
+  if (!rows.length) return '(无命中)';
+  let used = 0;
+  for (const [i, row] of rows.entries()) {
+    used += estimateTokens(row) + 1;
+    if (i > 0 && used > 1024) {
+      return rows.slice(0, i).join('\n') + `\n[仅展示 ${i} 项，缩小 path 或 pattern 继续]`;
+    }
+  }
+  return rows.join('\n');
+}
+
+function excerpt(text: string, column: number): string {
+  if (text.length <= 480) return text;
+  let start = Math.max(0, Math.min(column - 161, text.length - 480));
+  let end = start + 480;
+  if (/[\uDC00-\uDFFF]/u.test(text[start]!)) start--;
+  if (end < text.length && /[\uDC00-\uDFFF]/u.test(text[end]!)) end++;
+  return (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '') + ' [行片段]';
+}
+
 function renderHits(hits: readonly SearchHit[], engineLabel: string, header: string): string {
   if (hits.length === 0) return `${engineLabel}\n${header}\n(无命中)`;
-  const maxLine = hits.reduce((max, hit) => {
-    const boundary = Math.max(hit.line, ...hit.contextAfter.map((c) => c.line), ...hit.contextBefore.map((c) => c.line));
-    return Math.max(max, boundary);
-  }, 1);
-  const width = String(maxLine).length;
-  const blocks = hits.map((hit) => {
-    const rows: string[] = [`${hit.relPath}:${hit.line}:${hit.column}: ${hit.text}`];
-    for (const ctx of hit.contextBefore) {
-      rows.push(`  ${String(ctx.line).padStart(width, ' ')}| ${ctx.text}`);
+  // 每个文件按行合并重叠窗口。命中优先于上下文，同一行的不同列保留。
+  const files = new Map<string, Map<number, { text: string; columns: Set<number> }>>();
+  for (const hit of hits) {
+    let lines = files.get(hit.relPath);
+    if (!lines) {
+      lines = new Map();
+      files.set(hit.relPath, lines);
     }
-    rows.push(`  ${String(hit.line).padStart(width, ' ')}: ${hit.text}`);
-    for (const ctx of hit.contextAfter) {
-      rows.push(`  ${String(ctx.line).padStart(width, ' ')}| ${ctx.text}`);
+    for (const ctx of [...hit.contextBefore, ...hit.contextAfter]) {
+      if (!lines.has(ctx.line)) lines.set(ctx.line, { text: ctx.text, columns: new Set() });
     }
-    return rows.join('\n');
-  });
-  return `${engineLabel}\n${header}\n\n${blocks.join('\n\n')}`;
+    const columns = lines.get(hit.line)?.columns ?? new Set<number>();
+    columns.add(hit.column);
+    lines.set(hit.line, { text: hit.text, columns });
+  }
+  const rows = [engineLabel, header];
+  let used = 0;
+  let shown = 0;
+  for (const [path, lines] of files) {
+    const context = [...lines.values()].some(row => !row.columns.size);
+    if (context) { rows.push(path); used += estimateTokens(path); }
+    let previous = 0;
+    for (const [line, row] of [...lines].sort(([a], [b]) => a - b)) {
+      if (context && previous && line > previous + 1) rows.push('…');
+      const location = context ? `> ${line}` : `${path}:${line}`;
+      const text = excerpt(row.text, row.columns.values().next().value ?? 1);
+      const rendered = row.columns.size
+        ? `${location}:${[...row.columns].join(',')}: ${text}`
+        : `  ${line}| ${text}`;
+      const cost = estimateTokens(rendered) + 1;
+      if (!shown && !row.columns.size && used + cost > 512) {
+        if (rows.at(-1) !== '…') rows.push('…');
+        continue;
+      }
+      if (used + cost > 1536 && shown > 0) {
+        rows.push(`[已展示 ${shown} 个命中行，余下内容省略。缩小 path/glob 或用 safe_read 读附近]`);
+        return rows.join('\n');
+      }
+      used += cost;
+      if (row.columns.size) shown++;
+      rows.push(rendered);
+      previous = line;
+    }
+  }
+  return rows.join('\n');
 }
 
 function truncationNote(shown: number, limit: number): string {
@@ -179,7 +245,7 @@ export function searchGateOf(
 // ──────────────────────────────── grep ────────────────────────────────
 
 /** 解析 rg --null 输出。任何解析不了的行都丢掉，绝不让格式细节把整次搜索变成错误 */
-function parseRgNullOutput(stdout: string, root: string, fallbackPath: string): SearchHit[] {
+function parseRgNullOutput(stdout: string, root: string, fallbackPath: string): SearchHit[] | null {
   const hits: SearchHit[] = [];
   // 上下文缓冲：同一文件的连续行先攒着，遇到匹配行再分配到前后
   interface Pending {
@@ -216,7 +282,9 @@ function parseRgNullOutput(stdout: string, root: string, fallbackPath: string): 
     pending.length = 0;
   };
 
-  for (const rawLine of stdout.split(/\r?\n/u)) {
+  let records = 0;
+  for (const rawLine of stdout.split(/\r?\n/u, 100_001)) {
+    if (++records > 100_000) return null;
     if (rawLine === '') continue;
     if (rawLine === '--') {
       flush();
@@ -261,25 +329,18 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
     // 第一句＝**动作 + 对象**；然后三件写清——**范围/默认**（仓库根，可用 path 换）、
     // **路径按什么算**（相对仓库根）、**最容易踩错的那条边界**（默认不区分大小写）。
     // **不解释实现**：原来那句"由 ripgrep 引擎执行"删掉了（引擎名对"它做什么"没有帮助）。
-    description:
-      '用 ripgrep 搜文件内容（不是文件名）。给目录递归搜、给文件只搜它（路径相对工作根）；'
-      + '默认不区分大小写（要区分传 case_sensitive）；定位后用 safe_read 读区间。'
-      // v64（她的实测，本机复核过）：`rg` **不做编码嗅探** ⇒ 非 UTF-8（GBK 等）的文件搜不到
-      // ——`0 命中`不等于`没有`。用户的裁决：**不追平**（给 rg 加逐文件嗅探代价大、收益低），写明真相即可。
-      // ⚠ 长度：这一件贴着**单件 100 token 的预算**（`MAX_DESCRIPTION_TOKENS`）——写短句，别展开。
-      + '只搜 UTF-8：非 UTF-8 文件搜不到，0 命中不等于没有。' + PATH_HINT + '。',
+    description: '按内容定位文件和行号。先少取命中，需上下文用 safe_read 读附近。按名字找用 find。无命中仍可能受编码、忽略规则或大小限制。',
     parameters: {
       type: 'object',
       properties: {
-        pattern: { type: 'string', description: '正则表达式（默认）或字面量（fixed_strings=true）' },
-        path: { type: 'string', description: '搜索范围：目录（递归）或单个文件；默认工作根' },
-        glob: { type: 'string', description: '文件名过滤，如 "*.ts" 或 "src/**/*.{ts,js}"；多个用逗号分隔' },
-        context: { type: 'integer', description: '每条命中前后各带几行上下文，默认 0，上限 20' },
-        max_results: { type: 'integer', description: '最多返回多少条命中，默认 40' },
-        // 边界那条：默认值写在这里，描述**只**说"要区分就传 true"（不再拿引擎名做参照物）
-        case_sensitive: { type: 'boolean', description: '区分大小写，默认 false' },
-        fixed_strings: { type: 'boolean', description: '把 pattern 当字面量而不是正则，默认 false' },
-        max_file_bytes: { type: 'integer', description: '跳过大于该字节数的文件，默认 8388608' },
+        pattern: { type: 'string', description: '默认正则；原样搜字符串用 fixed_strings。' },
+        path: { type: 'string', description: '单文件或目录，默认工作根递归。支持 MEMORIES/、diary/。' },
+        glob: { type: 'string', description: '文件过滤，如 *.{ts,js}，多个用逗号分隔。' },
+        context: { type: 'integer', minimum: 0, maximum: 20, description: '命中前后各几行，默认0。' },
+        max_results: { type: 'integer', minimum: 1, maximum: 1000, description: '最多展示的命中行数，默认40。' },
+        case_sensitive: { type: 'boolean', description: '默认忽略大小写。' },
+        fixed_strings: { type: 'boolean', description: '按字面搜，默认关。' },
+        max_file_bytes: { type: 'integer', minimum: 1024, maximum: 536870912, description: '跳过更大文件，默认8 MiB。' },
       },
       required: ['pattern'],
       additionalProperties: false,
@@ -330,7 +391,7 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
       const matcher = matcherResult.matcher;
       if (ctx.signal.aborted) return ABORTED_RESULT;
 
-      const globs = globArg === undefined ? [] : globArg.split(',').map((g) => g.trim()).filter((g) => g !== '');
+      const globs = globArg === undefined ? [] : splitGlobs(globArg);
       const rgArgs = [
         '--line-number',
         '--no-heading',
@@ -361,6 +422,7 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
           : result.failed && result.code === null
             ? result.stderr.trim() || '无法启动'
             : result.stderr.trim() || `退出码 ${result.code ?? 'null'}`;
+        if (/error parsing glob|unclosed alternate|invalid glob/iu.test(why)) return invalidArgs('grep', 'glob 格式有误：' + why);
         return fail(
           FS_ERROR_CODES.SEARCH_FAILED,
           `ripgrep 未返回结果：${why}（引擎 ${gate.command}）。`
@@ -370,7 +432,8 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
       }
 
       const hits = parseRgNullOutput(result.stdout, ctx.workspaceRoot, searchRoot);
-      for (const hit of hits) {
+      if (hits === null) return fail(FS_ERROR_CODES.SEARCH_FAILED, '结果记录过多，无法完整统计，请缩小 path/glob。');
+      for (const hit of hits.slice(0, maxResults)) {
         const hit2 = matcher(hit.text);
         hit.column = hit2 === null ? 1 : hit2.index + 1;
       }
@@ -379,7 +442,7 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
       const header =
         `模式 ${'`'}${pattern}${'`'} · 命中 ${hits.length} 处 / 文件 ${new Set(hits.map((h) => h.relPath)).size} 个 · ` +
         `context=${contextLines}${ignoreCase ? ' · 忽略大小写' : ' · 区分大小写'}${fixedStrings ? ' · 字面量' : ''}`;
-      return ok(renderHits(limited, engine, header) + truncationNote(limited.length, maxResults) + decodeNote(result));
+      return ok(renderHits(limited, engine, header) + (hits.length > maxResults ? truncationNote(limited.length, maxResults) : '') + decodeNote(result));
     },
   };
 }
@@ -584,68 +647,24 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
     // 名字：`find` → **`find`**（用户 2026-10-13 的裁决「名字不误导，desc 才算」那一批）。
     // 与 `grep` 成对：`find` 按**文件名**、`grep` 按**内容**（`find` 本来就是"找文件"的动词）。
     name: 'find',
-    /**
-     * **描述口径（v74 重写，2026-10-20 深夜；用户转述她自己的话：「find 的用法我也当着面认了错，
-     * 真跑了十几次把参数摸清」）**。
-     *
-     * **依据（不是感觉，是她自己那 26 次 `tool/call name=find` 的现场）**：
-     *   · turn 2932.1 / 2936.1：只传 `{ext:'ts'}` 不传 `pattern` ⇒ `参数非法——缺少 pattern`（两次）；
-     *   · turn 2917.4/5：传 `type:'folder'`（该参数叫 **`file_type`**）⇒ 参数被静默忽略，
-     *     她在"只要目录"的语义下拿到的是文件；
-     *   · turn 2936.5：把**文件**传给 `path` ⇒ 报错才知道 find 只吃目录（要按内容搜得用 grep）；
-     *   · turn 2908.2 / 2930.2 / 2931.1 / 2936.x：十几次用**绝对路径**（`C:\…` / `D:\…`）——
-     *     而旧描述那句"限定范围传 path（**相对仓库根**）"是误导：绝对路径一直是对的；
-     *   · turn 2930.1：用 `max_results:0` 只问数量（这条得留着，它是省上下文的正解）。
-     *
-     * **改法（重写，不是追加）**：第一句把分工写死（`find` 按**文件名**＝glob；`grep` 按**内容**＝rg
-     * 那一档）；随后只留**会出错/会静默错**的四条：`pattern` 必填（只给 `ext` 会报错）、正则的
-     * **括弧分支静默 0 命中**（v64 实测过的真坑）、`path` 可绝对、只吃目录、`file_type`（**不叫
-     * `type`**）、`max_results=0` 只报数量；末尾**一行示例**。
-     * **删掉**：`\d`/`[0-9]`/`{}`/`^$` 那一串"支持清单"（v64 已验证它们全认，列出来只占预算）
-     * 与 `PATH_HINT`（那句"路径按仓库根算…只约束写"是六件工具共用的一份，但 `find` 只读、
-     * 而且正是"相对仓库根"这一句把她引向"绝对路径不能用"的误读）。
-     * **预算（实测，`estimateTokens` 同一把尺）**：改写前 **88** token（`catalogTokens` 5405）；
-     * 改写后 **90**（5407，上界 5500 ⇒ 余 **93**，单件 100 门照过）。
-     */
     description: local
-      ? '按名称搜文件/目录，内容用 grep。pattern 支持 * ? 或子串，regex=true 用正则。'
-        + 'path 默认工作目录，可指定绝对目录。max_results=0 只计数。大目录可能只返回部分。'
-      :
-      '按文件名（glob）搜；内容用 grep。pattern 必填：* ? 通配或字面子串，regex=true 按正则'
-      + '（分支别写括号，用 [ab]），匹配整个文件名；只给 ext 会报错。'
-      + 'path 可绝对或相对工作根、只吃目录（文件用 grep），不传=全盘；file_type 选 file|folder。'
-      + 'max_results=0 只数数量。例：{pattern:"*.log",path:"D:/x",max_results:0}',
+      ? '跨子目录按名或路径找文件、目录。扫描未完成时只报下限。仅本层用 safe_read，正文用 grep。'
+      : '跨子目录按名或路径找文件、目录（Everything）。可查今天改过的、大文件、多后缀。仅本层用 safe_read，正文用 grep。',
     parameters: {
       type: 'object',
       properties: {
-        // ── 参数面压缩（v55，2026-10-13）：只删重复与废话，取值/默认值/边界一个没删 ──
-        // 逐条账见 `_research/_tmp-v55-params-account.mts`。三条口径：
-        //   ① 同一件事在同一件工具里不写两遍（`max_results` 的默认/上限/0 语义只在它自己那一格说）；
-        //   ② 括号里的举例能用更短的写法说清就换短的（`match_path` 那对命中示例保留——它是判据本身）；
-        //   ③ **不删能力、不删取值、不删边界**：`sort_by` 的 8 个取值仍在 `enum` 里，`detail` 的两档、
-        //      `file_type` 的三档、`regex`/`whole_word`/`ignore_case` 的默认值全部原样保留。
-        pattern: { type: 'string', description: '文件名模式，支持 * ?，如 "*.test.ts"；也吃字面子串 "config"；regex=true 按正则解释' },
-        // 范围那条（v64）：**不传＝搜全盘**才是这一件的默认行为（用户：「全盘使用应该是默认行为，
-        // 怎么可以设计成默认工作根呢」）。⚠ 信任范围只限工作目录那一档里，"全盘"会绕过配置里写明
-        // 的限制 ⇒ 那种配置下默认仍是**边界根**（实现见 handler 里的 boundary 判据）。
-        path: { type: 'string', description: local
-          ? '目录，可绝对或相对；不传搜工作目录'
-          : '限定目录（相对工作根）；不传＝搜全盘（只限工作目录那一档＝该根内）；只吃目录，传文件走 grep' },
-        max_results: { type: 'integer', description: '最多几条，默认 100，上限 2000；0 = 只报数量' },
-        // `match_path`（v55）：删掉的是"而不是只匹配名字"这句**重复**——同一句的前半句已经说了
-        // "匹配整条路径"，默认值与那对命中示例（判据本身）一字未动。
-        match_path: { type: 'boolean', description: local
-          ? 'true = 匹配绝对路径，分隔符 /'
-          : 'true = 匹配整条路径，默认 false；此时分隔符写 \\（fs/index 命中 0，fs\\index 命中 1）' },
-        ignore_case: { type: 'boolean', description: '忽略大小写，默认 true' },
-        regex: { type: 'boolean', description: 'pattern 按正则解释，默认 false' },
-        whole_word: { type: 'boolean', description: '全词匹配，默认 false' },
-        file_type: { type: 'string', enum: [...ES_FILE_TYPES], description: '条目类型，默认 all（取值即 enum）' },
-        ext: { type: 'string', description: '扩展名过滤，如 "ts"；只在 regex=false 时生效' },
-        // `sort_by` 的取值就在同一格的 `enum` 里逐条列着 ⇒ 描述只留"它是什么"，不再重复"默认由引擎决定"
-        // （那句已由 `enum` 与实参拼装那一段的注释承担）；取值一个没少。
-        sort_by: { type: 'string', enum: [...sortKeys], description: '排序键' },
-        detail: { type: 'string', enum: [...ES_DETAILS], description: 'paths（默认）只列路径；full 加大小与时间' },
+        pattern: { type: 'string', description: local ? '子串或通配，如 *.test.ts。仅按扩展名给 *。' : '子串、* ? 通配或单个索引条件，如 dm:today、size:>100kb。用 ext 叠加后缀，别用空格拼条件。' },
+        path: { type: 'string', description: local ? '绝对目录或相对工作根；省略搜工作目录。' : '绝对目录或相对工作根。省略搜整个索引，受限时仅边界根。' },
+        max_results: { type: 'integer', minimum: 0, maximum: 2000, description: '默认100。0只计数，取前几项配 sort_by。' },
+        match_path: { type: 'boolean', description: local ? 'true 匹配绝对路径，分隔符 /，默认只匹配名字。' : '默认只匹配名字。true 匹配完整路径，分隔符用反斜杠。' },
+        ignore_case: { type: 'boolean', description: '默认忽略大小写。' },
+        regex: { type: 'boolean', description: local ? '默认关。正则匹配子串，精确匹配用 ^ 和 $。' : '默认关。正则精确匹配用 ^ 和 $；分支可用 a|b，避免括号分组。' },
+        whole_word: { type: 'boolean', description: '整词匹配，默认关。' },
+        file_type: { type: 'string', enum: [...ES_FILE_TYPES], description: '默认 all，file 文件，folder 目录。' },
+        ext: { type: 'string', description: local ? '单个扩展名，如 ts，正则模式忽略。' : '如 ts 或 ts;py，单按后缀筛选给 pattern:"*"。正则模式忽略。' },
+        order: { type: 'string', enum: ['asc', 'desc'], description: '配 sort_by。最新或最大在前用 desc，省略沿用引擎默认。' },
+        sort_by: { type: 'string', enum: [...sortKeys], description: local ? '升序，默认按名称。date_modified 较早优先，size 较小优先。' : '本机 date_modified 最新优先，size 最大优先。' },
+        detail: { type: 'string', enum: [...ES_DETAILS], description: '默认 paths。full 附大小和修改时间，汇总只看已列项。' },
       },
       required: ['pattern'],
       additionalProperties: false,
@@ -679,6 +698,9 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       const sortRes = readOptionalEnum(args, 'sort_by', sortKeys);
       if ('error' in sortRes) return invalidArgs('find', sortRes.error);
       const sortBy = sortRes.value;
+      const order = readOptionalEnum(args, 'order', ['asc', 'desc'] as const);
+      if ('error' in order) return invalidArgs('find', order.error);
+      if (order.value && !sortBy) return invalidArgs('find', 'order 需要同时指定 sort_by');
       const detailRes = readOptionalEnum(args, 'detail', ES_DETAILS);
       if ('error' in detailRes) return invalidArgs('find', detailRes.error);
       // max_results=0 一条都不列，这时 CSV 那组开关纯属白付：detail 一律按 paths 走
@@ -724,7 +746,7 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
           const result = await runLinuxFind({
             root: searchRoot ?? ctx.workspaceRoot, pattern, regex, ignoreCase, matchPath, wholeWord,
             ext, fileType, maxResults, detail: detail === 'full',
-            sortBy: (sortBy ?? 'name') as LinuxFindOptions['sortBy'],
+            descending: order.value === 'desc', sortBy: (sortBy ?? 'name') as LinuxFindOptions['sortBy'],
           }, ctx.signal);
           if ('error' in result) {
             return result.invalidPattern ? invalidArgs('find', result.error)
@@ -742,7 +764,7 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
             return (hit.size === null ? '-' : formatBytes(hit.size)) + ' · ' + date + ' · ' + display;
           });
           const more = result.matched > result.hits.length ? truncationNote(result.hits.length, maxResults) : '';
-          return ok(heading + '\n\n' + (lines.join('\n') || '(无命中)') + more + partial);
+          return ok(heading + '\n\n' + listPreview(lines) + more + partial);
         } catch (error) {
           return ctx.signal.aborted ? ABORTED_RESULT
             : fail(FS_ERROR_CODES.SEARCH_FAILED, '文件名搜索未完成。可缩小 path 或简化正则。' + String(error));
@@ -761,7 +783,10 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       if (!ignoreCase) esArgs.push('-i');
       if (matchPath) esArgs.push('-p');
       if (wholeWord) esArgs.push('-w');
-      if (sortBy !== undefined) esArgs.push('-sort', ES_SORT_MAP[sortBy]);
+      if (sortBy !== undefined) {
+        const suffix = order.value === 'asc' ? '-ascending' : order.value === 'desc' ? '-descending' : '';
+        esArgs.push('-sort', ES_SORT_MAP[sortBy] + suffix);
+      }
       if (detail === 'full') esArgs.push(...ES_CSV_ARGS);
       if (regex) {
         // **`-r` 必须紧挨着模式串**（实测：中间夹 `--` 或别的开关，正则就不生效、静默回 0 命中）。
@@ -808,7 +833,7 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
           + `（max_results=0：只统计不列条目；要看清单请传 max_results≥1）${decodeNote(result)}`,
         );
       }
-      const fallback = countOnly && result.code === 0 && !result.timedOut && counted === null
+      const fallback = countOnly && !engineDead && !result.timedOut && result.code !== null && (result.code !== 0 || counted === null)
         ? await env.deps.runProcess(gate.command, esArgs, { timeoutMs: 14_000, signal: ctx.signal })
         : null;
       const effective = fallback ?? result;
@@ -825,13 +850,17 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
         );
       }
       const stdout = effective.stdout;
+      if (countOnly) {
+        const total = stdout.split(/\r?\n/u).filter(line => line.trim()).length;
+        return ok(`${engine}\n命中 ${total} 个${filterNote}（max_results=0：只统计不列条目）${decodeNote(effective)}`);
+      }
 
       // 这里只剩**列表档**（计数档在上面那条分支里就返回了，回落那一路也从同一个出口出）；
       // `engine` / `filterNote` 在那条分支之前就拼好了，两档共用。
       // detail:'full' —— devkit 一次调用能拿到的全在这里：每条 name/size/修改时间，
       // 外加头部总大小（源 `tools/es_search.py:316-346` 的 items + total_size + count）。
       if (detail === 'full') {
-        const items = parseEsCsv(stdout);
+        const items = parseEsCsv(stdout).slice(0, maxResults);
         const knownSizes = items.filter((item) => item.sizeKnown);
         const totalSize = knownSizes.reduce((sum, item) => sum + item.size, 0);
         // 目录在 es.exe 的 CSV 里**没有大小**（Size 列是空串，实测）：一个目录都没有大小时
@@ -839,27 +868,26 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
         const sizeNote = knownSizes.length === 0 ? '' : ` · 共 ${formatBytes(totalSize)}`;
         const truncated = items.length >= maxResults;
         const header =
-          `模式 ${'`'}${pattern}${'`'} · 命中 ${items.length} 个${filterNote}${sizeNote}`
+          `模式 ${'`'}${pattern}${'`'} · 命中 ${truncated ? "至少 " : ""}${items.length} 个${filterNote}${sizeNote}`
           + (truncated ? `（前 ${items.length} 项合计）` : '');
         if (items.length === 0) return ok(`${engine}\n${header}\n(无命中)${decodeNote(effective)}`);
         const body = items
           .map((item) => {
             const size = item.sizeKnown ? formatBytes(item.size) : '-';
             return `${size} · ${item.dateModified} · ${esItemPath(item, ctx.workspaceRoot)}`;
-          })
-          .join('\n');
-        return ok(`${engine}\n${header}\n\n${body}${truncationNote(items.length, maxResults)}${decodeNote(effective)}`);
+          });
+        return ok(`${engine}\n${header}\n\n${listPreview(body)}${truncationNote(items.length, maxResults)}${decodeNote(effective)}`);
       }
 
       const found = stdout
         .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter((line) => line !== '');
-      const header = `模式 ${'`'}${pattern}${'`'} · 命中 ${found.length} 个${filterNote}`;
+      const header = `模式 ${'`'}${pattern}${'`'} · 命中 ${found.length >= maxResults ? "至少 " : ""}${found.length} 个${filterNote}`;
       const limited = found.slice(0, maxResults);
-      const body = limited.map((p) => relative(ctx.workspaceRoot, p).replaceAll('\\', '/')).join('\n');
+      const body = listPreview(limited.map((p) => relative(ctx.workspaceRoot, p).replaceAll('\\', '/')));
       return ok(
-        `${engine}\n${header}\n\n${body}${found.length === 0 ? '(无命中)' : ''}`
+        `${engine}\n${header}\n\n${body}`
         + `${truncationNote(limited.length, maxResults)}${decodeNote(effective)}`,
       );
     },

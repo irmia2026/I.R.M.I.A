@@ -14,6 +14,45 @@ import { CommandRegistry } from '../src/commands/registry.ts';
 import { oneBotActions } from '../src/channel/onebot-actions.ts';
 import { officialActions } from '../src/channel/qq-official-actions.ts';
 
+test('官机禁言未授权时 list、help、run 说明入口，授权后沿统一指令实际发出查询和禁言', async t => {
+  const {log,store} = await sessionFixture(t);
+  append(log,'wake/channel',{channel:'qq-official',chatType:'group',chatId:'GROUP',person:'A',text:'hi',messageId:'1',msgSeq:1});
+  const calls:string[] = [];
+  const make = (writes:string[]) => createUnifiedCommandRegistry({
+    getLoop:()=>null,getStatus:()=>'',external:store,
+    adapters:[officialActions({
+      name:'qq-official',selfIds:()=>['self'],
+      snapshot:()=>({gateway:{connected:true,reconnectAttempts:0}}),
+      async requestGroup(group,path,method,body,authorize) {
+        authorize();
+        calls.push([group,path,method].join('/'));
+        return {status:200,text:'{}',body:method==='GET'?{members:[]}:{}};
+      },
+    },writes)],
+  });
+  const args={sid:'qq:group:GROUP',user_id:'A',duration:60};
+  const ctx={actor:'agent' as const,origin:'test'};
+  const disabled=make([]);
+  assert.equal(disabled.get('group.mute'),null);
+  assert.match(disabled.formatList(),/未授权.*group\.mute/);
+  for (const r of [disabled.formatHelp('/group mute'),disabled.formatHelp('group.review'),await disabled.run('group.mute',args,ctx)]) {
+    assert.equal(r.errorCode,'command-disabled');
+    assert.match(r.summary,/消息适配器.*保存并重启/);
+  }
+  assert.equal(disabled.formatHelp('group.typo').errorCode,'unknown-command');
+  assert.equal(calls.length,0);
+  const enabled=make(['group.mute']);
+  assert.ok(enabled.formatHelp('group.mute').ok);
+  const abort=new AbortController();
+  const request=enabled.run('group.mute',args,{...ctx,signal:abort.signal});
+  abort.abort();
+  assert.equal((await request).ok,false);
+  assert.equal(calls.length,0);
+  const result=await enabled.run('group.mute',args,ctx);
+  assert.ok(result.ok,result.summary);
+  assert.deepEqual(calls,['GROUP/restrict_chat_setting/GET','GROUP/restrict_chat_setting/POST']);
+});
+
 test('适配器操作复用会话目录和策略，同号跨平台、群私聊、错号与撤回期间策略变化', async t => {
   const {log,store} = await sessionFixture(t);
   for (const [channel,chatType] of [['onebot','group-at'],['qq-official','group'],['onebot','c2c']]) {

@@ -152,5 +152,38 @@ class BatchContracts(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("_image", result["results"][0])
 
 
+class ScreenshotContracts(unittest.TestCase):
+    def test_lossless_ui_and_mixed_cache(self):
+        from PIL import Image, features
+        from screenshot_codec import encode_screen
+        from tempfile import TemporaryDirectory
+        if not features.check("webp"):
+            self.skipTest("WebP codec unavailable")
+        with TemporaryDirectory() as root, Image.new("RGB", (1600, 900), "white") as screen:
+            screen.putpixel((233, 421), (21, 85, 213))
+            directory = Path(root)
+            for i in range(64):
+                (directory / ("%064x.jpg" % i)).write_bytes(b"old")
+            data = encode_screen(screen)
+            result = worker.save_image(data, directory)
+            self.assertEqual(result["mime"], "image/webp")
+            self.assertTrue(result["key"].endswith(".webp"))
+            self.assertEqual(len(list(directory.iterdir())), 64)
+            with Image.open(directory / Path(result["key"]).name) as decoded:
+                self.assertEqual(screen.size, decoded.size)
+                self.assertEqual(screen.tobytes(), decoded.convert("RGB").tobytes())
+
+    def test_jpeg_fallback_keeps_grid(self):
+        from PIL import Image
+        import io
+        from screenshot_codec import encode_screen
+        with patch("screenshot_codec.features.check", return_value=False):
+            with Image.new("RGB", (1600, 900), "white") as screen:
+                data = encode_screen(screen)
+            with Image.open(io.BytesIO(data)) as decoded:
+                self.assertEqual(decoded.format, "JPEG")
+                self.assertEqual(decoded.size, (1600, 900))
+
+
 if __name__ == "__main__":
     unittest.main()

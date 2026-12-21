@@ -17,7 +17,7 @@
  *   · `safe_read` **收目录**：传目录路径就把目录内容列出来（`renderDirectoryListing`，
  *     与旧 `list_dir` 同一套渲染、同一套上限），她再也不必先猜"这是文件还是目录"——
  *     那正是历史上 13 次 `list_dir` 失败与 1 次 `safe_read` 传目录的同一个病根；
- *   · `pwsh` 的描述里补半句指路（`Get-ChildItem`），递归/隐藏/按时间排这些少数用法有出口。
+ *   · `pwsh` 的描述里补半句指路（`Get-ChildItem`），隐藏项等特殊用法有出口。
  *
  * **判据一处**：列目录的渲染只有 {@link renderDirectoryListing} 一份实现。删 `list_dir` 时
  * 最该避免的就是"两个工具各写一套列目录"——那正是它当初该合并的理由。
@@ -29,10 +29,12 @@
 
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { estimateTokens } from '../registry.ts';
 
 // blob 目录名与 blobId 形状的唯一定义点在 state/blob-store.ts（写入端同源），这里只做转发
 import { BLOB_DIR_NAME, BLOB_ID_PATTERN } from '../../state/blob-store.ts';
-import { PATH_HINT } from '../boundary.ts';
+
 import type { FsEnv } from './env.ts';
 import { resolveGuarded } from './env.ts';
 import { resolveInsideRoot } from './path-guard.ts';
@@ -40,7 +42,7 @@ import { readDirEntries } from './search-core.ts';
 import {
   decodeText,
   formatBytes,
-  LINE_NUMBER_WIDTH,
+  globToRegExp,
   looksBinary,
   splitLines,
   withLineNumbers,
@@ -169,21 +171,59 @@ function decodeWithEncoding(
  * 按 UTF-8 字节把**单个字符串**截到上限以内，不切坏代理对（emoji / 生僻字）。
  *
  * 只在"一行本身就超过字节上限"时用得上：那时按行截断没有位置可切，只能切行内。
- * 二分而不是逐字符累加——4 MB 的行逐字符算字节是 O(n²)，会把一次 safe_read 变成几十秒。
+ * 只编码可能装进本页的前缀，随后退到 UTF-8 字符边界。
  */
 function cutToByteBudget(line: string, budget: number): string {
-  if (budget <= 0) return '';
-  if (Buffer.byteLength(line, 'utf8') <= budget) return line;
-  let lo = 0;
-  let hi = line.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    // 落在代理对中间时退一格：半个代理对编出来是替换字符，不如少一个字符
-    const end = mid > 0 && mid < line.length && /[\uD800-\uDBFF]/u.test(line[mid - 1] as string) ? mid - 1 : mid;
-    if (Buffer.byteLength(line.slice(0, end), 'utf8') <= budget) lo = mid;
-    else hi = mid - 1;
+  let end = Math.min(line.length, budget);
+  if (end < line.length && /[\uDC00-\uDFFF]/u.test(line[end]!)) end--;
+  const buf = Buffer.from(line.slice(0, end));
+  if (buf.length <= budget) return buf.toString();
+  let i = budget;
+  while (i > 0 && (buf[i]! & 0xc0) === 0x80) i--;
+  return buf.toString('utf8', 0, i);
+}
+
+const DEFAULT_PAGE_TOKENS = 2048;
+// 给文件头、定位信息和模型层外置阈值留余量。
+const PAGE_BYTES = 12 * 1024;
+
+function versionOf(...parts: (string | Buffer)[]): string {
+  const hash = createHash('sha256');
+  for (const part of parts) hash.update(part).update('\0');
+  return hash.digest('hex').slice(0, 20);
+}
+
+// 外置结果是不可变 UTF-8 文本。每次仍走路径权限检查，游标只定位，不授予权限。
+async function readResultPage(path: string, cursor: string | undefined, budget: number) {
+  const file = await open(path, 'r');
+  try {
+    const info = await file.stat();
+    const id = versionOf(path, String(info.size), String(info.mtimeMs), String(info.ino));
+    const match = /^b-([a-f0-9]{20})-(\d{1,16})$/u.exec(cursor ?? '');
+    const offset = Number(match?.[2] ?? 0);
+    if (cursor !== undefined && (match?.[1] !== id || offset >= info.size)) {
+      return invalidArgs('safe_read', '外置结果已变化或游标无效，请从原路径重新读取');
+    }
+    const buf = Buffer.alloc(Math.min(8192, budget, info.size - offset));
+    const { bytesRead } = await file.read(buf, 0, buf.length, offset);
+    if (bytesRead !== buf.length) return fail(FS_ERROR_CODES.IO_ERROR, '读取期间文件发生变化，请重读');
+    let end = bytesRead;
+    if (offset + end < info.size) {
+      // fatal + stream 仅缓存未完整的末尾码点，不容忍页内乱码。
+      const page = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf, { stream: true });
+      end = Buffer.byteLength(page);
+      const newline = buf.lastIndexOf(10, end - 1);
+      if (newline > end / 2) end = newline + 1;
+    }
+    if (!end && info.size) return invalidArgs('safe_read', '分页预算不足一个字符');
+    const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf.subarray(0, end));
+    if (body.includes('\0')) return fail(FS_ERROR_CODES.BINARY_FILE, '外置结果包含二进制数据，无法作为文本分页');
+    const next = offset + end;
+    const suffix = next < info.size ? `续读 cursor=b-${id}-${next}` : '已到末尾';
+    return ok(`外置结果 · 字节 [${offset},${next}) / ${info.size} · ${suffix}\n${body}`);
+  } finally {
+    await file.close();
   }
-  return line.slice(0, lo);
 }
 
 // ──────────────────────────────── safe_read ────────────────────────────────
@@ -193,33 +233,20 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
     name: 'safe_read',
     // 描述口径（v64，用户 2026-10-13）：**一句祈使句 = 动作 + 对象**，再加一句边界/默认，
     // 细节全下沉到参数说明（offset/limit/head/tail/depth 的用法都在各自那一格里）。
-    // 路径基准与具名根**不在这里重复**——它们由共享常量 `PATH_HINT` 说一次（六个工具共用一份措辞）。
-    description:
-      '读文本文件，带真实行号（可直接给 safe_edit 用）。传目录则列目录；'
-      + `自动检测编码（BOM/UTF-8/GBK）；offset 超出末行就从最后一行起。只读。${PATH_HINT}。`,
+    description: '已知路径读带行号原文或列目录。日志用 tail，本层最新用 sort_by+limit。',
     parameters: {
       type: 'object',
       properties: {
-        // ── safe_read 参数面压缩（v55，2026-10-13）：只删重复与废话，取值/默认值/边界一个没删 ──
-        // 逐条账见 `_research/_tmp-v55-params-account.mts`。三条口径同上：① 同一件事不写两遍；
-        // ② 工具描述已经说清的（"每行都带真实行号前缀"）不在参数里再点一次；
-        // ③ **不删能力、不删取值、不删边界**（`limit` 的两档默认 200/全部、`depth` 的 1..5、
-        //   `head`/`tail` 的互斥、`encoding` 的六个取值全部原样保留）。
-        path: {
-          type: 'string',
-          description: `文件或目录路径（相对或绝对）。${PATH_HINT}。目录则列出条目（类型/大小/修改时间）`,
-        },
-        offset: { type: 'integer', description: '起始行号，1-based，默认 1（0=1；超出末行就从最后一行起）' },
-        limit: { type: 'integer', description: '最多几行，默认全部；path 是目录时＝最多列几条，默认 200' },
-        // 各档都保留：`offset` 的 1-based 口径由它自己那一格承担，`head`/`tail`/`depth` 只留互斥与边界
-        head: { type: 'integer', description: '只读前 N 行，与 offset/limit/tail 互斥（目录不适用）' },
-        tail: { type: 'integer', description: '只读后 N 行，与 offset/limit/head 互斥（目录不适用）' },
-        depth: { type: 'integer', description: 'path 是目录时的递归层数：默认 1，上限 5' },
-        encoding: {
-          type: 'string',
-          enum: ['auto', 'utf8', 'utf16le', 'utf16be', 'gbk', 'latin1'],
-          description: '强制指定编码，默认 auto 自动检测',
-        },
+        path: { type: 'string', description: '绝对或相对工作根。日记 diary/，记忆 MEMORIES/。' },
+        offset: { type: 'integer', minimum: 0, description: '起始行从1算，0同1，越界取末行。' },
+        limit: { type: 'integer', minimum: 1, maximum: 200000, description: '行数；目录项数默认200，最多5000。' },
+        head: { type: 'integer', minimum: 1, maximum: 200000, description: '前N行，互斥 tail/offset/limit。' },
+        tail: { type: 'integer', minimum: 1, maximum: 200000, description: '后N行，互斥 head/offset/limit。限8 MiB。' },
+        depth: { type: 'integer', minimum: 1, maximum: 5, description: '目录层数，默认1。' },
+        glob: { type: 'string', maxLength: 255, description: '仅本层文件，如 *、*.log。' },
+        sort_by: { type: 'string', enum: ['name','date_modified','size'], description: '本层名称升序（默认）、最新或最大在前。' },
+        encoding: { type: 'string', enum: ['auto', 'utf8', 'utf16le', 'utf16be', 'gbk', 'latin1'], description: '默认自动检测，乱码时指定。' },
+        cursor: { type: 'string', description: '原路径续读照抄游标，勿混行号。blobs/ 首次只传 path。' },
       },
       required: ['path'],
       additionalProperties: false,
@@ -285,6 +312,29 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
 
       // v42：**目录也收**（`allowDirectory`）。从前这里是一句「是目录；查看目录内容请用 list_dir」，
       // 而 list_dir 已经删掉——列目录这件事现在归这里，所以再把它挡回去就是"指路到不存在的工具"。
+      const sort = args['sort_by'];
+      const glob = args['glob'];
+      const listingOnly = sort !== undefined || glob !== undefined;
+      if (sort !== undefined && sort !== 'name' && sort !== 'date_modified' && sort !== 'size') {
+        return invalidArgs('safe_read', '目录 sort_by 用 name、date_modified 或 size');
+      }
+      if (listingOnly && (depthRes.value ?? 1) !== 1) {
+        return invalidArgs('safe_read', 'glob 和 sort_by 只看当前目录，跨子目录筛选排序请用 find');
+      }
+      let fileFilter: RegExp | undefined;
+      if (glob !== undefined) {
+        if (typeof glob !== 'string' || !glob.trim() || glob.length > 255 || /[\/\\[\]{}]/u.test(glob) || glob.split('*').length > 3) {
+          return invalidArgs('safe_read', 'glob 只填文件名，支持 ? 和最多两个 *，例如 *.log，目录另填 path');
+        }
+        const pattern = globToRegExp(glob);
+        fileFilter = process.platform === 'win32' ? new RegExp(pattern.source, 'iu') : pattern;
+      }
+      const cursor = readOptionalString(args, 'cursor');
+      if (args['cursor'] !== undefined && (!cursor || head !== undefined || tail !== undefined ||
+        offset !== undefined || limit !== undefined || depthRes.value !== undefined)) {
+        return invalidArgs('safe_read', '续读请传原 path、cursor 和原编码，不混用其他范围参数');
+      }
+
       const guarded = await resolveGuarded(env, ctx, pathInput, {
         purpose: 'safe_read',
         access: 'read',
@@ -311,7 +361,10 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
       // （2 层 87 / 1 层 46 / 3 层 3），是它使用率最高的非默认参数——递归这一轴没有同形替代
       // （pwsh 的 Get-ChildItem -Recurse 不给类型/大小/修改时间这三格，也没有条数上限）。
       if (info.isDirectory()) {
+        if (cursor) return invalidArgs('safe_read', '目录不支持续读游标');
         const listing = await renderDirectoryListing(guarded.path, guarded.relPath, {
+          ...(fileFilter ? { fileFilter } : {}),
+          ...(sort ? { sort } : {}),
           ...(depthRes.value === undefined ? {} : { depth: depthRes.value }),
           ...(limit === undefined ? {} : { maxEntries: limit }),
           signal: ctx.signal,
@@ -323,7 +376,21 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
         return ok(listing.content + ignored);
       }
 
+      if (listingOnly) return invalidArgs('safe_read', 'glob 和 sort_by 只用于目录，读取文件请去掉');
       const size = info.size;
+      if (/^blobs[\\/][a-f0-9]{64}$/u.test(pathInput) && !args['encoding'] &&
+          ((!cursor && head === undefined && tail === undefined && offset === undefined && limit === undefined)
+          || cursor?.startsWith('b-'))) {
+        try {
+          return await readResultPage(guarded.path, cursor, env.maxReadBytes);
+        } catch (err) {
+          return fail(FS_ERROR_CODES.IO_ERROR, '无法分页读取 UTF-8 外置结果：' + toErrorMessage(err));
+        }
+      }
+      if (tail !== undefined && size > HARD_READ_LIMIT) {
+        return fail(FS_ERROR_CODES.TOO_LARGE, '文件超过 8 MiB，无法确定真实末行。请用 pwsh 的 Get-Content -Tail 读取。');
+      }
+
 
       const readLen = Math.min(size, HARD_READ_LIMIT);
       let buf: Buffer;
@@ -332,7 +399,7 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
         try {
           buf = Buffer.allocUnsafe(readLen);
           const read = await handle.read(buf, 0, readLen, 0);
-          buf = buf.subarray(0, read.bytesRead);
+          if (read.bytesRead !== readLen) return fail(FS_ERROR_CODES.IO_ERROR, '文件读取不完整，请重新定位');
         } finally {
           await handle.close();
         }
@@ -382,67 +449,71 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
         startLine = start;
         endLine = limit === undefined ? totalLines : Math.min(totalLines, start + limit - 1);
       }
+      const version = versionOf(guarded.path, String(size), String(info.mtimeMs), decoded.encoding, buf);
+      let column = 0;
+      if (cursor) {
+        const match = /^r-([a-f0-9]{20})-(\d{1,8})-(\d{1,8})-(\d{1,8})$/u.exec(cursor);
+        if (!match || match[1] !== version) return invalidArgs('safe_read', '文件、路径或编码已变化，或游标无效，请重新定位');
+        startLine = Number(match[2]);
+        column = Number(match[3]);
+        endLine = Number(match[4]);
+        const row = split.lines[startLine - 1];
+        if (row === undefined || endLine > totalLines || startLine > endLine ||
+            column > row.length || (column > 0 && /[\uDC00-\uDFFF]/u.test(row[column] ?? ''))) {
+          return invalidArgs('safe_read', '游标超出有效范围，请重新定位');
+        }
+      }
+      if (truncatedAtLimit && (offset ?? 0) > totalLines) {
+        return fail(FS_ERROR_CODES.TOO_LARGE, 'offset 已超过实际解析范围，8 MiB 之后请用 pwsh 分段读');
+      }
       if (totalLines === 0) {
         startLine = 0;
         endLine = 0;
       }
 
-      const slice = totalLines === 0 ? [] : split.lines.slice(startLine - 1, endLine);
       const lineLimit = env.maxReadLines;
-      const beyondLineLimit = slice.length > lineLimit;
-      const lineWindow = beyondLineLimit ? slice.slice(0, lineLimit) : slice;
-
-      // ── 字节硬顶（P0）：行数上限挡不住"一行 4MB" ──
-      //
-      // 旧实现只有 2000 行的上限，`env.maxReadBytes`（默认 256 KiB）**只用来加一句提示**，
-      // 不参与截断：实测 3 行 × 1MB 的文件返回 3,145,941 字节、单个 4MB 长行返回 4,194,502
-      // 字节，两者都不带截断标记（docs/devkit-migration-audit.md §1 #5）。
-      // devkit 的对应常量是 `MAX_BYTES_PER_CALL = 128 * 1024`（`tools/safe_read.py:44`），
-      // 在**完整行边界**上截断并给 `truncated` + `next_call`。
-      //
-      // 为什么这条同时是"省 token"的关键：4 MB 进上下文不是"多花点钱"，是那一次调用本身
-      // 就把窗口撑爆，后面所有步骤都在为它让路。停在一行边界上，模型还能用续读参数接着拿。
-      const byteLimit = env.maxReadBytes;
-      const numbered = withLineNumbers(lineWindow, startLine);
-      // 行号前缀（`   1│ `，宽 4 右对齐 + │ + 空格）也占字节，按 UTF-8 数进去：
-      // 判据必须是"**真正要发出去的字节**"，否则每行都少算几字节，攒起来正好越界。
-      const prefixBytes = LINE_NUMBER_WIDTH + Buffer.byteLength('│ ', 'utf8');
-      const shownNumbered: string[] = [];
-      let bodyBytes = 0;
-      let beyondByteLimit = false;
-      for (const line of numbered) {
-        // 至少留一行：一行本身就超限时也要给她看到开头（并如实说明被截了多少），
-        // "什么都不返回"比"返回一个被切掉的行"更难处理。
-        const lineBytes = Buffer.byteLength(line, 'utf8') + prefixBytes + 1;
-        if (shownNumbered.length > 0 && bodyBytes + lineBytes > byteLimit) {
-          beyondByteLimit = true;
+      const fromTail = tail !== undefined;
+      const beyondLineLimit = endLine - startLine + 1 > lineLimit;
+      const low = fromTail ? Math.max(startLine, endLine - lineLimit + 1) : startLine;
+      const high = Math.min(endLine, low + lineLimit - 1);
+      const byteLimit = Math.min(env.maxReadBytes, PAGE_BYTES);
+      const softLimit = !fromTail && head === undefined && limit === undefined;
+      const shown: string[] = [];
+      let bodyBytes = 0, tokens = 0, nextColumn = 0;
+      let beyondByteLimit = false, beyondBudget = false;
+      for (let i = low; i > 0 && i <= high; i++) {
+        const lineNo = fromTail ? high - (i - low) : i;
+        const skip = lineNo === startLine ? column : 0;
+        const raw = split.lines[lineNo - 1]!.slice(skip);
+        const prefix = withLineNumbers([''], lineNo)[0]!;
+        const bytes = Buffer.byteLength(prefix) + Buffer.byteLength(raw);
+        const cost = bytes > byteLimit ? Infinity : estimateTokens(prefix + raw) + 1;
+        const over = softLimit && tokens + cost > DEFAULT_PAGE_TOKENS &&
+          (i < high || tokens + cost > DEFAULT_PAGE_TOKENS * 1.12);
+        if (bodyBytes + bytes + (shown.length ? 1 : 0) > byteLimit || over) {
+          beyondByteLimit = bodyBytes + bytes + (shown.length ? 1 : 0) > byteLimit;
+          beyondBudget = over;
+          if (shown.length) break;
+          // 单行过长时从同一行的下一个完整码点继续，不能跳过其剩余内容。
+          const room = Math.min(byteLimit - Buffer.byteLength(prefix), over ? 6000 : byteLimit);
+          if (room < 4) return invalidArgs('safe_read', '单次读取上限不足以返回一行');
+          const piece = cutToByteBudget(raw, room);
+          if (fromTail && piece.length < raw.length) {
+            return fail(FS_ERROR_CODES.TOO_LARGE, `末行过长，无法完整尾读。请用 offset=${lineNo}&limit=1 从行首分页`);
+          }
+          shown.push(prefix + piece);
+          bodyBytes = Buffer.byteLength(prefix + piece);
+          if (piece.length < raw.length) nextColumn = skip + piece.length;
           break;
         }
-        shownNumbered.push(line);
-        bodyBytes += lineBytes;
-        if (bodyBytes > byteLimit) {
-          beyondByteLimit = true;
-          break;
-        }
+        bodyBytes += bytes + (shown.length ? 1 : 0);
+        tokens += cost;
+        shown.push(prefix + raw);
       }
-      const shown = shownNumbered;
-      const shownEnd = startLine === 0 ? 0 : startLine + shown.length - 1;
-
-      // 行号是**无条件**的，没有开关：它是 safe_edit 行号寻址（insert_at_line / delete_lines）
-      // 唯一的地址来源。给模型一个 line_numbers:false 就等于给一个"关掉自己眼睛"的按钮，
-      // 而唯一的收益是省几个 token——参数本身也是常驻开销，所以这里只做减法（v27 删掉了它）。
-      let body = shown.join('\n');
-
-      // 上面那个循环保证"至少留一行"，所以**第一行本身就超限**时它整行都在（可能 4 MB）。
-      // 这一段把它切到预算内：按行截断在"一行就是整个文件"时没有位置可切，但"什么都不返回"
-      // 或"返回 4 MB"都不可接受——后者正是这条修复要治的那个病（实测旧实现单行 4MB 照回）。
-      if (beyondByteLimit && shown.length === 1 && Buffer.byteLength(body, 'utf8') > byteLimit) {
-        body = cutToByteBudget(body, byteLimit);
-      }
-
-      const truncated = size > readLen || beyondLineLimit || beyondByteLimit || shown.length < slice.length;
-      // 行数那格：**没数完就绝不说成总数**（`约` + `仅前 X 内` + `未数完` 三处一起说）。
-      // 这一格是 edit 侧行号寻址的地址来源，它说错就是"她照着改错行"。
+      if (fromTail) { shown.reverse(); startLine = endLine - shown.length + 1; }
+      const body = shown.join('\n');
+      const shownEnd = shown.length ? startLine + shown.length - 1 : 0;
+      const truncated = truncatedAtLimit || beyondLineLimit || beyondByteLimit || beyondBudget || column > 0;
       const linesCell = truncatedAtLimit
         ? `约 ${totalLines} 行（仅前 ${formatBytes(readLen)} 内，未数完）`
         : `${totalLines} 行`;
@@ -460,29 +531,24 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
             + `**上面那个行数只是前 ${formatBytes(readLen)} 内的行数，不是全文件的行数**。`
             + `因此**本次回显的行号只在前 ${formatBytes(readLen)} 内有效**——`
             + '不要拿它去 insert_at_line / delete_lines（编辑器按**整文件**行号结算，靠后的行号会对不上，'
-            + '而且不会报错）。要动这么大的文件：先用 grep 定位，再按定位到的**区间**读；'
+            + '而且不会报错）。先用 grep 定位，超过解析范围用 pwsh 分段读；'
             + '确实要整篇处理时由人在外部编辑器里做。',
         );
       }
-      if (beyondLineLimit) {
-        hints.push(
-          `本次区间共 ${slice.length} 行，超过单次返回上限 ${lineLimit} 行，已截断到前 ${lineLimit} 行；` +
-            `继续读请用 offset=${shownEnd + 1}&limit=${lineLimit}。`,
-        );
-      }
-      if (beyondByteLimit) {
-        // 说清三件事：被截了、截在多少字节、怎么接着读。少任何一件，模型都会以为这就是全文。
-        hints.push(
-          `本次返回内容已达单次字节上限 ${formatBytes(byteLimit)}（返回 ${formatBytes(bodyBytes)}），` +
-            `**这不是文件全文**——只发到第 ${shownEnd} 行就停了（该行可能也被切短）。` +
-            `继续读请用 offset=${shownEnd + 1}&limit=${lineLimit}，或用 grep 定位后只取那一小段。`,
-        );
+      if ((offset ?? 0) > totalLines) hints.push('offset 超过文件末行，已回退至末尾，没有后续。');
+      if (beyondByteLimit) hints.push(`单次字节上限 ${formatBytes(byteLimit)}，实际正文 ${bodyBytes} 字节。**这不是文件全文**`);
+      if (column || nextColumn) hints.push('含行内片段，不可当作完整行编辑。');
+      if (fromTail && truncated) hints.push(`仅展示末尾 ${shown.length} 行，前段请用 offset/limit 读取。`);
+      if (!fromTail && (nextColumn || shownEnd < endLine)) {
+        const nextLine = nextColumn ? shownEnd : shownEnd + 1;
+        const alternative = nextColumn ? '' : `（普通分页 offset=${nextLine}&limit=${lineLimit}）`;
+        hints.push(`原路径续读 cursor=r-${version}-${nextLine}-${nextColumn}-${endLine}${alternative}`);
       }
       if (!beyondByteLimit && size > env.maxReadBytes) {
         hints.push(`提示：文件较大（${formatBytes(size)}），按 offset/limit 分页读更省上下文。`);
       }
       if (totalLines > 0 && shownEnd < totalLines) {
-        hints.push(`文件还有 ${totalLines - shownEnd} 行未显示。`);
+        hints.push(`${truncatedAtLimit ? "已解析部分" : "文件"}还有 ${totalLines - shownEnd} 行未显示。`);
       }
       if (decoded.confidence === 'fallback') {
         hints.push('编码探针未能确定编码，内容可能显示为乱码；可传 encoding 参数强制指定。');
@@ -529,6 +595,8 @@ export interface DirListingOptions {
   maxEntries?: number;
   /** 是否列出以 `.` 开头的条目，默认 false（与旧 `list_dir` 的默认一致，见下方注释） */
   includeHidden?: boolean;
+  fileFilter?: RegExp;
+  sort?: 'name' | 'date_modified' | 'size';
   /** 中断信号：遍历在每个条目边界查一次（design.md §4.5） */
   signal?: AbortSignal;
 }
@@ -585,7 +653,13 @@ export async function renderDirectoryListing(
       return;
     }
     if (!includeHidden) entries = entries.filter((entry) => !entry.name.startsWith('.'));
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const filter = options.fileFilter;
+    if (filter) entries = entries.filter(entry => entry.kind === 'file' && filter.test(entry.name));
+    entries.sort((a, b) => {
+      const diff = options.sort === 'date_modified' ? b.mtimeMs - a.mtimeMs
+        : options.sort === 'size' ? (b.kind === 'file' ? b.size : -1) - (a.kind === 'file' ? a.size : -1) : 0;
+      return diff || a.name.localeCompare(b.name);
+    });
 
     for (const entry of entries) {
       if (lines.length >= maxEntries) {
@@ -610,13 +684,14 @@ export async function renderDirectoryListing(
 
   const header =
     `${relPath === '' ? '.' : relPath}/ · 目录 ${dirCount} 个 / 文件 ${fileCount} 个 · depth=${depth}`;
-  const body = lines.length === 0 ? '(空目录)' : lines.join('\n');
+  const body = lines.length === 0 ? (options.fileFilter ? '(无匹配文件)' : '(空目录)') : lines.join('\n');
   // 截断说明要**可执行**：说清被截了多少、以及三条真的能缩小范围的路（这是"把上限说出口"
   // 与"指路"的同一句话，不是客套）。旧 list_dir 只说了"缩小范围或用 grep/find"。
+  const order = options.sort === 'date_modified' ? '最新在前' : options.sort === 'size' ? '最大在前' : '同层按名称排序';
   const tailNote = truncated
-    ? `\n[已截断：上限 ${maxEntries} 条（同层按名称排序）。缩小 path、调小 depth，`
-      + '或用 grep（按内容）/find（按文件名）精确定位；'
-      + '要按修改时间或大小排序、要看隐藏项（.env 这类），用 pwsh 的 Get-ChildItem。]'
+    ? `\n[已截断：上限 ${maxEntries} 条（${order}）。缩小 path、调小 depth，`
+      + '本层最新文件用 glob:"*", sort_by:"date_modified", limit:5。递归查名用 find，搜正文用 grep。'
+      + '隐藏项用 pwsh 的 Get-ChildItem -Force。]'
     : '';
   return { content: `${header}\n${body}${tailNote}`, truncated, aborted };
 }

@@ -96,6 +96,7 @@ import {
   readAttachmentImage,
   readFileImage,
 } from '../channel/attachment-store.ts';
+import { HistoryImages } from '../channel/history-images.ts';
 import { gifMatrixPath, isGifFile } from '../channel/gif-matrix.ts';
 import { deliveredToSid, replyableWakeChannel, type ChannelSessionRow } from '../tools/admin.ts';
 // 频次窗口那一个数：会话清单用它数条数（渲染层），这里用它剪掉窗口外的素材（内存）——同一个常量
@@ -121,7 +122,10 @@ import {
   planEchoPressure,
   readEchoPressure,
 } from './reasoning-echo-pressure.ts';
-import { REASONING_ECHO_POLICY, RENDER_VERSION, lastCompactionReading, lastMaintenanceWindowAt, localHourOf, maintenanceWindowOf, mcpIndexOf, skillIndexOf, wakeTitle } from '../model/render.ts';
+import { readFile, stat } from 'node:fs/promises';
+import { prepareImageBytes } from '../media/context-image.ts';
+import { parseImageDataUrl, type ContextImageChosen } from '../log/types.ts';
+import { stepImageRefs, REASONING_ECHO_POLICY, RENDER_VERSION, lastCompactionReading, lastMaintenanceWindowAt, localHourOf, maintenanceWindowOf, mcpIndexOf, skillIndexOf, wakeTitle } from '../model/render.ts';
 // 只借一个**类型**（`import type` 在运行时被擦掉）：循环要知道"热更刚刚发生了什么"，
 // 而那份账的形状归 watcher（它是唯一生产者）。这不引入运行时依赖，也不让循环认识 watcher。
 import type { ConfigReloadOutcome } from '../config/watcher.js';
@@ -2229,10 +2233,12 @@ export class RealLoop {
   private topicAt = new Map<string, number>();
 
   /** 文件化关系本（2026-12-15）：注入、自动建绑、跨群提醒的唯一来源。 */
+  private readonly historyImages: HistoryImages;
   private readonly relationshipBooks: RelationshipBookStore;
 
   constructor(deps: RealLoopDeps) {
     this.deps = deps;
+    this.historyImages = new HistoryImages(deps.dataDir, message => this.write(message));
     this.relationshipBooks = new RelationshipBookStore(deps.dataDir);
     this.write = deps.out ?? ((line) => console.log(line));
     this.pollMs = deps.pollMs ?? 1000;
@@ -5880,6 +5886,8 @@ export class RealLoop {
       ...(d.config.vision.imagesToContext
         ? {
           loadImage: (ref: RenderImageRef) => {
+            const prepared = this.stepImages.get(ref.key);
+            if (prepared) return prepared;
             const read = ref.source === 'file'
               // 文件工具回执中的相对路径以生效数据目录的 workspace 为基准。
               ? readFileImage(
@@ -5905,6 +5913,7 @@ export class RealLoop {
           },
         }
         : {}),
+      historyImages: this.historyImages,
       maxContextImages: d.config.vision.imagesToContext ? d.config.vision.maxContextImages : 0,
       // **step 边界的图片预取**（2026-10-21）：循环层每步在 `syncEvents` 之后调它一次。
       // 为什么必须由这一步补：turn 运行期间 tick 整拍被丢（`tickInFlight`），挂在 tick 上的
@@ -6223,15 +6232,48 @@ export class RealLoop {
     }
   }
 
-  /**
-   * **step 边界的预取入口**（循环层经 `agentDeps.prewarmStepImages` 调它一次/步）。
-   *
-   * 它只做一件事：带着拍内预算跑一趟预取（见 `prewarmRecentAttachments` 的 stage 注释）。
-   * 超时/失败的痕由循环层落（那一侧知道"这一拍照旧发了"这个事实）；这里落的是**逐张**的
-   * 留痕（哪张没进、哪张压不动）。
-   */
+  // 当前步的工具和内联图片。网络附件沿用预取队列，已冻结的历史由渲染器直接读取。
+  private stepImages = new Map<string, ContextImageChosen>();
+
   private async prewarmStepImages(): Promise<void> {
-    await this.prewarmRecentAttachments({ stage: 'step' });
+    // Keep late completions isolated from later steps and frozen history.
+    const prepared = this.stepImages = new Map<string, ContextImageChosen>();
+    await Promise.all([this.prewarmRecentAttachments({ stage: 'step' }), this.prepareStepFiles(prepared)]);
+  }
+
+  private async prepareStepFiles(prepared: Map<string, ContextImageChosen>): Promise<void> {
+    const { config, projection, log, dataDir } = this.deps;
+    if (!config.vision.imagesToContext || !config.vision.maxContextImages) return;
+    const events: AppEvent[] = [];
+    for (let seq = projection.lastSeq; seq > Math.max(0, projection.lastSeq - ATTACHMENT_SCAN_WINDOW); seq--) {
+      const event = log.get(seq);
+      if (!event || event.type === 'step/start' || event.type === 'compaction/summary') break;
+      events.push(event);
+    }
+    for (const ref of stepImageRefs(events.reverse(), config.vision.maxContextImages)) {
+      if (prepared !== this.stepImages) break;
+      if (prepared.has(ref.key)) continue;
+      try {
+        let bytes: Buffer;
+        let browser = false;
+        if (ref.source === 'file') {
+          const path = resolve(dataDir, DEFAULT_WORKSPACE_DIR_NAME, ref.key);
+          if (path.startsWith(join(dataDir, 'blobs', 'images') + '/')
+            || path.startsWith(join(dataDir, 'blobs', 'images') + '\\')) continue;
+          browser = /[/\\]browser[/\\]screenshots[/\\]/i.test(path);
+          const info = await stat(path);
+          if (!info.isFile() || info.size > 24 * 1024 * 1024) continue;
+          bytes = await readFile(path);
+        } else {
+          if (!/^data:/i.test(ref.key)) continue;
+          const parsed = parseImageDataUrl(ref.key);
+          if (!parsed) continue;
+          bytes = parsed.bytes;
+        }
+        const image = await prepareImageBytes(bytes, browser);
+        if (image) prepared.set(ref.key, image);
+      } catch { /* The normal loader reports missing/oversized files. */ }
+    }
   }
 
   /**
@@ -6895,9 +6937,9 @@ export class RealLoop {
       CONTEXT_IMAGE_HARD_BYTES,
     );
     if (!viaAttachment.ok) return { state: 'denied', reason: viaAttachment.reason };
-    const file = viaAttachment.compressed
+    const file = viaAttachment.path ?? (viaAttachment.compressed
       ? compressedPath(this.deps.dataDir, url)
-      : attachmentPath(this.deps.dataDir, url);
+      : attachmentPath(this.deps.dataDir, url));
     const viaFile = readFileImage(file, viaAttachment.image.mediaType, CONTEXT_IMAGE_HARD_BYTES);
     if (!viaFile.ok) return { state: 'denied', reason: viaFile.reason };
     return {

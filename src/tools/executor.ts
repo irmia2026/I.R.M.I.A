@@ -1033,7 +1033,9 @@ function timeoutResult(
     status: 'timeout',
     content:
       `工具 ${call.name} 超过 ${def.timeoutMs}ms 没有返回，已记为超时结果。`
-      + '同一个目标别再重试（超时通常不是参数问题）——要么换做法，要么如实报告用户。',
+      + (call.name === 'pwsh'
+        ? '可能已部分执行，先检查进程或产物，勿直接重跑。长脚本用 runInBackground:true，省略 timeoutMs。'
+        : '同一个目标别再重试（超时通常不是参数问题）——要么换做法，要么如实报告用户。'),
     isError: true,
     error: { message: `工具 ${call.name} 执行超时（${def.timeoutMs}ms）`, code: 'TOOL_TIMEOUT' },
     durationMs: Date.now() - startedAt,

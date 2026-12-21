@@ -2,7 +2,6 @@
 from __future__ import annotations
 import asyncio
 import hashlib
-import io
 import json
 import math
 import queue
@@ -116,11 +115,12 @@ class PortableDesktop:
     def present(self, image, rect, zoom=1, attach=True):
         size = (max(1, round(image.width * zoom)), max(1, round(image.height * zoom)))
         with image.resize(size) as out:
-            out.thumbnail((self.config.get('maxImageSize', 1280),) * 2)
-            buf = io.BytesIO()
+            out.thumbnail((self.config.get('maxImageSize', 1600),) * 2)
+            data = None
             if attach:
+                from screenshot_codec import encode_screen
                 with out.convert('RGB') as rgb:
-                    rgb.save(buf, 'JPEG', quality=80)
+                    data = encode_screen(rgb)
             self.view_seq += 1
             ident = f'p{self.generation}v{self.view_seq}'
             self.views[ident] = {'rect': list(rect), 'size': list(out.size), 'layout': self.layout()}
@@ -129,7 +129,7 @@ class PortableDesktop:
                 del self.views[next(iter(self.views))]
             return {'ok': True, 'image_id': ident, 'image_size': list(out.size), 'coordinates': 'image_pixels',
                     'window': (self.bound or {}).get('title'), 'pointer': self.driver.pointer(),
-                    'elements': [], 'capabilities': {'uia': False}, '_image': buf.getvalue() if attach else None}
+                    'elements': [], 'capabilities': {'uia': False}, '_image': data}
 
     def point(self, args, x='x', y='y'):
         px, py = float(args[x]), float(args[y])

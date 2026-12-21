@@ -7,7 +7,7 @@ import { CommandRegistry } from '../src/commands/registry.ts';
 import { noticeLineText } from '../src/channel/self-identity.ts';
 
 const grants = ['group.kick','group.mute','message.recall','group.blacklistset','group.review'];
-function fixture(writes = grants) {
+function fixture(writes?: string[]) {
   let blocked = false;
   const calls:HttpJsonRequest[] = [];
   const events:unknown[] = [];
@@ -35,6 +35,15 @@ function fixture(writes = grants) {
   const run=(id:string,args={})=>registry.run(id,{sid:'qq:group:GROUP',...args},{actor:'agent',origin:'test'});
   return {registry,calls,events,replies,run,blockOnToken(){onToken=()=>{blocked=true;};}};
 }
+
+test('官机默认开放五项管理操作，显式列表保留用户选择',()=>{
+  const defaults=fixture().registry;
+  const limited=fixture(['group.mute']).registry;
+  for (const id of grants) {
+    assert.ok(defaults.get(id),id);
+    assert.equal(!!limited.get(id),id==='group.mute',id);
+  }
+});
 
 test('官机查询和翻页：仅转发适用的参数，OpenID 保留字符串',async()=>{
   const {run,replies,calls,registry}=fixture([]);

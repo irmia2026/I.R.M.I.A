@@ -80,14 +80,14 @@ void main() {
     stateFileOverride = '${Directory.systemTemp.path}${Platform.pathSeparator}irmia-ui-state-alert-test.json';
   });
 
-  Future<_FakeApi> pump(WidgetTester tester) async {
+  Future<_FakeApi> pump(WidgetTester tester, {bool defaults = false}) async {
     tester.view.physicalSize = const Size(1400, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     final api = _FakeApi({
       '/api/config': _config(),
       '/api/config?source=saved': {
-        'channels': {'qqOfficial': {'commandWrites': ['message.recall']}},
+        'channels': {'qqOfficial': defaults ? <String, dynamic>{} : {'commandWrites': ['message.recall']}},
       },
       '/api/keys': {
         'qqAppId': {'configured': false, 'mask': null},
@@ -114,6 +114,18 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
   }
+
+  testWidgets('QQ 未配置写权限时默认勾选五项群管理操作', (tester) async {
+    await pump(tester, defaults: true);
+    await tester.ensureVisible(find.byKey(const ValueKey('qq-group-controls')));
+    await tester.tap(find.text('群管理').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    for (final id in ['group.mute', 'message.recall', 'group.review', 'group.kick', 'group.blacklistset']) {
+      final tile = tester.widget<CheckboxListTile>(find.byKey(ValueKey('qq-grant-$id')));
+      expect(tile.value, isTrue, reason: id);
+    }
+  });
 
   testWidgets('QQ 群授权保留待重启配置，只提交用户选中的变更', (tester) async {
     final api = await pump(tester);

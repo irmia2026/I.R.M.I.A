@@ -228,6 +228,10 @@ test('开轮批次渲染：同批文字和表情包合成一条 user utterance',
     { text: '' },
   ]);
   await runTurn(h.depsOf(model.ds, { registry }), [opener, sticker]);
+  const starts = ofType<StepStart>(await h.readAll(), 'step/start');
+  assert.deepEqual(starts[0]!.data.wakePlacement?.members, [opener.seq, sticker.seq]);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1]!.data.wakePlacement, undefined);
   const input = model.requests[0]!.input;
   const merged = input.filter(item => item.role === 'user'
     && JSON.stringify(item.content).includes('smile.webp'));
@@ -235,6 +239,36 @@ test('开轮批次渲染：同批文字和表情包合成一条 user utterance',
   assert.match(JSON.stringify(merged[0]!.content), /今晚看电影哦/);
   assert.match(JSON.stringify(merged[0]!.content), /同一会话连发 2 条/);
   assert.doesNotMatch(JSON.stringify(input), /本轮追加输入/);
+});
+
+test('v118：失败重投后按新认领位置回放，重启不重复消费定时器或心跳', async t => {
+  const h = await makeHarness(t);
+  const timer = h.append('wake/timer', { timerId: 'timer-retry', scheduledAt: NOW, firedAt: NOW });
+  const heartbeat = h.append('wake/heartbeat', { quietSeconds: 900, idleTicks: 2, pressure: 0.2, probability: 0.4, roll: 0.2 });
+  const failed = fakeModel([{ status: 'failed', failure: { code: 'server_error', message: '暂时不可用' } }]);
+  await runTurn(h.depsOf(failed.ds), [timer, heartbeat]);
+  assert.equal(ofType<InputRequeued>(await h.readAll(), 'input/requeued').length, 1);
+  h.append('message/user', { text: '两次认领之间', source: 'human' });
+  const retry = fakeModel([{ text: '重试完成' }]);
+  const deps = h.depsOf(retry.ds);
+  await runTurn(deps, [timer, heartbeat]);
+  assert.deepEqual(h.projection.pending, []);
+  h.log.close();
+  const restored = await recover({ dataDir: deps.workspaceRoot! });
+  try {
+    const next = recordEvent(restored.log, restored.projection, 'wake/manual', { note: '重启后继续' });
+    const model = fakeModel([{ text: '收到' }]);
+    await runTurn(h.depsOf(model.ds, { log: restored.log, projection: restored.projection }), [next]);
+    const history = JSON.stringify(model.requests[0]!.input);
+    assert.equal(history.split('timer-retry').length, 2);
+    assert.equal(history.split('已安静 15 分钟').length, 2);
+    assert.ok(history.indexOf('已安静 15 分钟') < history.indexOf('两次认领之间'));
+    assert.ok(history.indexOf('两次认领之间') < history.indexOf('timer-retry'));
+    assert.ok(history.indexOf('timer-retry') < history.indexOf('重启后继续'));
+    assert.deepEqual(restored.projection.pending, []);
+  } finally {
+    restored.log.close();
+  }
 });
 
 test('开轮后批次外的同会话补充：本轮不答，deferred 留给下一轮', async t => {
@@ -276,6 +310,22 @@ test('后台轮：请求前排队的目标会话消息不打断 speak，也不�
   assert.deepEqual(await runTurn(h.depsOf(model.ds, { registry }), [timer]), { kind: 'completed' });
   assert.deepEqual(posted, ['提醒你一件事', '提醒的补充说明']);
   assert.deepEqual(h.projection.pending.map(item => item.wakeSeq), [queued.seq, beforeSecondRequest.seq]);
+  // 这类输入已在后台轮出现。历史位置优化不能把“曾经看到”当作“已经处理”。
+  assert.match(JSON.stringify(model.requests[1]!.input), /第二次请求前已收到/);
+  const reply = fakeModel([
+    { toolCalls: [{ callId: 'answer', name: 'speak', arguments: '{"to":"onebot:c2c:A","text":"两条都收到啦"}' }] },
+    { text: '' },
+  ]);
+  await runTurn(h.depsOf(reply.ds, { registry }), [queued, beforeSecondRequest]);
+  const input = reply.requests[0]!.input;
+  assert.ok(Array.isArray(input));
+  const users = input.filter(item => item.type === 'message' && item.role === 'user');
+  for (const text of ['后台开轮前已收到', '第二次请求前已收到']) {
+    assert.equal(JSON.stringify(users).split(text).length, 2);
+    assert.ok(JSON.stringify(users.at(-1)).includes(text));
+  }
+  assert.deepEqual(posted, ['提醒你一件事', '提醒的补充说明', '两条都收到啦']);
+  assert.deepEqual(h.projection.pending, []);
 });
 
 test('后台轮：请求后真的来消息，同一步后续 speak 也不再发送', async t => {
@@ -1005,6 +1055,8 @@ test('非首步的 partial timeout：收尾成 incomplete，已有输出保留�
   //    （它确实没跑完，失败刹车要看得到）
   const consumed = ofType<BudgetConsumed>(events, 'budget/consumed');
   assert.equal(consumed.length, 2);
+  assert.equal(consumed[0]!.data.prefixAudit?.change, 'seed');
+  assert.equal(consumed[1]!.data.prefixAudit, undefined, '失败请求不替换前缀基线');
   assert.equal(consumed[1]!.data.inputTokens, 200);
   assert.equal(consumed[1]!.data.finishReason, 'failed');
 

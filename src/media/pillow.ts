@@ -17,7 +17,8 @@ export async function runPillow(args: readonly string[], timeoutMs: number): Pro
   running = true;
   try {
     return await new Promise(resolve => {
-      execFile(process.env['IRMIA_IMAGE_PYTHON']?.trim() || 'python3', ['-I', worker, ...args], {
+      execFile(process.env['IRMIA_IMAGE_PYTHON']?.trim() || (process.platform === 'win32' ? 'python' : 'python3'), ['-I', worker, ...args], {
+        windowsHide: true,
         timeout: timeoutMs,
         killSignal: 'SIGKILL',
         maxBuffer: 512 * 1024,
@@ -41,7 +42,7 @@ export async function runPillow(args: readonly string[], timeoutMs: number): Pro
 
 /** Publish only a completed result. GIFs may intentionally return no file when they are static. */
 export async function writePillowImage(
-  operation: 'resize' | 'gif', source: string, dest: string, args: readonly string[], timeoutMs: number,
+  operation: 'resize' | 'gif' | 'context', source: string, dest: string, args: readonly string[], timeoutMs: number,
   validate: (file: string) => boolean,
 ): Promise<{ value: unknown } | { error: string }> {
   const temp = dest + '.' + randomUUID() + '.tmp';

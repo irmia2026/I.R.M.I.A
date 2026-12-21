@@ -120,10 +120,10 @@ function killTree(child: ChildProcess): void {
  * GBK 文件内容，流式 setEncoding 会在字节变成字符串那一刻就把非法字节换成 U+FFFD，
  * 之后再无补救。捕获层只存字节，解码在这里一次判完（见 `util/bytes-text.ts`）。
  */
-function decodeChunks(chunks: Buffer[]): { text: string; decoded: DecodedText } {
+function decodeChunks(chunks: Buffer[], preview = true): { text: string; decoded: DecodedText } {
   const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
   const merged = Buffer.concat(chunks, total);
-  if (total <= 10 * 1024) {
+  if (!preview || total <= 10 * 1024) {
     const decoded = decodeText(merged);
     return { text: decoded.text, decoded };
   }
@@ -169,7 +169,7 @@ export function runProcessDefault(
     let spawnFailed = false;
 
     const collect = (chunks: Buffer[], bytes: number, data: Buffer, cap: number): number => {
-      if (bytes >= cap) return bytes;
+      if (bytes > cap) return bytes;
       chunks.push(data);
       return bytes + data.byteLength;
     };
@@ -188,7 +188,10 @@ export function runProcessDefault(
       settled = true;
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', onAbort);
-      const out = decodeChunks(stdoutChunks);
+      // stdout 是 rg 的 NUL 记录或 es 的 CSV，不能先插入省略号再交给解析器。
+      // 达到采集上限后整次报错，不把不完整记录当作命中总数。
+      const overflow = stdoutBytes > MAX_OUTPUT_BYTES;
+      const out = decodeChunks(overflow ? [] : stdoutChunks, false);
       const err = decodeChunks(stderrChunks);
       // 两路里"更有损/更不像 UTF-8"的那一份决定回执怎么说：只报 stdout 会把 stderr 上的
       // 乱码藏起来（引擎的报错就在 stderr 上）。
@@ -200,10 +203,10 @@ export function runProcessDefault(
             ? out.decoded
             : err.decoded;
       resolve({
-        code,
+        code: overflow ? null : code,
         stdout: out.text,
-        stderr: err.text,
-        failed: spawnFailed || timedOut,
+        stderr: overflow ? '引擎输出超过 8 MiB，无法可靠统计，请缩小目录或搜索条件' : err.text,
+        failed: overflow || spawnFailed || timedOut,
         timedOut,
         decode: { encoding: worst.encoding, replaced: worst.replaced, lossy: worst.lossy },
       });

@@ -1608,7 +1608,7 @@ export function createSubagentTools(manager: SubagentManager): ToolDefinition[] 
         '管理后台子代理。action 四选一：create 派一个（task 必填，立即返回 agentId，不阻塞；'
         + '可给 profileId/context/projectRoot/fork）；status 查看（agentId 可缺省，includeArchived 含归档）；'
         + 'message 续聊（agentId+message）；cancel 取消（agentId）。'
-        + '完整报告看事件流/会话页，status 只回身份、状态和短预览。',
+        + '完成会通知，无需轮询。完整报告看事件流/会话页，status 只回身份、状态和短预览。',
       parameters: {
         type: 'object',
         properties: {

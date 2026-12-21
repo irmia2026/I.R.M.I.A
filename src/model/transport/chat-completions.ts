@@ -1,3 +1,4 @@
+import { serializeRequest } from './request-body.ts';
 /**
  * **Chat Completions 协议实现**（`ModelTransport` 的 Chat 那一份）。
  *
@@ -691,7 +692,7 @@ async function send(ctx: TransportSendContext, req: TransportRequest): Promise<R
       authorization: `Bearer ${ctx.apiKey}`,
       accept: req.stream ? 'text/event-stream' : 'application/json',
     },
-    body: JSON.stringify(req.body),
+    body: serializeRequest(req.url, req.body),
     signal: ctx.signal,
   });
 }

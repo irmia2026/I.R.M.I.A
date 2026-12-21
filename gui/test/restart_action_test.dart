@@ -138,7 +138,7 @@ void main() {
       // toast 是 4 秒的浮动条：把它那隻定时器跑完，别留到测试收尾（否则报 Timer is still pending）
       await tester.pump(IrmiaToast.duration);
       await tester.pump(const Duration(milliseconds: 500));
-    }, skip: Platform.isLinux);
+    });
 
     test('后台重启的请求不要求关闭或重新启动当前界面', () {
       expect(restartPayload(guiExe: '/opt/irmia/gui/irmia_gui', backendOnly: true), isEmpty);

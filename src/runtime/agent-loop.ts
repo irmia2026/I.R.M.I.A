@@ -57,6 +57,7 @@ import { isDsClientError, isReasoningEchoRejection } from '../model/ds-client.ts
 // 判据（`serverRejectionOf`）与脱敏/区段口径都在那个模块里，本文件只负责"什么时候写、写哪份"。
 import { rejectRecordOf, serverRejectionOf } from '../model/reject-record.ts';
 import type { HistoryAppendBaseline, MaintenanceWindowNote, PinnedWake, RenderChannelContext, RenderImageRef, RenderPersona, RenderedRequest, TurnBlockFacts } from '../model/render.js';
+import { auditPrefix } from '../model/prefix-audit.ts';
 import { RENDER_VERSION, assertReasoningEchoIntegrity, clipTaskTitle, historyAppendCheckOf, reasoningEchoBudgetOf, render, renderWake, stateBytesOf } from '../model/render.ts';
 import type { ReasoningEchoDropGroup, ReasoningEchoPolicy, ReasoningEchoRepair } from '../model/render.ts';
 import { DEFAULT_STATE_BUDGET_BYTES } from '../config/config.ts';
@@ -779,8 +780,9 @@ export interface AgentLoopDeps {
    * 逐字一致，而拼装只此一处（见 `ContextImageChosen` 的注释：拼错就是 400）。
    * 不配 = 一条图片都不进上下文，只剩文字与 `vision_read` 的转述：子代理与重放就是这种情形。
    */
+  historyImages?: import('../channel/history-images.ts').HistoryImages;
   loadImage?: ((ref: RenderImageRef) => ContextImageChosen | null) | null;
-  /** 最多几张图片进上下文（默认 IMAGE_INJECT_MAX = 2；0 = 关掉图片直通） */
+  /** 每步最多新增几张历史图片（默认 IMAGE_INJECT_MAX = 2；0 = 关掉图片直通） */
   maxContextImages?: number;
   /**
    * **每一 step 边界的图片预取**（2026-10-21 加；`real-loop` 注入 `prewarmRecentAttachments`）。
@@ -1088,8 +1090,9 @@ export interface RequestDerivation {
    * 图片取字节的能力（宿主注入，见 AgentLoopDeps.loadImage）：给了它，带图的消息才会
    * 把 `input_image` 真的放进请求。缺省 = 只渲染文字（重放与诊断场景常常没有它）。
    */
+  historyImages?: import('../channel/history-images.ts').HistoryImages;
   loadImage?: ((ref: RenderImageRef) => ContextImageChosen | null) | null;
-  /** 最多几张图片进上下文（见 RenderInput.maxContextImages） */
+  /** 每步最多新增几张历史图片（见 RenderInput.maxContextImages） */
   maxContextImages?: number;
   /**
    * **思维链回传的上限与范围**（v73，见 `RenderInput.reasoningEcho`）：缺省 = 出厂（总字符硬上限 +
@@ -1277,6 +1280,7 @@ export function deriveRequest(input: RequestDerivation): RenderedRequest {
     mentionNotice,
     // 图片：渲染层拿不到字节，靠注入的 loader 换 data URL（重放时常常没有 loader，
     // 那条历史就退化成文字——这是有意的：重放要的是"当时说了什么"，不是把图再传一遍）
+    ...(input.historyImages ? { historyImages: input.historyImages } : {}),
     loadImage: input.loadImage ?? null,
     ...(input.maxContextImages === undefined ? {} : { maxContextImages: input.maxContextImages }),
     // 尾部插播（软阈值提示 / 钩子注入）：**交给渲染层追加**（铁律 2「只追加」不变）。
@@ -1779,6 +1783,9 @@ export class TurnRunner {
     const contextVerdict = this.deps.contextGuard?.(request, this.lastSuccessfulCall?.inputTokens ?? null) ?? null;
     if (contextVerdict !== null) return contextVerdict;
     this.write('step/start', {
+      ...(firstStep && request.wakePlacement ? { wakePlacement: request.wakePlacement } : {}),
+      ...(request.channelHeaders?.length ? { channelHeaders: request.channelHeaders } : {}),
+      ...(request.historyImages?.length ? { historyImages: request.historyImages } : {}),
       turn: this.turn,
       step,
       ...(this.deps.relationshipScope === undefined ? {} : { relationshipScope: this.deps.relationshipScope }),
@@ -1803,7 +1810,7 @@ export class TurnRunner {
       //
       // `null` = 本轮不是通道轮（心跳/定时器/界面消息/子代理）：与"不传"逐字节相同。
       // 老日志没有这一格 ⇒ 读侧按"未记录"处理，走盘上重算的回退（见 `replay` 的
-      // `channelRenderForReplay`）。它只作用于**本轮钉住的那条**唤醒，历史段一个字节都不吃它。
+      // `channelRenderForReplay`）。它只作用于**本轮钉住的那条**唤醒，历史按各自首次入模时的快照重放。
       channelRender: this.deps.channelRender ?? null,
     }, { sync: true, ts: now });
     // 思维链自洽的（累计）留痕（v73 引入、v75 改口径）：这一拍**整组丢了谁**（撞硬上限）、
@@ -2686,6 +2693,10 @@ export class TurnRunner {
       tokensTodayAccum: this.projection.budget.tokensToday + inputTokens + usage.outputTokens,
       // 归因事实 + 那一格纯观测的 `trust`（宿主给了才有，见上面那段注释）
       context: contextOut,
+      ...(!failed && !result.usageMissing && inputTokens > 0 ? {
+        prefixAudit: auditPrefix(this.deps.parentCallId === undefined ? this.log : this,
+          request, model, result.protocol, inputTokens, cacheHit),
+      } : {}),
       // 构造点的**镜像**：读日志的人一眼能看到"这一拍是什么时候装出来的"（ts 是结束时刻）
       ...(request.context.builtAtSeq === undefined ? {} : { contextBuiltAtSeq: request.context.builtAtSeq }),
       // 只在真破坏时出现：没有它就代表"这次与上次的冻结前缀一致"（不是"没查"）
@@ -3433,6 +3444,7 @@ export class TurnRunner {
       // 本轮那条通道消息的名字（v76）：宿主每轮算一次、每步原样转手。渲染层只把它给
       // **钉住的那条唤醒**——历史段一个字节都不吃它（见 render.ts 的 contextFor）。
       channelRender: this.deps.channelRender ?? null,
+      ...(this.deps.historyImages ? { historyImages: this.deps.historyImages } : {}),
       loadImage: this.deps.loadImage ?? null,
       ...(this.deps.maxContextImages === undefined
         ? {}

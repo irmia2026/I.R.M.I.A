@@ -240,6 +240,7 @@ const QQ_PROPERTIES = {
 // ──────────────────────────────── HTTP 客户端（可注入） ────────────────────────────────
 
 export interface HttpJsonRequest {
+  signal?: AbortSignal;
   /** 分片上传要 PUT 原始字节，所以这里不止 GET/POST */
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   url: string;
@@ -303,6 +304,7 @@ export const defaultHttpJson: HttpJsonFn = async (input) => {
         port: url.port === '' ? undefined : Number(url.port),
         path: `${url.pathname}${url.search}`,
         method: input.method,
+        signal: input.signal,
         headers,
       },
       (res) => {
@@ -323,7 +325,7 @@ export const defaultHttpJson: HttpJsonFn = async (input) => {
     req.setTimeout(input.timeoutMs ?? 15_000, () => {
       req.destroy(new Error(`请求超时（${input.timeoutMs ?? 15_000}ms）`));
     });
-    req.on('error', (err) => { reject(new Error(`HTTP 请求失败（${input.url}）：${err.message}`)); });
+    req.on('error', (err) => { reject(new Error(`HTTP 请求失败（${input.url}）：${err.message}`, { cause: err })); });
     if (payload !== null) req.write(payload);
     req.end();
   });
@@ -1361,6 +1363,21 @@ export interface SendMediaOptions extends SendTextOptions {
   canSend?: () => boolean;
 }
 
+// 只重试尚未建立连接的本次请求。不能按平台错误正文判断，也不能重跑整条投递。
+async function mediaHttp(http: HttpJsonFn, request: HttpJsonRequest, canSend?: () => boolean) {
+  const stopped = () => request.signal?.aborted || canSend?.() === false;
+  if (stopped()) return null;
+  try {
+    return await http(request);
+  } catch (err) {
+    const cause = (err instanceof Error ? err.cause ?? err : err) as NodeJS.ErrnoException;
+    if (cause?.syscall !== 'getaddrinfo' || !['ENOTFOUND', 'EAI_AGAIN'].includes(cause.code ?? '')) throw err;
+    if (stopped()) return null;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    return stopped() ? null : http(request);
+  }
+}
+
 export const MEDIA_SEND_CANCELLED = { ok: false, reason: '媒体发送已取消', cancelled: true } as const;
 
 export type SendOutcome =
@@ -1461,7 +1478,7 @@ export type QqStreamOutcome =
 
 export type QqUploadOutcome =
   | { ok: true; fileInfo: string; fileUuid: string; ttl: number }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; cancelled?: true };
 
 
 export interface QqSenderOptions {
@@ -1887,6 +1904,7 @@ export class QqMessageSender {
     chatType: QqChatType,
     chatId: string,
     input: QqMediaInput,
+    canSend?: () => boolean,
   ): Promise<QqUploadOutcome> {
     // 本机字节先查缓存（键 = 内容哈希 + 目的地：单聊与群聊的上传口不互通，不能混用）
     const cacheKey = input.data === undefined
@@ -1927,12 +1945,13 @@ export class QqMessageSender {
     }
     if (input.name !== undefined && input.name !== '') body['file_name'] = input.name;
 
-    const response = await this.http({
+    const response = await mediaHttp(this.http, {
       method: 'POST',
       url: `${this.apiBase}${filesPathOf(chatType, chatId)}`,
       headers: { authorization: `QQBot ${token}`, 'content-type': 'application/json' },
       jsonBody: body,
-    });
+    }, canSend);
+    if (!response) return MEDIA_SEND_CANCELLED;
     const uploadBody = asRecord(response.body);
     const fileInfo = readString(uploadBody, 'file_info');
     if (fileInfo === '') {
@@ -1979,12 +1998,13 @@ export class QqMessageSender {
         msg_seq: msgSeq,
       };
       if (withMsgId) payload['msg_id'] = msgId;
-      const response = await this.http({
+      const response = await mediaHttp(this.http, {
         method: 'POST',
         url: `${this.apiBase}${messagesPathOf(chatType, chatId)}`,
         headers: { authorization: `QQBot ${token}`, 'content-type': 'application/json' },
         jsonBody: payload,
-      });
+      }, options.canSend);
+      if (!response) return { ...MEDIA_SEND_CANCELLED, retryable: false, messageId: '' };
       const sent = asRecord(response.body);
       const id = readString(sent, 'id');
       if (id !== '') return { ok: true, reason: '', retryable: false, messageId: id };
@@ -2287,7 +2307,7 @@ export class QqOfficialChannel implements ChannelAdapter {
     authorize();
     return this.outboundHttp({
       method, url: this.groupApiBase + '/v2/groups/' + encodeURIComponent(group) + '/' + path,
-      headers: {authorization:'QQBot '+token}, timeoutMs: 6000,
+      headers: {authorization:'QQBot '+token}, timeoutMs: 6000, signal: AbortSignal.timeout(6000),
       ...(body === undefined ? {} : {jsonBody:body}),
     });
   }
@@ -2412,8 +2432,8 @@ export class QqOfficialChannel implements ChannelAdapter {
         options,
       );
     }
-    const uploaded = await this.sender.uploadMedia(chatType, chatId, media);
-    if (!uploaded.ok) return { ok: false, reason: uploaded.reason, passive: options.msgId !== undefined };
+    const uploaded = await this.sender.uploadMedia(chatType, chatId, media, options.canSend);
+    if (!uploaded.ok) return { ...uploaded, passive: options.msgId !== undefined };
     return await this.sender.sendMedia(chatType, chatId, uploaded.fileInfo, options);
   }
 
@@ -2591,7 +2611,7 @@ export function createChannelMediaPoster(
             media,
             {
               ...(target.msgId === undefined ? {} : { msgId: target.msgId }),
-              ...(canSend === undefined ? {} : { canSend: () => !expired && canSend() }),
+              canSend: () => !expired && canSend?.() !== false,
             },
           ),
           new Promise<never>((_resolve, reject) => {

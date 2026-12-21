@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
@@ -172,4 +172,47 @@ sources: []
   assert.equal(second.relationshipMigration?.legacyMd, 0);
   assert.equal(second.needsAttention, false);
   assert.match(readFileSync(checkPath, 'utf8'), /无需迁移/u);
+});
+
+test('自检提醒按数据目录只写一次，销项、删报告、覆盖安装都不复活', async () => {
+  const root = tempDirSync('irmia-install-once-');
+  const profile = join(root, 'install-profile.json');
+  const state = join(root, 'persona', 'STATE.md');
+  const report = join(root, 'workspace', 'CHECK.md');
+  const logs: string[] = [];
+  let time = 0;
+  const options = {
+    dataDir: root, configPath: join(root, 'config.json'),
+    deps: { report: async () => ({ needsAttention: false, entries: [] }) },
+    now: () => new Date(++time * 1000), write: (line: string) => logs.push(line),
+  } as never;
+  writeFileSync(profile, '{"components":["core"]}');
+  assert.equal((await ensureInstallCheck(options)).todoAdded, true);
+  assert.ok(logs.some(line => line.includes('persona/STATE.md') && line.includes('当前状态')));
+  const original = readFileSync(report, 'utf8');
+  const done = '# 当前状态\n\n## 当前任务\n\n## 接着干\n- [ ] 保留我的任务\n';
+  writeFileSync(state, done);
+  assert.equal((await ensureInstallCheck(options)).todoAdded, false);
+  assert.equal(readFileSync(report, 'utf8'), original);
+  unlinkSync(report);
+  writeFileSync(profile, '{"version":"new","components":["office"],"bootstrap":{"office":"failed"}}');
+  const upgrade = await ensureInstallCheck(options);
+  assert.equal(upgrade.needsAttention, true);
+  assert.equal(upgrade.todoAdded, false);
+  assert.match(readFileSync(report, 'utf8'), /office：failed/u);
+  assert.equal(readFileSync(state, 'utf8'), done);
+});
+
+test('旧版已有检查单时升级不复活已销项的 Todo', async () => {
+  const root = tempDirSync('irmia-install-legacy-');
+  mkdirSync(join(root, 'workspace'));
+  writeFileSync(join(root, 'install-profile.json'), '{}');
+  writeFileSync(join(root, 'workspace', 'CHECK.md'), '# 安装自检\n\n检查单路径：旧版\n');
+  const result = await ensureInstallCheck({
+    dataDir: root, configPath: join(root, 'config.json'),
+    deps: { report: async () => ({ needsAttention: false, entries: [] }) },
+    now: () => new Date(),
+  } as never);
+  assert.equal(result.todoAdded, false);
+  assert.equal(existsSync(join(root, 'persona', 'STATE.md')), false);
 });
