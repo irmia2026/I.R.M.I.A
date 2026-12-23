@@ -419,7 +419,8 @@ const BEFORE_MANUAL_TYPES = [
 // v109（2026-12-16 桌面主稿移除电脑/浏览器指南）：instructions 字节变 ⇒ 非心跳重取；判据不变。
 // v114（2026-12-16）：桌面 SELF_BRIEF §7 长期记忆/文件维护口径换代，instructions 随之变化 ⇒
 // 剥掉此刻层后的整拍指纹复量；input / 工具名 / 事件序列逐字不变。
-const BEFORE_MANUAL_FINGERPRINT = '2e3c81f3c78984f8';
+// v124（2026-12-24）：read_channel 改为默认看当前最近一屏；仅 instructions 里的读会话说明随改，重取指纹。
+const BEFORE_MANUAL_FINGERPRINT = 'fce7dd30f34a5ba6';
 
 /** 改动前：混批（心跳 + `wake/manual`）——按"非纯心跳"处理，与改动前一致 */
 const BEFORE_MIXED_TYPES = [
@@ -491,7 +492,8 @@ const BEFORE_MIXED_TYPES = [
 // v85 同批复量：`e34892f6b19987fa` → **`863e390fa16e4c91`**，仍是 16 位 SHA-256 精确比对。
 // v88 最终复测：f22835f9f2fcb2f5。v106 文件化关系本后：a877199880e63782（同上一条常量，SELF_BRIEF 字节变）。
 // v109（2026-12-16 桌面主稿移除电脑/浏览器指南）：同上，混批重取；判据不变。
-const BEFORE_MIXED_FINGERPRINT = 'acc2051ef1e19528';
+// v124（2026-12-24）：同上，仅 instructions 换代，混批重取。
+const BEFORE_MIXED_FINGERPRINT = 'c75b5065b158d92d';
 /** 改动前：纯心跳拍 —— 事件序列里**没有任何 step**（当年那个形态），请求数 1（v39 起真唤醒） */
 const BEFORE_HEARTBEAT_TYPES = [
   'wake/heartbeat', 'budget/rollover', 'snapshot/checkpoint', 'turn/start', 'input/claimed', 'turn/end',

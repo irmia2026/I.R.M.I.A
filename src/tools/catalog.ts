@@ -317,8 +317,6 @@ export interface ToolCatalogOptions {
    * 名字的真源只有一处——宿主知道她的别名表和人声明的联系人表，工具层两样都不读。
    */
   resolveChannelName?: ChannelNameResolver;
-  /** 这一轮叫她的那条消息（提及/@；read_channel 对那个会话一律照给，见 admin.ts） */
-  mentionMessage?: () => { sid: string; messageId: string } | null;
   /** 媒体投递口（`send_media` 用）：宿主注入 */
   mediaPoster?: MediaPoster;
   /** `read_channel` 内部附件解析口：不是模型工具，只在读会话时补临时 URL */
@@ -501,7 +499,6 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
     ...(options.resolveChannelName === undefined ? {} : { resolveChannelName: options.resolveChannelName }),
     // read_channel 每行那个短时间要本机时区（与此刻层 `时刻：` 同一条纪律：换算不该由她做）
     ...(options.timezone === undefined ? {} : { timezone: options.timezone }),
-    ...(options.mentionMessage === undefined ? {} : { mentionMessage: options.mentionMessage }),
     ...(options.mediaPoster === undefined ? {} : { mediaPoster: options.mediaPoster }),
     ...(options.attachmentResolver === undefined ? {} : { attachmentResolver: options.attachmentResolver }),
     ...(options.resolvePersonName === undefined ? {} : { resolvePersonName: options.resolvePersonName }),

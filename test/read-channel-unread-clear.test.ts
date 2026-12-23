@@ -163,7 +163,6 @@ async function makeRig(t: TestContext): Promise<Rig> {
     channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     channelSessions: () => real.sessionRows(),
-    mentionMessage: () => null,
     timezone: TZ,
   });
   let tk = toolkit();

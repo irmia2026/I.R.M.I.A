@@ -2206,19 +2206,6 @@ export class RealLoop {
   /** 已判过的外部消息（按 messageId 去重：重投与攒批窗口都会让同一条再走一遍判定） */
   private judgedMessageIds = new Set<string>();
 
-  /**
-   * 这一轮**叫她的那条消息**（群里被提及/@；没有就是 null）——`read_channel` 靠它知道
-   * "这个会话必须照给"（v28 之后她手里只有通知、没有正文，见 admin.ts 的说明）。
-   *
-   * 由 `foldChannelEvents` 在折叠通道事件时记下最近一条"在叫她"的群消息（判据与唤醒一致：
-   * `chatType !== 'c2c'` 且平台 @ 或关键词命中）。
-   */
-  currentMention(): { sid: string; messageId: string } | null {
-    return this.lastMention;
-  }
-
-  private lastMention: { sid: string; messageId: string } | null = null;
-
   /** 会话话题（`channel/topic` 折出来的最近一条）：清单那一行缀的那半句 */
   private channelTopics = new Map<string, string>();
 
@@ -6887,16 +6874,6 @@ export class RealLoop {
     for (const event of fresh) {
       this.applyChannelFact(event);
       if (event.type !== 'wake/channel' && event.type !== 'channel/message' && event.type !== 'channel/read') continue;
-      // 这一轮叫她的那条消息（群里被提及/@）：`read_channel` 靠它知道"这个会话必须照给"
-      //（v28 之后她手里只有通知、没有正文，而那条又是 wake/channel、不计入未读——见 admin.ts）
-      if (event.type === 'wake/channel'
-        && event.data.chatType !== 'c2c'
-        && event.data.mentionsMe === true) {
-        this.lastMention = {
-          sid: sidOf(event.data.channel, event.data.chatType, event.data.chatId),
-          messageId: event.data.messageId,
-        };
-      }
       sessions ??= new Map(this.sessionBook.map((entry) => [entry.sid, entry]));
       applySessionEvent(sessions, event);
       // 群成员自动注册（2026-10-04 用户的口径）：**发生过 @/提及**的群消息里，把发言人

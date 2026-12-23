@@ -2984,8 +2984,6 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       resolveChannelName: (sid) => realLoopRef.current?.resolveChannelName(sid) ?? null,
       // read_channel 每行那个短时间用本机时区（她不该在自己读数时做换算，见 admin.ts）
       timezone: config.timezone,
-      // 这一轮叫她的那条消息（提及/@）：read_channel 对那个会话一律照给（v28 的配套）
-      mentionMessage: () => realLoopRef.current?.currentMention() ?? null,
       // read_channel 每行的"谁"：按**人**解析名字（有单聊记录的人认得出，其余给短代号）
       resolvePersonName: (person) => realLoopRef.current?.resolvePersonName(person) ?? null,
       // destructive 工具的装配开关（§4.10 第三级门）：决定 http_post / http_download 这类

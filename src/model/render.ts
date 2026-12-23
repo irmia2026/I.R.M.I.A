@@ -2148,7 +2148,9 @@ import { compactionSummaryState } from '../persona/handoff-selection.ts';
 // v120：首步记忆推荐按发言人、重置边界、有效期与本机偏好线索筛选。
 // v121：旧摘要升级替换（supersedes 同覆盖点记录）与重置边界交接规则。
 // v122：记忆 v3 统一资格、128/48 预算与按证据选择（自动推荐段字节变化）。
-export const RENDER_VERSION = '123';
+// v123：read_channel 回执瘦身、固定图例移入 SELF_BRIEF、OneBot 短引用对齐与提醒一次性化。
+// v124：被提及/默认读取改为看现在最近一屏；更早的消息由 before 自己翻（读会话说明随改）。
+export const RENDER_VERSION = '124';
 
 // ──────────────── MCP 常驻索引那一段：唯一来源是日志里的快照（v46） ────────────────
 

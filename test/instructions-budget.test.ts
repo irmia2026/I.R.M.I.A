@@ -221,19 +221,19 @@ const TOOLS_TOKEN_CEILING = 5500;
 /** v76 · ② 四条分割线常量按 `\n\n` 相连（不依赖 `data/`）——v78 没碰它，未复量 */
 const HEADER_RULES = { tokens: 44, bytes: 378, hash: 'bbe1674eb8a77743' } as const;
 /**
- * v123 · ② 自述那一段（不依赖 `data/`）：当前代 7837 / 35056 / `23a9357c9c82fa57`。
- * 2026-12-23 read_channel 固定图例搬入 SELF_BRIEF 后复量；改 `SELF_BRIEF` 必须同批更新。
+ * v124 · ② 自述那一段（不依赖 `data/`）：当前代 7854 / 35129 / `c9bda4b822bef652`。
+ * 2026-12-24 read_channel 改为“默认看现在最近一屏、更早由 before 自翻”后复量；改 `SELF_BRIEF` 必须同批更新。
  */
-const HEADER_BRIEF = { tokens: 7837, bytes: 35056, hash: '23a9357c9c82fa57' } as const;
-/** v114 · ② 确定性分量合计（四条规则行 + 自述）：7680 */
-const HEADER_TOTAL_TOKENS = 7871;
+const HEADER_BRIEF = { tokens: 7854, bytes: 35129, hash: 'c9bda4b822bef652' } as const;
+/** v124 · ② 确定性分量合计（四条规则行 + 自述）：7887 */
+const HEADER_TOTAL_TOKENS = 7887;
 /**
- * v123 · ① `renderInstructions` 整段（含**本机**人格三层）：8100 / 36369 / `e247c503ad5b11f5`。
+ * v124 · ① `renderInstructions` 整段（含**本机**人格三层）：8116 / 36442 / `e5e513d1f04f0478`。
  * ⚠ 线上此刻（未部署 v78）跑的是旧一代，别抄线上那个 hash（见文件头）。
  * ⚠ hash 只认字节内容：`tokens` / `bytes` 相同**不**代表这一串没变（v71 那 4 个字符就是这种形状）。
  * v78 没碰 `instructions` ⇒ 仍是 v76 的 **7052 / 31826 / `d3738e093b9bf40a`**。
  */
-const FULL_INSTRUCTIONS = { tokens: 8100, bytes: 36369, hash: 'e247c503ad5b11f5' } as const;
+const FULL_INSTRUCTIONS = { tokens: 8116, bytes: 36442, hash: 'e5e513d1f04f0478' } as const;
 /**
  * v76 · ① 里人格三层占的 token。口径 = **① 整段 − ② 确定性分量合计**（`7052 − 5874 = 1178`）。
  * ⚠ **显式字面量、不许写成 `FULL_INSTRUCTIONS.tokens - HEADER_BRIEF.tokens`**：

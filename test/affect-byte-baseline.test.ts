@@ -24,6 +24,8 @@
  *   instructions（input/tools 不变，本夹具不含外部会话事件）。
  * v123：read_channel 回执换代——固定图例移入 SELF_BRIEF，重复的防注入提醒从此刻层与回执移除；
  *   按当前关闭态请求重新锚定 instructions（input/tools/model 仍逐字相同）。
+ * v124：read_channel 默认改为现在最近一屏（更早由 before 自翻）；仅 instructions 改写，
+ *   重新锚定 instructions 字段，input/tools/model 仍逐字不变。
  *
  * ## 为什么不是逐字节全等
  *

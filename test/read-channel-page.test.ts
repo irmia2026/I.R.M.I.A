@@ -288,26 +288,33 @@ test('翻到最早：不再给「更早」游标，空页说清是这一段没�
   assert.equal(rig.readEvents().length, 0, '翻页（含空页）一笔已读都不写');
 });
 
-// ──────────────────────────────── ② 默认：从上一次的位置接着读，连续前缀推进 ────────────────────────────────
+// ──────────────────────────────── ② 默认：只给现在最近一屏；更早的由 before 自己往前翻 ────────────────────────────────
 
-test('超过一屏的新消息按连续前缀补读：每次一屏，全部读完不重不漏', async (t) => {
+test('超过一屏的新消息先给最近一屏：旧的未读不自动倒出，用 before 往前翻能全部接上', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 5; no += 1) rig.write(no);
   const boot = await rig.read({ sid: SID, limit: 5 });
   assert.deepEqual(rowNos(boot.content), [1, 2, 3, 4, 5]);
   for (let no = 6; no <= 45; no += 1) rig.write(no);
 
-  const got: number[] = [];
-  for (let round = 0; round < 12; round += 1) {
-    const out = await rig.read({ sid: SID, limit: 10 });
-    const rows = rowNos(out.content);
-    if (rows.length === 0) break;
-    assert.ok(out.content.length <= 2400, `总字数硬上限：${out.content.length}`);
-    got.push(...rows);
-    if (got.length === 40) break;
-    assert.ok(out.content.includes('继续 read_channel'), out.content);
+  const now = await rig.read({ sid: SID, limit: 10 });
+  assert.equal(now.isError, undefined, now.content);
+  assert.deepEqual(rowNos(now.content), [36, 37, 38, 39, 40, 41, 42, 43, 44, 45],
+    `默认先看现在发生的一屏：\n${now.content}`);
+  assert.equal(now.content.includes('继续 read_channel'), false, now.content);
+  assert.match(now.content, /更早：before=/u, now.content);
+
+  const got: number[] = rowNos(now.content);
+  let before = Number(/更早：before=(\d+)/u.exec(now.content)![1]);
+  for (let round = 0; round < 3; round += 1) {
+    const older = await rig.read({ sid: SID, before, limit: 10 });
+    const rows = rowNos(older.content);
+    assert.equal(rows.length, 10, older.content);
+    got.unshift(...rows);
+    assert.match(older.content, /历史 10 行｜不改已读/u, older.content);
+    before = Number(/更早：before=(\d+)/u.exec(older.content)![1]);
   }
-  assert.deepEqual(got, Array.from({ length: 40 }, (_, i) => i + 6));
+  assert.deepEqual(got, Array.from({ length: 40 }, (_, i) => i + 6), '靠 before 往前翻覆盖 6–45，不重不漏');
 });
 
 test('默认多提及：每条都带 ▶ 与短相对年龄，不因提及另开额外上下文', async (t) => {

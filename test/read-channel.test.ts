@@ -342,7 +342,6 @@ describe('read_channel · 她自己点开信箱', () => {
       timers: new TimerStore(null),
       emit: rec.emit as never,
       channelReader: async () => messages,
-      mentionMessage: () => ({ sid: 'qq:group:G1', messageId: 'm1' }),
     });
     const tool = tk.byName('read_channel');
 

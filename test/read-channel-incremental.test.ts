@@ -74,11 +74,6 @@ interface Rig {
   read: (args: Record<string, unknown>, opts?: { fresh?: boolean }) => Promise<ToolHandlerResult>;
   /** 这个会话的**未读条数**（会话簿那一份，宿主算的；未读那笔账不该被这一版改动碰到） */
   unread: () => Promise<number>;
-  /**
-   * 「**这一轮就是它在叫她**」——把那条 @ 她的消息摆成宿主会递给工具的那一份
-   *（`mentionMessage()`：`{sid, messageId}`）。不设就是"这一轮没人叫她"。
-   */
-  call: (messageId: string | null) => void;
   readEvents: () => Array<{ sid: string; upToSeq: number }>;
   /** 第 `no` 句的**真实事件 seq**（从本夹具落库时记下的那一份里查） */
   seqOf: (no: number) => number;
@@ -178,8 +173,6 @@ async function makeRig(t: TestContext): Promise<Rig> {
     log.append(event, { sync: true });
     applyOne(projection, event);
   };
-  /** 「这一轮叫她的那条」（宿主那一格：`mentionMessage`）。`null` = 这一轮没人叫她 */
-  let mention: { sid: string; messageId: string } | null = null;
   /**
    * 造一个工具实例。**每调一次都是一份全新的内存态**（`fresh` 就是靠它模拟重启）：
    * 只有 `channelSessions` 那一格会把**日志里的**已读位带进来。
@@ -190,7 +183,6 @@ async function makeRig(t: TestContext): Promise<Rig> {
     channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     channelSessions: () => real.sessionRows(),
-    mentionMessage: () => mention,
     timezone: TZ,
   });
   let tk = toolkit();
@@ -215,7 +207,6 @@ async function makeRig(t: TestContext): Promise<Rig> {
       await real.tickOnce();
       return real.sessionRows().find((it) => it.sid === SID)?.unread ?? 0;
     },
-    call: (messageId) => { mention = messageId === null ? null : { sid: SID, messageId }; },
     readEvents: () => [...reads],
     seqOf: (no) => {
       const seq = seqs.get(no);
@@ -339,7 +330,7 @@ test('提及行：行首 ▶ + 行尾相对年龄（新提及不带"不是新消
   assert.equal(out.content.includes('行首 ▶ 是'), false, `固定图例不再进出每次回执：\n${out.content}`);
 });
 
-test('旧提及（水位之内）：不再因「这一轮叫她的那条」被翻出来重讲', async (t) => {
+test('旧提及（水位之内）：后续读取不会反复把它翻出来重讲', async (t) => {
   const rig = await makeRig(t);
   // 第 7 句是那条 @ 她的消息；先把它读过去（水位推到它之后 ⇒ 它是"旧提及"）
   for (let no = 1; no <= 8; no += 1) rig.write(no, no === 7 ? { at: true } : {});
@@ -350,8 +341,6 @@ test('旧提及（水位之内）：不再因「这一轮叫她的那条」被�
   rig.write(9, { minutes: 1 });
   rig.write(10, { minutes: 1 });
 
-  // 而**这一轮就是第 7 句在叫她**（它是旧提及：压在水位之内，宿主仍把它的 id 递进来）
-  rig.call('m-7');
   const out = await rig.read({ sid: SID, limit: 20 }, { fresh: true });
   assert.equal(out.isError, undefined, out.content);
 
@@ -456,24 +445,30 @@ test('描述与当前口径一致：增量、双上限、下一步、短引用�
   );
 });
 
-test('跨重启：上次水位早于尾窗时仍从最早未读开始连续补读，不跳过也不误标已读', async (t) => {
+test('跨重启：水位在尾窗之外时仍先给现在最近一屏，旧的未读由 before 自己翻', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 5; no += 1) rig.write(no);
   assert.deepEqual(rowNos((await rig.read({ sid: SID, limit: 5 })).content), [1, 2, 3, 4, 5]);
   for (let no = 6; no <= 35; no += 1) rig.write(no, { minutes: 1 });
 
-  const seen: number[] = [];
   let out = await rig.read({ sid: SID, limit: 5 }, { fresh: true });
-  assert.deepEqual(rowNos(out.content), [6, 7, 8, 9, 10], `重启后不能把尾窗当成首次读取并跳过 6–30：\n${out.content}`);
+  assert.deepEqual(rowNos(out.content), [31, 32, 33, 34, 35],
+    `重启、被提及或直接读都先看现在最近一屏，不把旧未读倒出来：\n${out.content}`);
   assert.match(out.content, /上次看过之后 6\+ 条新的/u, out.content);
-  seen.push(...rowNos(out.content));
-  for (let page = 0; page < 5; page += 1) {
-    out = await rig.read({ sid: SID, limit: 5 });
-    seen.push(...rowNos(out.content));
-    if (page < 4) assert.match(out.content, /还有未读/u, out.content);
-  }
-  assert.deepEqual(seen, Array.from({ length: 30 }, (_, i) => i + 6), '重启后分页连续覆盖 6–35，不重不漏');
+  assert.equal(out.content.includes('继续 read_channel'), false, out.content);
+  assert.match(out.content, /更早：before=/u, out.content);
   assert.match((await rig.read({ sid: SID, limit: 5 })).content, /没有新消息/u);
+
+  const seen: number[] = [...rowNos(out.content)];
+  let before = Number(/更早：before=(\d+)/u.exec(out.content)![1]);
+  for (let page = 0; page < 5; page += 1) {
+    out = await rig.read({ sid: SID, before, limit: 5 });
+    const rows = rowNos(out.content);
+    assert.equal(rows.length, 5, out.content);
+    seen.unshift(...rows);
+    before = Number(/更早：before=(\d+)/u.exec(out.content)![1]);
+  }
+  assert.deepEqual(seen, Array.from({ length: 30 }, (_, i) => i + 6), '用 before 往前翻覆盖 6–35，不重不漏');
   const marks = rig.readEvents();
   assert.equal(marks.at(-1)!.upToSeq, 35);
   assert.ok((marks.at(-1) as { upToEventSeq?: number }).upToEventSeq! > 0, '同时持久事件级水位');
@@ -489,4 +484,25 @@ test('跨重启：末尾是她自己的发言时已读过的不再当“新消�
   const after = await rig.read({ sid: SID, limit: 5 }, { fresh: true });
   assert.equal(after.content.includes('只有我刚说的这一句'), false, after.content);
   assert.match(after.content, /没有新消息/u, after.content);
+});
+
+test('被提及后直接用：先看现在最近一屏，提及在屏内并标 ▶；更早的旧未读不抢位置', async (t) => {
+  const rig = await makeRig(t);
+  for (let no = 1; no <= 5; no += 1) rig.write(no);
+  await rig.read({ sid: SID, limit: 5 });
+  for (let no = 6; no <= 39; no += 1) rig.write(no, { minutes: 1 });
+  rig.write(40, { minutes: 1, at: true });
+
+  const out = await rig.read({ sid: SID, limit: 5 });
+  assert.equal(out.isError, undefined, out.content);
+  assert.deepEqual(rowNos(out.content), [36, 37, 38, 39, 40],
+    `被提及后默认读现在最近一屏，而不是从第 6 句开始回补：\n${out.content}`);
+  const marked = out.content.split('\n').filter(line => line.startsWith('▶ '));
+  assert.equal(marked.length, 1, out.content);
+  assert.ok(marked[0]!.includes('第 40 句'), out.content);
+  assert.match(marked[0]!, /【.+ · 点名你】/u, out.content);
+  assert.equal(out.content.includes('第 6 句'), false, '旧未读由 before 自己翻，不自动倒出');
+  assert.equal(out.content.includes('继续 read_channel'), false, out.content);
+  assert.match(out.content, /更早：before=/u, out.content);
+  assert.equal((await rig.read({ sid: SID, limit: 5 })).content, `${SID}：没有新消息。`);
 });

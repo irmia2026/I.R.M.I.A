@@ -1,6 +1,6 @@
 /**
- * read_channel 的新回执契约：一屏有总字数硬上限；默认从最早未读开始按连续前缀补读，
- * 不再用“先只取最后 limit 条、再把水印跳到最大 seq”的办法把中间未读静默吞掉。
+ * read_channel 的回执契约：一屏有总字数硬上限；默认看**现在最近一屏**（不是从最早未读回补），
+ * 更早的未读由 `before` 自己往前翻。已读水位推进到现在，不再提示“继续 read_channel”倒旧账。
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -60,27 +60,39 @@ function rowNos(content: string): number[] {
   return out;
 }
 
-test('未读变多时从最早未读开始连续补读：30 条一条不少，也不重复', async () => {
+test('未读变多时只给现在最近一屏；更早的用 before 自己往前翻，全部能翻到且不重', async () => {
   const messages = Array.from({ length: 25 }, (_, i) => msg(i + 1));
   const r = rig(messages);
   const boot = await r.read({ sid: SID, limit: 5 });
   assert.deepEqual(rowNos(boot.content), [21, 22, 23, 24, 25], boot.content);
   messages.push(...Array.from({ length: 30 }, (_, i) => msg(i + 26)));
 
-  const got: number[] = [];
-  for (let round = 0; round < 10; round += 1) {
-    const out = await r.read({ sid: SID, limit: 5 });
-    const rows = rowNos(out.content);
-    if (rows.length === 0) break;
-    assert.ok(out.content.includes('继续 read_channel') || out.content.includes('更早：before='), out.content);
-    assert.ok(out.content.length <= READ_CHANNEL_MAX_RESULT_CHARS, `回执不能超过硬字数：${out.content.length}`);
-    got.push(...rows);
+  const first = await r.read({ sid: SID, limit: 5 });
+  assert.ok(first.content.length <= READ_CHANNEL_MAX_RESULT_CHARS, `${first.content.length}`);
+  assert.deepEqual(rowNos(first.content), [51, 52, 53, 54, 55], `被提及/直接读先看现在最近一屏：\n${first.content}`);
+  assert.match(first.content, /未展示/u, first.content);
+  assert.equal(first.content.includes('继续 read_channel'), false, '旧未读不许再叫它继续往后补');
+  assert.match(first.content, /更早：before=/u, first.content);
+  assert.equal((await r.read({ sid: SID, limit: 5 })).content, `${SID}：没有新消息。`,
+    '当前这一屏已经读完；旧的 26–50 不自动倒出来');
+
+  const got: number[] = [51, 52, 53, 54, 55];
+  let cursor = Number(/更早：before=(\d+)/u.exec(first.content)![1]);
+  for (let round = 0; round < 5; round += 1) {
+    const old = await r.read({ sid: SID, before: cursor, limit: 5 });
+    const rows = rowNos(old.content);
+    assert.equal(rows.length, 5, old.content);
+    got.unshift(...rows);
+    assert.ok(old.content.length <= READ_CHANNEL_MAX_RESULT_CHARS);
+    const hit = /更早：before=(\d+)/u.exec(old.content);
+    assert.ok(hit, `往回翻还要有下一格游标：\n${old.content}`);
+    cursor = Number(hit[1]);
   }
   assert.deepEqual(got, Array.from({ length: 30 }, (_, i) => i + 26),
-    `从最早未读往现在走，每条只出现一次：${got.join(',')}`);
+    '靠 before 往前翻能覆盖全部更早未读，每条只出现一次');
 });
 
-test('长消息/大 limit：总字数被硬上限夹住，单条正文有截断标记，下一次从下一个未读继续', async () => {
+test('长消息/大 limit：总字数被硬上限夹住，单条正文有截断标记，更早的用 before 接着翻', async () => {
   const messages = [msg(1)];
   const r = rig(messages);
   await r.read({ sid: SID, limit: 5 });
@@ -91,15 +103,17 @@ test('长消息/大 limit：总字数被硬上限夹住，单条正文有截断�
   assert.ok(first.content.length <= READ_CHANNEL_MAX_RESULT_CHARS,
     `回执 ${first.content.length} 字，硬上限 ${READ_CHANNEL_MAX_RESULT_CHARS}`);
   assert.match(first.content, /已截断/u);
-  assert.ok(first.content.includes('继续 read_channel'), `还有未读要给下一步：\n${first.content}`);
+  assert.equal(first.content.includes('继续 read_channel'), false, first.content);
   const firstRows = rowNos(first.content);
   assert.ok(firstRows.length >= 1 && firstRows.length < 30);
-  assert.equal(firstRows[0], 2, '从最早未读开始');
+  assert.equal(firstRows.at(-1), 30, '默认给现在最近一屏，最新一条在屏内');
   assert.ok(!first.content.includes('[框架提示]'), 'read_channel 不重印框架提示');
-
-  const second = await r.read({ sid: SID, limit: 100 });
-  const secondRows = rowNos(second.content);
-  assert.equal(secondRows[0], firstRows[firstRows.length - 1]! + 1, '下一次从紧接的未读继续，不重复上一页');
+  const cursor = Number(/更早：before=(\d+)/u.exec(first.content)![1]);
+  assert.equal(cursor, 10_000 + firstRows[0]!, '游标 = 本页最旧一条');
+  const earlier = await r.read({ sid: SID, before: cursor, limit: 100 });
+  const earlierRows = rowNos(earlier.content);
+  assert.equal(earlierRows.at(-1), firstRows[0]! - 1, 'before 从紧接这一页之前继续，不重复');
+  assert.equal((await r.read({ sid: SID, limit: 100 })).content, `${SID}：没有新消息。`);
 });
 
 test('翻历史：每页也受总字数约束，页脚游标指向本页最旧一条而不是被预算丢掉的那条', async () => {

@@ -880,16 +880,6 @@ export interface AdminToolsOptions {
    * 与此刻层 `时刻：` 同一条纪律（v26：换算不该由她做），而工具层不读配置，所以由宿主递进来。
    */
   timezone?: string;
-  /**
-   * 这一轮**叫她的那条消息**是哪一条（宿主注入；没有提及就是 null）。
-   *
-   * 为什么必须让读取口知道（2026-10-02 用户抓到的一处误导）：v28 之后，群里被提及的那一轮
-   * 她**只拿到通知、拿不到正文**，正文靠她自己 `read_channel` 去取；可那条叫她的消息常常
-   * 落在"已读位之内"（它是 `wake/channel`，不计入未读，而她之前可能已经读过那一段）——
-   * 于是回执写成「没有新消息：你已经读到最新了」，她永远看不到那句原话。截图上就是这个形状。
-   * 有了这一个事实，本工具对"叫她的那个会话"一律照给（那条消息必然在最近窗口里）。
-   */
-  mentionMessage?: () => { sid: string; messageId: string } | null;
   /** 媒体投递口（`send_media` 用）：宿主注入，缺省时那个工具如实报"没有接线" */
   mediaPoster?: MediaPoster;
   /** `read_channel` 内部用：把 file_id 换成临时 URL，不新增模型工具 */
@@ -3356,7 +3346,6 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   const selfIdsOf = (): readonly string[] => options.selfIds?.() ?? [];
   const resolveChannelName = options.resolveChannelName ?? null;
   const timezone = options.timezone ?? null;
-  const mentionMessage = options.mentionMessage ?? null;
   const mediaPoster = options.mediaPoster ?? null;
   // `send_media` 的大小闸（生产用 `MEDIA_MAX_BYTES`；测试注入小上限，不再造 200MB 真文件）
   const mediaMaxBytes = options.mediaMaxBytes ?? MEDIA_MAX_BYTES;
@@ -4012,8 +4001,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
         /**
          * 按「行数 + 总字数」双预算从候选集里选一屏。
-         * prefix = 默认增量：从最早未读往新读（读过哪里是连续水位，不漏消息）。
-         * suffix = 翻历史 / 首次取最近 / member_ids 查询：从最新往旧选。
+         * 默认增量、翻历史、首次读取与 member_ids 查询都从最新往旧选一屏；
+         * 更早的内容由回执给 `更早：before=<本页最旧展示条>`，想看的自己往前翻。
          */
         const renderBounded = async (
           candidates: readonly ReadChannelItem[],
@@ -4167,32 +4156,38 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             : []);
         }
 
-        // ── ③ 默认增量：从上次读到的位置向现在读，按连续前缀推进水位 ──
+        // ── ③ 默认增量：只取上次读完之后的最新一屏；更早的未读留在 before 里，想翻自己翻 ──
         const scanCount = limit + 1;
-        const fetched = await readPool(scanCount, prevSeq);
-        const unread = sortByTimeline([...fetched.messages, ...fetched.spoken, ...fetched.notices, ...fetched.actions]);
+        // 不能传 after=prevSeq 取“最早 scanCount 条”——那会把一整段旧未读倒在她面前。
+        // 先各取最近 scanCount 条，再筛掉已读，从新的一头挑这一屏；更早的由 before 页脚接上。
+        const fetched = await readPool(scanCount, undefined);
+        const fresh = (items: readonly ReadChannelItem[]): ReadChannelItem[] =>
+          items.filter((item) => eventSeqOf(item) > prevSeq);
+        const freshMessages = fresh(fetched.messages);
+        const freshSpoken = fresh(fetched.spoken);
+        const freshNotices = fresh(fetched.notices);
+        const freshActions = fresh(fetched.actions);
+        const unread = sortByTimeline([...freshMessages, ...freshSpoken, ...freshNotices, ...freshActions]);
         if (unread.length === 0) {
           readState.set(sid, { seq: prevSeq, limit });
           return okResult(`${displaySid}：没有新消息。`);
         }
         const mentioned = new Set(unread.filter((item) => isExternalMessage(item) && item.mentionsMe === true).map(eventSeqOf));
         const parts = await renderBounded(unread, {
-          fromEnd: false, memberIds: args['member_ids'] === true, watermark: prevSeq, mentioned,
+          fromEnd: true, memberIds: args['member_ids'] === true, watermark: prevSeq, mentioned,
             fallbackAnchor: fetched.messages[0] ?? (await channelReader(sid, 1))[0],
         });
         if (parts === null) return okResult(`${displaySid}：没有可展示的新消息。`);
         const shown = parts.display.length;
         const remaining = Math.max(0, unread.length - shown);
-        const moreThanFetched = unread.length >= scanCount;
+        const moreThanFetched = freshMessages.length >= scanCount || freshNotices.length >= scanCount
+          || freshActions.length >= scanCount;
         const header = `上次看过之后 ${unread.length}${moreThanFetched ? '+' : ''} 条新的｜本页 ${shown} 行`
           + (remaining > 0 ? `｜未展示 ${remaining}${moreThanFetched ? '+' : ''} 条` : '');
         markReadUpTo(readMarkOf(parts.display), readEventMarkOf(parts.display));
         readState.set(sid, { seq: Math.max(prevSeq, ...parts.display.map(eventSeqOf)), limit });
         attachAimedImages(parts.display);
-        const next = remaining > 0
-          ? [`还有未读：继续 read_channel({sid:"${displaySid}"})`]
-          : [`更早：before=${eventSeqOf(parts.display[0]!)}`];
-        return finishBounded(header, parts, next);
+        return finishBounded(header, parts, [`更早：before=${eventSeqOf(parts.display[0]!)}`]);
 
       } catch (err) {
         return errorResultFromThrown(err, TOOL_ERROR_CODES.invalidArgs);
@@ -4591,183 +4586,6 @@ function readCursor(raw: unknown): ReadCursor | null {
     );
   }
   return { before: numeric };
-}
-
-/** 一屏的**形状**：给她看的那些行、以及其中哪几条是"点了她"的（渲染只认这两样） */
-interface DigestView {
-  items: ReadChannelItem[];
-  /** 这一屏里**点了她**的那些（按事件 seq）；渲染时行首加标记，判据只有这一份 */
-  mentioned: ReadonlySet<number>;
-}
-
-/**
- * 默认那一屏的取法（**v67 起：只给"上次查看之后的"**）。
- *
- * 用户 2026-10-17 第一条口径原话：「`read_channel` **应当默认只展示上次查看以来的新消息**。
- * **如果上次以来没有新消息就不展示**。**除非她自己填参数翻历史**。不然每次读取都是大量输入。」
- *
- * 这一条**取代**了 2026-10-08 那版"未读里只挑提及 + 每条之前十条"（那版的用意是治刷屏，
- * 但它把"默认那一屏"变成了"提及屏"，于是没被点到的日子她读不到正聊的内容——她自己总结出的
- * 绕道姿势是"带上翻页游标读当前在聊的那一屏"，见 2026-10-09 那一拍的复盘）。
- * 实测代价（1227 次真实调用）：**458 次（37.3%）拿回的是一屏"一条新的都没有"的旧内容，
- * 合计 491,315 字 = 全部回执的 37.5%**。逐条规则：
- *
- *   ① **候选**：`unread`——事件 seq **大于水位**的那些（水位＝上次查看读到哪，见 handler）。
- *      已读过的一条都不再倒一遍；
- *   ② **主体**：候选里**最近的 `limit` 条**（从新的一头往下数）。丢掉的永远是**最旧**的普通
- *      新消息——最新的那几句才是"现在这儿在说什么"；
- *   ③ **提及优先，群聊优先保留新发言凭据**：
- *      · **新窗口里点了她的那些**：哪怕它已经掉在 `limit` 条之外，也要摆进来——它是叫她
- *        的那一句，看不见它就等于白叫（v28 的既有口径）；
- *      · **本轮叫她的那条**（`callerMessageId`）：**即使它压在水位之内**也要摆（那时它是一个
- *        **旧提及**，渲染会在同一行写明"不是新消息"）。为什么要它：这一轮就是它在叫她，
- *        而 v28 之后她手里只有通知、没有正文——不给这一行，她会得到一屏与那句原话无关的
- *        新消息（2026-10-02 用户从截图上抓到的正是这个形状），于是往回想、往前翻；
- *      · **群聊**优先给刚发过的凭据分配名额，方便核对出站。私聊按最近的新消息取。
- *      · **紧挨着她新发言的旧发言**可填补剩余名额，方便核对连续发送的报告。只沿同一段发言往回取，
- *        遇到别人的消息就停止补这段。旧发言曾经无视 `limit` 占满回执，导致私聊的新消息消失。
- *   ④ **顺序**：时间正序（这一整屏是"这段时间里发生了什么"，倒序读会把因果读反）。
- *
- * 画不出来的那些（掉在 `limit` 之外的新消息）由 handler 如实报数并给出翻页游标。
- *
- * `tailWindow` 那一支只在**两个**地方还活着：这个会话她一次都没读过（宁可多给一次），
- * 以及"叫她的那条已经被这一屏之后的动静挤出取数窗口了"（那时至少给她一段能读的上下文）。
- */
-function incrementalWindow(
-  unread: readonly ReadChannelItem[],
-  pool: readonly ReadChannelItem[],
-  limit: number,
-  callerMessageId: string | null,
-  preferGroupSpeech: boolean,
-): DigestView {
-  /**
-   * 必须先占住的两个**例外**（见上面 ③）：新窗口里的提及、以及本轮叫她的那条。
-   *
-   * 用 Map 而不是数组：**去重按事件 seq**（同一件不会因为既是提及又是 caller 就出现两遍）。
-   */
-  const kept = new Map<number, ReadChannelItem>();
-  const mentionSeqs = new Set<number>();
-  for (const item of unread) {
-    if (!isExternalMessage(item) || item.mentionsMe !== true) continue;
-    mentionSeqs.add(eventSeqOf(item));
-    kept.set(eventSeqOf(item), item);
-  }
-  /**
-   * 本轮叫她的那条：**在整池里找**（不是在 `unread` 里）——它压在水位之内是常态
-   *（`wake/channel` 不计未读、常常已经被读过一遍了），而"这一轮就是它在叫她"是**独立于水位**
-   * 的一件事。判据只有 `callerMessageId` 一个（宿主给的平台 id），不在这里重判"是不是提及"。
-   */
-  if (callerMessageId !== null) {
-    const caller = pool.find((item) => isExternalMessage(item) && item.messageId === callerMessageId);
-    if (caller !== undefined) {
-      mentionSeqs.add(eventSeqOf(caller));
-      kept.set(eventSeqOf(caller), caller);
-    }
-  }
-  if (preferGroupSpeech) {
-    for (let i = unread.length - 1; i >= 0 && kept.size < limit; i -= 1) {
-      const item = unread[i]!;
-      if (isChannelSpoken(item)) kept.set(eventSeqOf(item), item);
-    }
-  }
-  // 剩下的名额给**最近的新消息**（从新往旧数，凑满 limit 就停）——丢的是最旧的那几条
-  for (let i = unread.length - 1; i >= 0 && kept.size < limit; i -= 1) {
-    const item = unread[i]!;
-    kept.set(eventSeqOf(item), item);
-  }
-  // 有空位才沿着新发言往回补旧的发言凭据。同一段可能含很多条旧发言。
-  let continuesSpoken = false;
-  for (let i = pool.length - 1; i >= 0 && kept.size < limit; i -= 1) {
-    const item = pool[i]!;
-    if (!isChannelSpoken(item)) {
-      continuesSpoken = false;
-      continue;
-    }
-    const seq = eventSeqOf(item);
-    if (kept.has(seq)) continuesSpoken = true;
-    else if (continuesSpoken) kept.set(seq, item);
-  }
-  const items = sortByTimeline([...kept.values()]);
-  /**
-   * 叫她的那条**不在取数窗口里**（这一拍之后又来了一屏新的，把它挤出去了）且这一屏什么都没攒到
-   * ⇒ 退回"最近 limit 件"：她手里至少有一段能读的上下文，而不是一句"没有新消息"。
-   * 这一支与"这个会话她一次都没读过"是**两件不同的事**，只是兜底动作相同。
-   */
-  if (items.length === 0 && callerMessageId !== null) return tailWindow(pool, limit, null);
-  const shown = new Set(items.map((item) => eventSeqOf(item)));
-  return { items, mentioned: new Set([...mentionSeqs].filter((seq) => shown.has(seq))) };
-}
-
-/**
- * "这一轮就是它在叫她"时的那一屏：**取到叫她那条为止的最近 `limit` 件**（含她的行）。
- *
- * 为什么需要它（2026-10-08 的取舍）：v28 之后群里被 @ 的那一轮，她手里**只有通知、没有正文**
- * （正文要她自己 `read_channel` 取）；而"默认只给提及 + 前十条"这条口径下，叫她的那条
- * （`wake/channel`）可能**压在已读位之内**（不计入未读）或比取回来的窗口更早 ⇒ 一条提及都挑不出来，
- * 她会得到一屏与那句原话无关的旧话（2026-10-02 用户从截图上抓到的正是这个形状）。
- *
- * `callerMessageId` 是叫她那条消息的平台 id（`mentionMessage()` 给的）：窗口**从它开始往回数**，
- * 于是"那句原话"必然在这一屏里。认不出它时退回"最近 limit 件"——那仍是她此刻最该看到的几行。
- *
- * **v67 起这一支只在两处活着**（默认那一屏改由 `incrementalWindow` 取，见那边）：
- *   · 这个会话她**一次都没读过**（没有水位可依，"宁可多给一次"是既有取舍）；
- *   · 叫她的那条**已被挤出取数窗口**（`incrementalWindow` 里那一句兜底）。
- *
- * ⚠ v67 修的一处漏：返回的 `mentioned` 原来是**空集**，于是这一支摆出来的那几十行里
- * **一条 `▶` 都没有**——她只知道"有人在某个会话里 @ 了我"（通知里没有正文），却看不出是
- * **哪一行**，只能自己往回想、往前翻。实测：426 次提及唤醒里 162 次她在同会话读了一次，
- * **其中 101 次（62%）回执里一个 `▶` 都没有**。现在按**同一份判据**（`mentionsMe`）把
- * 这一屏里点了她的那些全标出来——窗口里可能不止一条，标全才是 `▶` 那条口径的本意。
- */
-function tailWindow(
-  pool: readonly ReadChannelItem[],
-  limit: number,
-  callerMessageId: string | null,
-): DigestView {
-  const at = callerMessageId === null
-    ? -1
-    : pool.findIndex((item) => isExternalMessage(item) && item.messageId === callerMessageId);
-  const items = at < 0 ? pool.slice(-limit) : pool.slice(Math.max(0, at + 1 - limit), at + 1);
-  const mentioned = new Set<number>();
-  for (const item of items) {
-    if (isExternalMessage(item) && item.mentionsMe === true) mentioned.add(eventSeqOf(item));
-  }
-  return { items, mentioned };
-}
-
-/**
- * 翻页页脚：**"还有没有更多 + 下一页怎么翻"**（用户 2026-10-08：「返回里必须给"还有没有更多 +
- * 下一页怎么翻"」）。
- *
- * 形态固定一行，`before=` 后面那个数就是**下一页的游标**——取法只有一条：这一屏**最旧那一件**的
- * 事件 seq（`<` 是严格比较，所以它自己不会在下一页重复出现）。她只要抄那个数就够了，
- * 不必理解 seq 是什么。
- *
- * 为什么游标是"最旧那一件的事件 seq"而不是页码：新消息落库只会拿到更大的 seq，
- * 改不了"更早那一段"的成员——页码会随新消息整体平移，翻第二页时会重读第一页。
- */
-function pagingFooter(input: {
-  /** 下一页的游标 */
-  nextBefore: number;
-  /** 这一屏之前还有没有更早的 */
-  more: boolean;
-  /** 有没有因为行数上限被截断（截断了就提醒她把 limit 调大） */
-  truncated: boolean;
-  /** 本页实际用的行数上限（**照它指路**，别拿一个别的数糊弄她） */
-  limit: number;
-}): string {
-  if (!input.more) {
-    return `（本机时间；已经翻到头了——${cursorText(input.nextBefore)} 之前没有更早的消息。`
-      + '想回到现在就不带 before 读一次。）';
-  }
-  // ⚠ 2026-10-20（R2 的复核结论）：`，一页 ${input.limit} 条`**不能删**，尽管"一页 15 条"这个
-  // 默认值逐字写在 `before` / `limit` 的参数描述里。理由：这一格报的是**本页实际用的行数**
-  // （她可以传 `limit:7`，那时"一页 7 条"在参数描述里根本没有），而"页脚照本页实际用的行数
-  // 指路（口径只有一处）"有两条用例钉着（`test/read-channel-page.test.ts` ⑦ 的 limit:7 那条、
-  // ⑨ 的 15 条那条）。审计把它归成"纯重复"，只对**默认值**成立，对非默认 limit 不成立——
-  // 删了会让"这一页到底几行"从回执里消失，属判据而不是样板。
-  const wider = input.truncated ? `，或者 limit 更大再看远一点（上限 ${READ_CHANNEL_MAX_LIMIT}）` : '';
-  return `（想接着往回翻就带上 ${cursorText(input.nextBefore)} 重读一次，一页 ${input.limit} 条${wider}）`;
 }
 
 /** 会话那一份人读标签（"QQ 官方 Bot API · 群聊"）——头一行与页脚共用这一处 */

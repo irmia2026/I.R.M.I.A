@@ -161,9 +161,9 @@ describe('① 全量回传：历史里有几条，请求里就有几条（v73 �
     assert.equal(b, a);
   });
 
-  test('当前请求模板为 v122（记忆 v3 渲染与历史唤醒边界）', () => {
-    // v122：自动推荐统一证据/预算与 clean facts 摘要；渲染纯函数与版本号一致。
-  assert.equal(RENDER_VERSION, '123');
+  test('当前请求模板为 v124（read_channel 默认读当前最近一屏）', () => {
+    // v124：默认增量改为当前最近一屏，更早由 before 自翻；渲染纯函数与版本号一致。
+  assert.equal(RENDER_VERSION, '124');
     assert.equal(render(baseInput(logOfSteps(['x']))).context.renderVersion, RENDER_VERSION);
   });
 

@@ -194,7 +194,7 @@ describe('read_channel · 她自己说过的话', () => {
       '她的行不在末尾堆着（与外部消息按时间交错）');
   });
 
-  test('单聊增量受 limit 限制，历史发言不会挤掉最近收到的消息', async () => {
+  test('单聊增量先给现在最近一屏：历史发言不插队，更早未读由 before 自己翻', async () => {
     const sid = 'qq:c2c:U1';
     const at = (seq: number): string => new Date(Date.UTC(2026, 11, 11, 1, 0, seq)).toISOString();
     const incoming = (seq: number, text: string): ChannelMessageView =>
@@ -213,16 +213,17 @@ describe('read_channel · 她自己说过的话', () => {
     spokenByHer.push(outgoing(85, '最新的回复'));
     const { content } = await tool.handler({ sid, limit: 3 }, CTX);
 
-    assert.match(content, /上次看过之后 4\+ 条新的｜本页 3 行｜未展示 1\+ 条/u, content);
+    assert.match(content, /上次看过之后 4 条新的｜本页 3 行｜未展示 1 条/u, content);
     assert.doesNotMatch(content, /旧发言/u, '已经看过、在水位之内的旧发言不再倒出来');
-    assert.match(content, /刚发出的消息[\s\S]*刚收到的私聊/u);
-    assert.equal(content.includes('最新的回复'), false, '一屏 3 行只装得下最早 3 条，最新一条在下一屏');
-    assert.match(content, /还有未读：继续 read_channel/u);
-    const next = await tool.handler({ sid, limit: 3 }, CTX);
-    assert.match(next.content, /最新的回复/u, '下一次接着读，不重复前面的');
-    assert.equal(next.content.includes('刚收到的私聊'), false);
+    assert.match(content, /刚发出的消息[\s\S]*刚收到的私聊[\s\S]*最新的回复/u, '最近 3 行包含刚刚发生的消息');
+    assert.equal(content.includes('这一屏放不下的发言'), false, '更早的那一条不占现在这一屏');
+    assert.match(content, /更早：before=83/u, content);
+    assert.equal(content.includes('继续 read_channel'), false, content);
     const repeat = await tool.handler({ sid, limit: 3 }, CTX);
     assert.equal(repeat.content, `${sid}：没有新消息。`);
+    const earlier = await tool.handler({ sid, before: 83, limit: 3 }, CTX);
+    assert.match(earlier.content, /这一屏放不下的发言/u, '想往前翻时用 before 能看到更早的那一条');
+    assert.equal(earlier.content.includes('最新的回复'), false, '往回翻不重复当前屏');
   });
 
   test('窗口窄到只剩她的发言时：她的行挤不掉"更早的"外部消息（limit 是这一屏的总行数）', async () => {
