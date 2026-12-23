@@ -92,6 +92,7 @@ export function oneBotActions(channel: Port, writes: readonly string[], emit: Em
   const allowed = Object.keys(actions).filter(id => writes.includes(id) || writes.includes('qq.' + id.split('.')[1]));
   return {
     channel: channel.name,
+    account: () => channel.selfIds()[0],
     writes: allowed,
     supports: id => Object.hasOwn(actions,id),
     async execute(id,args,{target,authorize,context}) {

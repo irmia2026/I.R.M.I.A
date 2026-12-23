@@ -1,23 +1,49 @@
 import { argsRecord, errorResult, okResult, TOOL_ERROR_CODES, type ToolDefinition, type ToolHandlerResult } from '../tools/types.ts';
-import { parseReplyUrlAny, replyUrlForWake, speakInterruptionLabel, SPEAK_TURN_DEFERRED } from '../tools/admin.ts';
+import {
+  parseReplyUrlAny, replyUrlForWake, replyableWakeChannel, replyUrlOfResolvedSession,
+  speakInterruptionLabel, SPEAK_TURN_DEFERRED,
+} from '../tools/admin.ts';
 import type { ReplyTarget } from '../tools/admin.js';
 import type { NewUserInput } from '../channel/user-input.js';
 import type { WakeChannel } from '../log/types.js';
+import type { ShortRefs } from '../channel/short-refs.ts';
+import { normalizeSid } from '../channel/sessions.ts';
 import type { StickerRuntime } from './runtime.ts';
 import { STICKER_TAGS } from './types.ts';
 
-function targetOf(rawTo: string, current: WakeChannel['data'] | null, turn: number): { target: ReplyTarget; channel: string; chatType: string } | null {
-  const url = rawTo === '' ? current === null ? null : replyUrlForWake(current) : rawTo;
+function targetOf(
+  rawTo: string,
+  current: WakeChannel['data'] | null,
+  turn: number,
+  shortRefs: ShortRefs | null,
+): { target: ReplyTarget; channel: string; chatType: string } | null {
+  let url = rawTo === '' ? current === null ? null : replyUrlForWake(current) : rawTo;
   if (url === null) return null;
+  // 短引用由与正常 speak 同一份 ShortRefs 解析回原始 sid；否则带 text 的 speak 文字能发、
+  // 贴纸却会因目标为 null 报 channel-unsupported。只处理 sN 形态，原始 sid 原样走旧解析。
+  if (shortRefs !== null && /^s[1-9]\d*$/u.test(url)) {
+    const found = shortRefs.resolveSession(url);
+    if (!found.ok) return null;
+    url = replyUrlOfResolvedSession(found);
+  }
   const parsed = parseReplyUrlAny(url);
   if (!parsed.ok) return null;
-  return { target: { url, idempotencyKey: `sticker-${turn}` }, channel: parsed.channel, chatType: parsed.chatType };
+  // 和普通 speak 用同一条被动回复判据：发回本轮叫她的会话时带 msg_id，不把群贴纸误走主动消息。
+  const currentTarget = replyableWakeChannel(current);
+  const atCurrent = currentTarget !== null
+    && normalizeSid(replyUrlForWake(currentTarget)) === normalizeSid(url);
+  const msgId = atCurrent ? currentTarget.messageId : '';
+  return {
+    target: { url, idempotencyKey: `sticker-${turn}`, ...(msgId === '' ? {} : { msgId }) },
+    channel: parsed.channel, chatType: parsed.chatType,
+  };
 }
 
 export function withStickerSpeak(
   base: ToolDefinition,
   runtime: StickerRuntime,
   currentWakeChannel: () => WakeChannel['data'] | null,
+  shortRefs: ShortRefs | null = null,
 ): ToolDefinition {
   const baseProperties = base.parameters['properties'];
   const properties = typeof baseProperties === 'object' && baseProperties !== null && !Array.isArray(baseProperties)
@@ -57,11 +83,12 @@ export function withStickerSpeak(
         return await base.handler(rawArgs, ctx);
       }
       const text = typeof args['text'] === 'string' ? args['text'] : '';
-      const resolved = targetOf(rawTo, currentWakeChannel(), ctx.turn);
+      const resolved = targetOf(rawTo, currentWakeChannel(), ctx.turn, shortRefs);
+      const inputTarget = resolved?.target.url ?? rawTo;
       let input: NewUserInput | null = null;
       const canSend = (): boolean => {
         if (ctx.signal?.aborted || ctx.isTurnDeferred?.() === true) return false;
-        input = ctx.newUserInput?.(rawTo) ?? null;
+        input = ctx.newUserInput?.(inputTarget) ?? null;
         if (input === null) return true;
         ctx.deferTurn?.();
         return false;

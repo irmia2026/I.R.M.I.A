@@ -545,6 +545,13 @@ export type ReplyUrlAnyParse =
   | { ok: true; channel: string; chatType: string; chatId: string }
   | { ok: false; error: string };
 
+/** 短会话引用还原后 → 该通道真正的回投 URL（GreyHarbor 不能套用 qq:/onebot: 命名空间）。 */
+export function replyUrlOfResolvedSession(session: { channel: string; chatType: string; chatId: string; rawSid: string }): string {
+  return session.channel === GREYHARBOR_CHANNEL_NAME
+    ? greyHarborReplyUrlOf({ chatType: session.chatType as 'group' | 'c2c' | 'group-at' | 'guild' | 'dm', chatId: session.chatId })
+    : session.rawSid;
+}
+
 /** 解析回投 URL：按 scheme 前缀分派到对应通道的解析口（“写 url”与“读 url”必须同一口径） */
 export function parseReplyUrlAny(url: string): ReplyUrlAnyParse {
   if (url.startsWith(ONEBOT_REPLY_SCHEME)) {
@@ -2212,7 +2219,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       if (!found.ok) {
         return { target: null, label: '', error: `${found.reason}` };
       }
-      rawTo = found.rawSid;
+      rawTo = replyUrlOfResolvedSession(found);
       resolvedChannel = found.channel;
       resolvedChatId = found.chatId;
     }
@@ -2882,6 +2889,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           return errorResult(resolved.error, TOOL_ERROR_CODES.invalidArgs);
         }
         const target = resolved.target;
+        // 打断判定按**规范 sid** 比对：sN 短引用只在入口有效，不能把 's2' 传给按会话身份匹配的
+        // newUserInput/pendingSpeakInput，否则目标会话里的其他发言人插话会被漏判。
+        const inputTarget = target?.url ?? requestedTo;
 
         // 第一路 + 第三路：**同一个循环、同一个节奏**。
         //
@@ -2916,7 +2926,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // 独立调用方未提供请求水位时，保留原有 epoch 兼容路径。
         const epochOf = ctx.interruptEpoch;
         const probe = ctx.newUserInput !== undefined
-          ? { epoch: () => ctx.newUserInput!(requestedTo) === null ? 0 : 1, start: 0 }
+          ? { epoch: () => ctx.newUserInput!(inputTarget) === null ? 0 : 1, start: 0 }
           : epochOf === undefined ? null : { epoch: epochOf, start: epochOf() };
         let waitedMs = 0;
         let sent = 0;
@@ -3039,7 +3049,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // 被打断：把"已经说了什么、什么没说"如实摆出来，再说清那不是故障
         if (interrupted) {
           const spoke: NewUserInput | null = ctx.newUserInput !== undefined
-            ? ctx.newUserInput(requestedTo) : options.userSpoke?.() ?? null;
+            ? ctx.newUserInput(inputTarget) : options.userSpoke?.() ?? null;
           // 生产循环：真被打断就让本轮收尾。不能只写在回执里——模型会继续调 speak，
           // 而那条待处理输入还在 pending 里，下一次仍会被判成“又被打断”。
           ctx.deferTurn?.();

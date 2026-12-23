@@ -3172,7 +3172,10 @@ export class RealLoop {
                 turn,
                 chatType: wake?.chatType ?? 'manual',
                 channel: wake?.channel ?? '',
-                target: url === null ? null : { url, idempotencyKey: `sticker-passive-${turn}` },
+                target: url === null ? null : {
+                  url, idempotencyKey: `sticker-passive-${turn}`,
+                  ...(wake?.messageId === undefined || wake.messageId === '' ? {} : { msgId: wake.messageId }),
+                },
                 toolFailure: events.some((event) => event.type === 'tool/result'
                   && event.data.turn === turn
                   && ['error', 'timeout', 'denied'].includes(event.data.status)),

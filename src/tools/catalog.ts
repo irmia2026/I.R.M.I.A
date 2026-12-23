@@ -507,7 +507,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
     ...(options.askHumanTimeoutMs === undefined ? {} : { askTimeoutMs: options.askHumanTimeoutMs }),
   });
   const adminTools = adminKit.tools.map((tool) => tool.name === 'speak' && options.stickerRuntime !== undefined
-    ? withStickerSpeak(tool, options.stickerRuntime, options.currentWakeChannel ?? (() => null))
+    ? withStickerSpeak(tool, options.stickerRuntime, options.currentWakeChannel ?? (() => null), options.shortRefs ?? null)
     : tool);
 
   return [

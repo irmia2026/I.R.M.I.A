@@ -4,17 +4,22 @@ import test, { type TestContext } from 'node:test';
 
 import { createWorkspaceMediaPoster } from '../src/channel/media-poster.ts';
 import { QqOfficialChannel } from '../src/channel/qq-official.ts';
+import { ShortRefs } from '../src/channel/short-refs.ts';
 import { defaultConfig } from '../src/config/config.ts';
 import { StickerRuntime } from '../src/stickers/runtime.ts';
 import { withStickerSpeak } from '../src/stickers/speak.ts';
 import { StickerStore } from '../src/stickers/store.ts';
 import { STICKER_TAGS } from '../src/stickers/types.ts';
 import type { MediaPoster, MediaRequest, ReplyOutcome } from '../src/tools/admin.js';
+import type { WakeChannel } from '../src/log/types.ts';
 import { okResult, type ToolDefinition } from '../src/tools/types.ts';
 import { pngBytes } from './helpers/sticker-fixtures.ts';
 import { tempDirSync } from './helpers/temp-dirs.ts';
 
-function rig(t: TestContext, options: { mediaFail?: boolean; mediaPoster?: (dir: string) => MediaPoster } = {}) {
+function rig(t: TestContext, options: {
+  mediaFail?: boolean; mediaPoster?: (dir: string) => MediaPoster; shortRefs?: boolean;
+  current?: WakeChannel['data'];
+} = {}) {
   const dir = tempDirSync('irmia-sticker-speak-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new StickerStore(dir, () => new Date('2026-10-31T04:00:00.000Z'));
@@ -22,15 +27,19 @@ function rig(t: TestContext, options: { mediaFail?: boolean; mediaPoster?: (dir:
   const imported = store.importSticker({ bytes: pngBytes(), mime: 'image/png', source: 'owner' });
   store.applyTagging(imported.entry.id, { tags: ['开心'], intensity: 'obvious', confidence: 1, note: '' }, true);
   const calls: string[] = [];
-  const posts: Array<{ url: string; media: MediaRequest }> = [];
+  const posts: Array<{ url: string; msgId?: string; media: MediaRequest }> = [];
   const events: Array<{ type: string; data: unknown }> = [];
   const runtime = new StickerRuntime({
     store,
-    config: () => defaultConfig(dir),
+    config: () => {
+      const config = defaultConfig(dir);
+      if (options.current?.channel === 'qq-official') config.channels.qqOfficial.stickers = true;
+      return config;
+    },
     affect: () => initialAffectForTest(),
     mediaPoster: options.mediaPoster?.(dir) ?? {
       post: async (target, media) => {
-        posts.push({ url: target.url, media });
+        posts.push({ url: target.url, ...(target.msgId === undefined ? {} : { msgId: target.msgId }), media });
         if (options.mediaFail === true) return { ok: false, reason: '测试：媒体投递失败' } as ReplyOutcome;
         return { ok: true, messageId: 'm1' } as ReplyOutcome;
       },
@@ -47,12 +56,14 @@ function rig(t: TestContext, options: { mediaFail?: boolean; mediaPoster?: (dir:
       return okResult('text-sent');
     },
   };
-  const current = {
+  const current: WakeChannel['data'] = options.current ?? {
     channel: 'onebot', chatType: 'c2c' as const, chatId: 'owner', person: 'owner',
     text: '', messageId: 'm0', msgSeq: 1,
   };
-  const tool = withStickerSpeak(base, runtime, () => current);
-  return { tool, calls, posts, events, runtime, id: imported.entry.id };
+  const refs = options.shortRefs === true ? new ShortRefs({ dataDir: dir }) : null;
+  const tool = withStickerSpeak(base, runtime, () => current, refs);
+  const shortSid = refs?.registerSession({ channel: current.channel, chatType: current.chatType, chatId: current.chatId });
+  return { tool, calls, posts, events, runtime, id: imported.entry.id, shortSid };
 }
 
 function initialAffectForTest() {
@@ -97,6 +108,76 @@ test('speak after：先发文字再发图', async (t) => {
   assert.equal(posts[0]?.media.fileType, 1);
   assert.equal(posts[0]?.url, 'onebot:c2c:owner');
   assert.ok(events.some((event) => event.type === 'sticker/sent' && (event.data as { stickerId: string }).stickerId === id));
+});
+
+test('speak 短会话引用 sN：after / before / only 都能投递到真实目标，不再误报 channel-unsupported', async (t) => {
+  for (const stickerPos of ['after', 'before', 'only'] as const) {
+    await t.test(stickerPos, async (sub) => {
+      const { tool, calls, posts, events, shortSid } = rig(sub, { shortRefs: true });
+      assert.equal(shortSid, 's1');
+      const checkedTargets: string[] = [];
+      const result = await tool.handler({
+        to: shortSid, text: stickerPos === 'only' ? '' : '在呢', sticker: '开心', stickerPos,
+      }, { turn: 1, newUserInput: (sid) => { checkedTargets.push(sid); return null; } });
+      assert.notEqual(result.isError, true, result.content);
+      assert.equal(posts.length, 1, `${stickerPos} 应发出一张贴纸`);
+      assert.equal(posts[0]?.url, 'onebot:c2c:owner', '短引用必须解析回原始会话目标');
+      assert.equal(calls.length, stickerPos === 'only' ? 0 : 1);
+      assert.ok(checkedTargets.length >= 1 && checkedTargets.every((sid) => sid === 'onebot:c2c:owner'),
+        `打断判定也必须用短引用还原后的规范 sid：${JSON.stringify(checkedTargets)}`);
+      assert.ok(events.some((event) => event.type === 'sticker/sent'));
+      assert.equal(events.some((event) => event.type === 'sticker/skipped'
+        && (event.data as { reason?: string }).reason === 'channel-unsupported'), false);
+    });
+  }
+});
+
+test('speak 短会话引用 sN：打断判定用规范 sid，新输入到来时置前/纯贴纸都让位', async (t) => {
+  for (const args of [{ stickerPos: 'only', text: '' }, { stickerPos: 'before', text: '待发的文字' }]) {
+    await t.test(args.stickerPos, async (sub) => {
+      const { tool, calls, posts, shortSid } = rig(sub, { shortRefs: true });
+      const checkedTargets: string[] = [];
+      let deferred = false;
+      const result = await tool.handler({ to: shortSid, sticker: '开心', ...args }, {
+        turn: 1,
+        newUserInput: (sid) => {
+          checkedTargets.push(sid);
+          return { wakeSeq: 4, text: '补充一句' };
+        },
+        deferTurn: () => { deferred = true; },
+      });
+      assert.equal(deferred, true);
+      assert.deepEqual(checkedTargets, ['onebot:c2c:owner']);
+      assert.match(result.content, /发言被打断/u, result.content);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(posts, []);
+    });
+  }
+});
+
+test('speak 贴纸回本轮会话沿用被动回复 msgId；发往别的群不带 msgId', async (t) => {
+  const { tool, posts, shortSid } = rig(t, {
+    shortRefs: true,
+    current: {
+      channel: 'qq-official', chatType: 'group', chatId: 'GROUP_A', person: 'OPENID_A',
+      text: '', messageId: 'TRIGGER_MSG', msgSeq: 5,
+    },
+  });
+  const atCurrent = await tool.handler({ to: shortSid, text: '在呢', sticker: '开心' }, { turn: 1 });
+  assert.notEqual(atCurrent.isError, true, atCurrent.content);
+  assert.equal(posts[0]?.url, 'qq:group:GROUP_A');
+  assert.equal(posts[0]?.msgId, 'TRIGGER_MSG', 'QQ 官方群回复贴纸必须沿用当前消息的 msg_id，走被动回复');
+
+  const otherRig = rig(t, {
+    current: {
+      channel: 'qq-official', chatType: 'group', chatId: 'GROUP_A', person: 'OPENID_A',
+      text: '', messageId: 'TRIGGER_MSG', msgSeq: 5,
+    },
+  });
+  const other = await otherRig.tool.handler({ to: 'qq:group:GROUP_B', text: '去那边', sticker: '开心' }, { turn: 2 });
+  assert.notEqual(other.isError, true, other.content);
+  assert.equal(otherRig.posts[0]?.url, 'qq:group:GROUP_B');
+  assert.equal(otherRig.posts[0]?.msgId, undefined, '不是本轮会话的主动发送不带 msgId');
 });
 
 test('speak before：先发图再发文字', async (t) => {

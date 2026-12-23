@@ -355,6 +355,88 @@ test('send_media 回执用短会话 sid 与短消息 id，而平台仍收到真�
       record: (refs.resolveMessage('m1', { channel: 'qq-official', chatType: 'group', chatId: g1.chatId, account: 'ACCT1' }) as { record: unknown }).record });
 });
 
+test('speak 接受短会话引用：投递目标与打断判定都用还原后的原始 sid', async (t) => {
+  const dir = tempDir(t);
+  const refs = new ShortRefs({ dataDir: dir });
+  const g1 = { channel: 'qq-official', chatType: 'group', chatId: 'RAW_TARGET_GROUP_00000000000000001', account: 'ACCT1' };
+  const sid = refs.registerSession(g1);
+  const posted: string[] = [];
+  const tk = createAdminTools({
+    dataDir: dir, timers: new TimerStore(null), emit: () => {}, shortRefs: refs, shortRefAccount: () => 'ACCT1',
+    speakTyping: { typingEffect: false, charsPerMinute: 90 },
+    replyPoster: {
+      async post(target, text) {
+        posted.push(`${target.url}|${text}`);
+        return { ok: true, status: 200 };
+      },
+    },
+  });
+  const sent = await tk.byName('speak').handler({ to: sid, text: '在呢' }, CTX);
+  assert.equal(sent.isError, undefined, sent.content);
+  assert.deepEqual(posted, ['qq:group:RAW_TARGET_GROUP_00000000000000001|在呢']);
+
+  // 打断判定按会话身份匹配：传短引用时必须改用还原后的规范 sid，不能把 's1' 丢给 pendingSpeakInput。
+  const checkedTargets: string[] = [];
+  let deferred = false;
+  const interrupted = await tk.byName('speak').handler({ to: sid, text: '这一句会被打断' }, {
+    ...CTX, turn: 2,
+    newUserInput: (raw) => {
+      checkedTargets.push(raw);
+      return { wakeSeq: 9, text: '补充一句' };
+    },
+    deferTurn: () => { deferred = true; },
+  });
+  assert.ok(checkedTargets.length >= 1);
+  assert.ok(checkedTargets.every((value) => value === 'qq:group:RAW_TARGET_GROUP_00000000000000001'),
+    `打断判定收到的是短引用而不是规范 sid：${JSON.stringify(checkedTargets)}`);
+  assert.equal(deferred, true);
+  assert.match(interrupted.content, /发言被打断/u, interrupted.content);
+  assert.deepEqual(posted, ['qq:group:RAW_TARGET_GROUP_00000000000000001|在呢'], '被打断的那句不得投递');
+});
+
+test('GreyHarbor 短会话引用还原为 greyharbor: 回投地址，不会被当作 QQ 官方目标', async (t) => {
+  const dir = tempDir(t);
+  const refs = new ShortRefs({ dataDir: dir });
+  const sid = refs.registerSession({ channel: 'greyharbor', chatType: 'group', chatId: 'LOCATION_1' });
+  assert.equal(sid, 's1');
+  const wake = {
+    channel: 'greyharbor', chatType: 'group' as const, chatId: 'LOCATION_1', person: 'CHARACTER_1',
+    text: '有人来了', messageId: 'GH_TRIGGER', msgSeq: 1,
+  };
+  const posts: Array<{ url: string; msgId?: string; text: string }> = [];
+  const mediaTargets: Array<{ url: string; msgId?: string }> = [];
+  const tk = createAdminTools({
+    dataDir: dir, timers: new TimerStore(null), emit: () => {}, shortRefs: refs,
+    currentWakeChannel: () => wake,
+    speakTyping: { typingEffect: false, charsPerMinute: 90 },
+    replyPoster: {
+      async post(target, text) {
+        posts.push({ url: target.url, ...(target.msgId === undefined ? {} : { msgId: target.msgId }), text });
+        return { ok: true, status: 200, messageId: 'GH_SENT' };
+      },
+    },
+    mediaPoster: {
+      async post(target) {
+        mediaTargets.push({ url: target.url, ...(target.msgId === undefined ? {} : { msgId: target.msgId }) });
+        return { ok: true, messageId: 'GH_MEDIA' };
+      },
+    },
+  });
+  const spoke = await tk.byName('speak').handler({ to: sid, text: '来了' }, CTX);
+  assert.equal(spoke.isError, undefined, spoke.content);
+  assert.equal(posts[0]?.url, 'greyharbor:group:LOCATION_1');
+  assert.equal(posts[0]?.msgId, 'GH_TRIGGER', '同一轮回投也应识别为当前会话的被动回复');
+
+  const report = await tk.byName('report').handler({ to: sid, text: '到访记录：一切正常。' }, CTX);
+  assert.equal(report.isError, undefined, report.content);
+  assert.equal(posts[1]?.url, 'greyharbor:group:LOCATION_1');
+
+  const media = await tk.byName('send_media').handler({ to: sid, url: 'https://example.invalid/a.png', kind: 'image' }, CTX);
+  assert.equal(media.isError, undefined, media.content);
+  assert.equal(mediaTargets[0]?.url, 'greyharbor:group:LOCATION_1');
+  assert.equal(mediaTargets[0]?.msgId, 'GH_TRIGGER');
+});
+
 test('外部唤醒与联络地址渲染使用短引用、不重复原始长串', () => {
   const personal = renderExternalEvent({
     channel: 'qq-official', chatType: 'group', chatId: 'RAW_GROUP', person: 'RAW_OPENID_LONG_00000000000000000001',

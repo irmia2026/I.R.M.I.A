@@ -147,8 +147,9 @@ test('OneBot 群管理与撤回接受 uN/mN：解析为整数后再发平台动�
   const member = refs.registerMember({ ...group, raw: '987654321' });
   const message = refs.registerMessage({ ...group, raw: '-754521710' });
   const calls: Array<{ api: string; params: Record<string, unknown> }> = [];
+  let currentAccount = 'BOT_QQ';
   const port = {
-    name: 'onebot', selfIds: () => ['BOT_QQ'], onRequest: undefined as unknown,
+    name: 'onebot', selfIds: () => [currentAccount], onRequest: undefined as unknown,
     async callAction(api: string, params: Record<string, unknown>) {
       calls.push({ api, params });
       if (api === 'get_msg') {
@@ -181,6 +182,14 @@ test('OneBot 群管理与撤回接受 uN/mN：解析为整数后再发平台动�
   const remove = calls.find(call => call.api === 'delete_msg');
   assert.equal(get?.params['message_id'], -754521710);
   assert.equal(remove?.params['message_id'], -754521710);
+
+  // 一次命令之后若当前账号变了，旧账号签发的 uN 不能在其它账号上执行群管。
+  const beforeSwitch = calls.length;
+  currentAccount = 'BOT_OTHER';
+  const wrongAccount = await registry.run('group.mute', { sid, user_id: member, duration: 60 }, { actor: 'agent', origin: 'test' });
+  assert.equal(wrongAccount.ok, false, '错账号的成员引用必须被拒绝');
+  assert.equal(calls.length, beforeSwitch, '错账号引用不得触达平台');
+  currentAccount = 'BOT_QQ';
 
   const before = calls.length;
   const unknown = await registry.run('group.mute', { sid, user_id: 'u999', duration: 60 }, { actor: 'agent', origin: 'test' });

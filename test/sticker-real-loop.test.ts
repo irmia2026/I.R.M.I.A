@@ -19,7 +19,7 @@ test('RealLoop：真实 turn 收尾按当前情绪补一张贴纸并落 sent 事
   store.applyTagging(imported.entry.id, { tags: ['开心'], intensity: 'obvious', confidence: 1, note: '' }, true);
   const config = defaultConfig(dir);
   config.affect.enabled = true;
-  const posts: Array<{ url: string; media: MediaRequest }> = [];
+  const posts: Array<{ url: string; msgId?: string; media: MediaRequest }> = [];
   let rig!: RealWakeRig;
   const stickerRuntime = new StickerRuntime({
     store,
@@ -27,7 +27,7 @@ test('RealLoop：真实 turn 收尾按当前情绪补一张贴纸并落 sent 事
     affect: () => rig.projection.affect,
     mediaPoster: {
       post: async (target, media) => {
-        posts.push({ url: target.url, media });
+        posts.push({ url: target.url, ...(target.msgId === undefined ? {} : { msgId: target.msgId }), media });
         return { ok: true, messageId: 'sticker-real-loop' } as ReplyOutcome;
       },
     },
@@ -61,6 +61,7 @@ test('RealLoop：真实 turn 收尾按当前情绪补一张贴纸并落 sent 事
 
   assert.equal(posts.length, 1);
   assert.equal(posts[0]?.url, 'onebot:c2c:owner');
+  assert.equal(posts[0]?.msgId, 'm1', '轮末被动贴纸也要沿用唤醒消息的 msgId');
   const events = await rig.events();
   const sent = events.find((event) => event.type === 'sticker/sent');
   assert.deepEqual(sent?.data, {
