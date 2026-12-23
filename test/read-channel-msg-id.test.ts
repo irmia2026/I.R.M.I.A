@@ -152,8 +152,8 @@ describe('read_channel · 平台消息 id 按通道能力显示', () => {
     const first = await readOneScreen(messages, 'onebot:group:G1');
     const second = await readOneScreen(messages, 'onebot:group:G1');
     assert.equal(first, second, '同一个输入两次读出**逐字节一致**的一屏（渲染没有一次性状态）');
-    // 说明句只说一次（不是每行一句）：行数才是这个工具的硬预算
-    assert.equal(first.split('平台消息 id').length - 1, 1, '那句说明整屏只出现一次');
+    // 固定图例移入 SELF_BRIEF，回执不再每次带同一段解释。
+    assert.equal(first.includes('平台消息 id'), false);
   });
 
   test('**反向**：她的发言那一行不印 id（旧日志没有 id，读起来照旧）', async () => {

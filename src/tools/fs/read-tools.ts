@@ -36,7 +36,7 @@ import { estimateTokens } from '../registry.ts';
 import { BLOB_DIR_NAME, BLOB_ID_PATTERN } from '../../state/blob-store.ts';
 
 import type { FsEnv } from './env.ts';
-import { resolveGuarded } from './env.ts';
+import { isExternalAudience, isPrivateMemoryPath, memoryPrivacyScope, resolveGuarded } from './env.ts';
 import { resolveInsideRoot } from './path-guard.ts';
 import { readDirEntries } from './search-core.ts';
 import {
@@ -363,11 +363,15 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
       // （pwsh 的 Get-ChildItem -Recurse 不给类型/大小/修改时间这三格，也没有条数上限）。
       if (info.isDirectory()) {
         if (cursor) return invalidArgs('safe_read', '目录不支持续读游标');
+        const privacyScope = isExternalAudience(env) ? await memoryPrivacyScope(env, ctx) : null;
         const listing = await renderDirectoryListing(guarded.path, guarded.relPath, {
           ...(fileFilter ? { fileFilter } : {}),
           ...(sort ? { sort } : {}),
           ...(depthRes.value === undefined ? {} : { depth: depthRes.value }),
           ...(limit === undefined ? {} : { maxEntries: limit }),
+          ...(privacyScope === null ? {} : {
+            excludeEntry: (entryPath: string) => isPrivateMemoryPath(privacyScope, entryPath),
+          }),
           signal: ctx.signal,
         });
         if (listing.aborted) return ABORTED_RESULT;
@@ -598,6 +602,8 @@ export interface DirListingOptions {
   includeHidden?: boolean;
   fileFilter?: RegExp;
   sort?: 'name' | 'date_modified' | 'size';
+  /** 返回 true 的条目（及其子树）不列出、不计数（外部受众的私人记忆域过滤） */
+  excludeEntry?: (entryPath: string) => boolean;
   /** 中断信号：遍历在每个条目边界查一次（design.md §4.5） */
   signal?: AbortSignal;
 }
@@ -654,6 +660,8 @@ export async function renderDirectoryListing(
       return;
     }
     if (!includeHidden) entries = entries.filter((entry) => !entry.name.startsWith('.'));
+    const excludeEntry = options.excludeEntry;
+    if (excludeEntry !== undefined) entries = entries.filter((entry) => !excludeEntry(entry.path));
     const filter = options.fileFilter;
     if (filter) entries = entries.filter(entry => entry.kind === 'file' && filter.test(entry.name));
     entries.sort((a, b) => {

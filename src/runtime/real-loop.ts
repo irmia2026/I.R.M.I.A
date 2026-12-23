@@ -103,7 +103,6 @@ import { deliveredToSid, replyableWakeChannel, type ChannelSessionRow } from '..
 import { SESSION_FREQ_WINDOW_MS, type ContactFacts } from '../model/self-brief.ts';
 import type { MaintenanceWindowNote, RenderChannelContext, RenderImageRef, TurnBlockFacts } from '../model/render.ts';
 import type { ShortRefs } from '../channel/short-refs.ts';
-import { QQ_CHANNEL_NAME } from '../channel/qq-official.ts';
 import {
   compactionSoonNote,
   compactionWarningRowsOf,
@@ -180,6 +179,7 @@ import {
 } from '../persona/memory-injection.ts';
 import { formatScore } from '../persona/bm25.ts';
 import { memoryView, pinMemoryTurn } from '../persona/memory-references.ts';
+import { eligibilityFor, questionFor, type AutomaticMemoryOptions } from '../persona/memory-cues.ts';
 import {
   MEMORY_QUERY_INPUT_COUNT, MEMORY_RECOMMEND_TOP_N, buildMemoryQuery, renderMemoryRecommendation,
   selectAutomaticMemoryRecommendation, selectMemoryRecommendation,
@@ -188,7 +188,7 @@ import {
 } from '../persona/memory-select.ts';
 import {
   RECALL_MIN_IDF_QUANTILE, buildBodyMatcher, gateRecall, loadRecallDictionaryFile, matchRecall,
-  planRecallTurn, recallDictionaryPath, renderRecallPointer, renderRecallSegment, type RecallTrace,
+  planRecallTurn, recallDictionaryPath, renderRecallPointer, renderRecallSegment, type RecallItem, type RecallTrace,
 } from '../persona/recall.ts';
 import { estimateTokens } from '../tools/registry.ts';
 import {
@@ -201,7 +201,8 @@ import {
   isFrameworkCommandEvent, isSlashCommandEvent, isStopCommandText, parseSlashCommand,
   unknownCommandReply, type SlashCommand,
 } from './slash-commands.ts';
-import { mechanicalSummaryText, renderHandoffNote } from '../persona/handoff-note.ts';
+import { HANDOFF_RULE_VERSION, handoffWindow, mechanicalSummaryText, renderHandoffNote, resetCoveredThrough } from '../persona/handoff-note.ts';
+import { LEGACY_QUARANTINE_SUMMARY, planLegacyHandoffRepair, rebuildLegacyHandoff } from '../persona/handoff-legacy.ts';
 import {
   RelationshipBookStore, formatGroupInjection, formatPrivateInjection, identityOf,
 } from '../persona/relationship-book.ts';
@@ -994,8 +995,10 @@ const MEMORY_FOLLOWUP_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
 function memoryQueryMessage(event: AppEvent): { scope: string; text: string } | null {
   if (event.type === 'wake/channel') {
-    const { channel, chatType, chatId, text } = event.data;
-    return { scope: chatId ? sidOf(channel, chatType, chatId) : `wake:${event.seq}`, text: (text ?? '').trim() };
+    const { channel, chatType, chatId, person, text } = event.data;
+    // A group is a delivery address, not a speaker. Never infer continuity from a nickname.
+    const scope = chatId && person ? JSON.stringify([sidOf(channel, chatType, chatId), person]) : `wake:${event.seq}`;
+    return { scope, text: (text ?? '').trim() };
   }
   if (event.type === 'wake/manual' && event.data.via === undefined) {
     return { scope: `gui:${event.data.person ?? ''}`, text: (event.data.note ?? '').trim() };
@@ -1024,12 +1027,22 @@ export function collectMemoryQueryInputs(
   const followup = /^(?:那个|那件|那条|那份|上次|之前|刚才|这个|这件|这条|它|后来|然后呢|还有呢|继续|what about\b|and then\b|that\b|it\b)/iu;
   if (current.length !== 1 || newest.text.length > 80 || !followup.test(newest.text)) return inputs.reverse();
 
-  const since = Date.parse(newest.event.ts) - MEMORY_FOLLOWUP_MAX_AGE_MS;
+  const now = Date.parse(newest.event.ts);
+  if (!Number.isFinite(now)) return inputs;
+  const since = now - MEMORY_FOLLOWUP_MAX_AGE_MS;
+  const blocked = new Set<number>();
   const from = Math.max(1, newest.event.seq - RECENT_USER_INPUT_SCAN);
   for (let seq = Math.min(lastSeq, newest.event.seq - 1); seq >= from && inputs.length < 3; seq -= 1) {
     const event = readEvent(seq);
     if (!event) continue;
-    if (Date.parse(event.ts) < since) break;
+    // reset-context and command reset write internal summaries; normal compaction is model-visible.
+    if (event.type === 'compaction/summary' && event.visibility === 'internal') break;
+    if (event.type === 'input/claimed' && event.data.reason === 'conversation-blocked') {
+      for (const wake of event.data.wakeSeqs) blocked.add(wake);
+    }
+    const when = Date.parse(event.ts);
+    if (when < since) break;
+    if (!Number.isFinite(when) || when > now || blocked.has(event.seq) || !contextEventFilter(event)) continue;
     const previous = memoryQueryMessage(event);
     if (previous?.scope === anchor.scope && previous.text !== '') inputs.push({ seq, text: previous.text });
   }
@@ -1129,10 +1142,32 @@ export function recallRecommendation(
   entries: readonly MemoryIndexEntry[],
   inputs: readonly MemoryQueryInput[],
   dataDir: string,
-  /** **整段可见历史**（③ 的判据）：宿主一轮取一次递进来；缺省 = 退化成"最近几次输入" */
+  /** 宿主一轮取一次；空历史不能用本题自身填充。 */
   visibleText = '',
+  /** 与普通自动推荐共用同一份受众、时间、受益人校验；缺省保留旧离线调用行为。 */
+  options?: AutomaticMemoryOptions,
 ): MemoryRecommendation {
   const query = buildMemoryQuery(inputs, true);
+  if (options === undefined || options.audience !== 'owner' || options.today === undefined) {
+    return { items: [], counts: { pinned: 0, bm25: 0 }, total: entries.length, query, segment: '' };
+  }
+  let allowedEntries: readonly MemoryIndexEntry[] = entries;
+  let originalOfRef: Map<string, number> | null = null;
+  if (options !== undefined) {
+    const latest = [...inputs].sort((a, b) => a.seq - b.seq).at(-1)?.text.trim() ?? '';
+    const text = options.currentText ?? (latest === '' ? query.text : latest);
+    const analysis = questionFor(entries, text, options.today);
+    const eligibility = eligibilityFor(entries, analysis, {
+      today: options.today, localPreferences: options.localPreferences === true,
+      audience: options.audience,
+    });
+    const picked = [...eligibility.allowed].sort((a, b) => a - b);
+    allowedEntries = picked.map(index => entries[index]!);
+    originalOfRef = new Map(picked.map((originalIndex) => {
+      const entry = entries[originalIndex]!;
+      return [`${entry.path}:${entry.line}`, originalIndex + 1];
+    }));
+  }
   /**
    * **一份词典、两个视图**（第三轮）+ **反向索引**（第四轮）：
    *   · 指针层用**全词典**（凡被命名过就摆进目录）；
@@ -1145,18 +1180,19 @@ export function recallRecommendation(
   const refsByWord = new Map<string, readonly string[]>();
   for (const cand of dict.candidates) if (cand.refs !== undefined && cand.refs.length > 0) refsByWord.set(cand.word, cand.refs);
   const refsOf = (word: string): readonly string[] => refsByWord.get(word) ?? [];
-  const recentText = visibleText === '' ? inputs.map((input) => input.text).join('\n') : visibleText;
+  // The current question is not evidence that its answer is already visible.
+  const recentText = visibleText;
   // 指针用**原始命中词**（不过上下文滤网）：目录不该因为"刚说过"就不显示
   const rawHits = [...new Set(matchRecall(query.text, dict.matcher).map((h) => h.word))];
   const gate = gateRecall(query.text, bodyMatcher, recentText);
   // 预算：拿"今天这一轮会注入的那一段"当上限（相对量，不新增魔数）
-  const baseline = selectMemoryRecommendation(entries, inputs);
+  const baseline = selectMemoryRecommendation(allowedEntries, inputs);
   const maxTokens = estimateTokens(renderMemoryRecommendation(baseline));
   // **两级注入**（第三轮）：① 指针层永远在（30–40 token 量级）；② 正文层只在证据门命中时展开。
   const plan = planRecallTurn({
     query: query.text,
     gate,
-    entries,
+    entries: allowedEntries,
     rawHits,
     refsOf,
     bodyBudget: {
@@ -1166,8 +1202,15 @@ export function recallRecommendation(
       minIdfQuantile: RECALL_MIN_IDF_QUANTILE,
     },
   });
-  const injection = plan.body;
+  const fixItem = (item: RecallItem): RecallItem => {
+    if (originalOfRef === null) return item;
+    const originalIndex = originalOfRef.get(item.ref);
+    return originalIndex === undefined ? item : { ...item, index: originalIndex };
+  };
+  const injection = { ...plan.body, items: plan.body.items.map(fixItem) };
+  const pointer = { ...plan.pointer, items: plan.pointer.items.map(fixItem) };
   const items: MemoryRecommendationItem[] = injection.items.map((item) => ({
+    // `index` in RecallItem is the 1-based 全量索引编号（already remapped above）。
     index: item.index,
     ref: item.ref,
     path: item.path,
@@ -1180,7 +1223,7 @@ export function recallRecommendation(
   }));
   const pinnedCount = items.filter((item) => item.pinned).length;
   // 固定块里那一段 = 指针行（永远）+ 正文块（命中时才有）。空串 = 这一轮什么都没注入。
-  const pointerText = renderRecallPointer(plan.pointer.items);
+  const pointerText = renderRecallPointer(pointer.items);
   const bodyText = injection.items.length === 0 ? '' : renderRecallSegment(gate.hits, injection.items);
   const segment = [pointerText, bodyText].filter((part) => part !== '').join('\n');
   return {
@@ -1226,6 +1269,7 @@ export function memoryIndexPlan(
   recommend?: (input: {
     entries: readonly MemoryIndexEntry[];
     kept: readonly MemoryIndexEntry[];
+    incomplete: boolean;
   }) => MemoryRecommendation | null,
   /**
    * **索引之外还有什么**（兜底行用，2026-10-15 用户裁决②）：宿主一轮数一次递进来
@@ -1246,7 +1290,7 @@ export function memoryIndexPlan(
   const built = build(dataDir, { full: true });
   const entries = built.entries;
   const budgeted = applyIndexBudget(entries);
-  const recommendation = recommend?.({ entries, kept: budgeted.entries }) ?? null;
+  const recommendation = recommend?.({ entries, kept: budgeted.entries, incomplete: built.incomplete === true }) ?? null;
   // 兜底行要的那一格**挂上去**（不改挑法、不改条数）：`neighbors` 缺省时整格不出现，
   // 于是 `renderMemoryRecommendation` 走旧文案那一支（见 `recommendationTail`）。
   const withTail: MemoryRecommendation | null = recommendation === null
@@ -1974,6 +2018,8 @@ export class RealLoop {
    * （speak 的回投地址一旦指向上一轮的会话，就成了"把她上一条回复发到另一个聊天"的灾难）。
    */
   private wakeChannelData: WakeChannel['data'] | null = null;
+  /** 当前轮记忆受众（给 memory_read 工具复核权限）；默认外部，只有已确认主人轮才开放。 */
+  private turnMemoryAudience: 'owner' | 'external' = 'external';
 
   /**
    * 这一拍该进上下文的**MCP 常驻索引文本**（v46；空串 = 那一刻一个 server 都没有）。
@@ -2353,6 +2399,11 @@ export class RealLoop {
     return this.wakeChannelData;
   }
 
+  /** 当前轮是否允许 memory_read 回读私人记忆（外部受众一律拒绝）。 */
+  memoryAudienceForTools(): 'owner' | 'external' {
+    return this.turnMemoryAudience;
+  }
+
   /** 已知会话（会话簿）：`list_sessions` 与 `speak`/`report` 的 `to` 都读它 */
   sessions(): readonly KnownSession[] {
     const store = this.deps.externalConversations;
@@ -2402,6 +2453,7 @@ export class RealLoop {
          *（`unread`/`lastSeenAt`/`topic`/`label`），多带的这一格一个字节都不进回执。
          */
         readUpToSeq: entry.readUpToSeq,
+        ...(entry.readThroughSeq === undefined ? {} : { readThroughSeq: entry.readThroughSeq }),
       };
     });
   }
@@ -2882,7 +2934,7 @@ export class RealLoop {
     for (const item of queued) {
       const why = typeof item.reason === 'string' ? item.reason.trim() : '';
       if (item.kind === 'compact') {
-        const plan = await this.planSlashCompaction(item.handoff);
+        const plan = await this.planSlashCompaction(item.handoff, 'agent');
         if (plan !== null) {
           this.appendSync('compaction/summary', { ...plan, ...(why === '' ? {} : { reason: why }) }, 'model');
           this.deps.log.flush();
@@ -4194,7 +4246,11 @@ export class RealLoop {
    * 往来遮蔽掉"，区别只在**人按它的理由**：一个是"接下来要干长活，先把上下文收紧"，
    * 一个是"我要关机器了，把交接写下来"。收据文案按这个事实写（见 slash-commands.ts）。
    */
-  private async planSlashCompaction(handoff?: string): Promise<{ coveredUpToSeq: number; summary: string } | null> {
+  private async planSlashCompaction(handoff?: string, initiator: 'slash' | 'agent' = 'slash'): Promise<{
+    coveredUpToSeq: number; summary: string;
+    source: 'slash' | 'agent-compact' | 'custom';
+    handoffRuleVersion: number; resetCoveredUpToSeq: number;
+  } | null> {
     // 全量读日志。笔记的条目来自**全部**事件，所以这一次读是必要的——它与
     // `runMemoryMaintain` 的 `maxTurnInLog` 同一个量级，而且只在人真的按下指令时发生。
     // 自动压缩那条路用的是 turn 内的增量快照，因为它本来就每步同步一次；这里没有那个快照。
@@ -4223,13 +4279,18 @@ export class RealLoop {
 
     // 2026-12-15：/compact 可以带她自己写的交接内容；有内容时它就是摘要（不替她改写），
     // 留空才走原来的自动交接笔记。没有可遮蔽历史时仍不写空摘要。
+    const reset = resetCoveredThrough(events);
+    const masked = this.countMasked(events, reset, covered);
     const custom = (handoff ?? '').trim();
     if (custom !== '') {
-      if (this.countMasked(events, 0, covered) === 0) return null;
-      return { coveredUpToSeq: covered, summary: custom };
+      if (masked === 0) return null;
+      return {
+        coveredUpToSeq: covered, summary: custom,
+        source: 'custom', handoffRuleVersion: HANDOFF_RULE_VERSION, resetCoveredUpToSeq: reset,
+      };
     }
 
-    const note = renderHandoffNote(events, handoffOptionsOf({
+    const note = renderHandoffNote(handoffWindow(events, reset, covered), handoffOptionsOf({
       budgetTokens: this.deps.config.persona.handoffBudgetTokens,
       foldTokens: this.deps.config.persona.handoffFoldTokens,
     }));
@@ -4241,16 +4302,20 @@ export class RealLoop {
     // **④乙 的"摘要不许落空"这一支不在这里**：那一支管的是**遮蔽真的发生了**的时候
     // （有区间被折掉、模型会面对一个空档），见 `maybeCompact` 的机械替代文本。
     // 两者的分界是"这次到底遮没遮东西"（`countMasked > 0`），不是"happens to be 空文本"。
-    if (note.included === 0 && this.countMasked(events, 0, covered) === 0) return null;
+    if (note.included === 0 && masked === 0) return null;
 
     // 遮蔽确实发生了、而笔记一条都没装进去（预算为 0、或全被去重合并掉）：落**机械替代文本**。
     // 留白会被读成"那段时间什么都没发生"，然后她按这个印象编下去——reasonix 的
     // `mechanicalFoldDigest` 就是为这一条写的。
     const summary = note.included === 0 || note.text.trim() === ''
-      ? mechanicalSummaryText(this.countMasked(events, compactionCoveredUpToSeq(events, null, 0), covered))
+      ? mechanicalSummaryText(masked)
       : note.text;
 
-    return { coveredUpToSeq: covered, summary };
+    return {
+      coveredUpToSeq: covered, summary,
+      source: initiator === 'agent' ? 'agent-compact' : 'slash',
+      handoffRuleVersion: HANDOFF_RULE_VERSION, resetCoveredUpToSeq: reset,
+    };
   }
 
   /**
@@ -5182,6 +5247,7 @@ export class RealLoop {
     this.notifier.restore(events);
     this.sessionBook = sortSessions(sessions);
     this.channelBookSeq = throughSeq;
+    await this.migrateLegacyHandoffSummaries();
     const backfilled = this.backfillGroupMembers([...groupMembers.values()]);
     if (backfilled !== null) {
       backfilled.save();
@@ -5244,6 +5310,57 @@ export class RealLoop {
     // 所以它必须落在 `tickOnce` **认领输入之前**的那一段里——预热正好是那一段。
     this.announceRestart(events);
     this.write(`[启动] 循环预热 ${Math.round(performance.now() - started)} ms`);
+  }
+
+  /**
+   * 旧版交接摘要的启动时一次性升级（v3.1）：只在首次请求前运行；写替代摘要，不改原日志。
+   * 新摘要带 handoffRuleVersion，重启后不会再进入这一步；用户手写交接不被替换。
+   */
+  private async migrateLegacyHandoffSummaries(): Promise<void> {
+    const log = this.deps.log;
+    const throughSeq = log.latestSeq();
+    if (throughSeq <= 0) return;
+    const evidence: AppEvent[] = [];
+    for await (const event of log.readRange(1, {
+      throughSeq, types: new Set(['compaction/summary', 'compaction/decision', 'slash/handled']),
+    })) {
+      if (contextEventFilter(event)) evidence.push(event);
+    }
+    const plan = planLegacyHandoffRepair(evidence);
+    if (plan === null) return;
+    let action = plan.action;
+    let summary = '';
+    let detail = '';
+    if (action === 'rebuild') {
+      try {
+        const events: AppEvent[] = [];
+        for await (const event of log.readRange(Math.max(1, plan.reset + 1), { throughSeq })) {
+          if (contextEventFilter(event)) events.push(event);
+        }
+        summary = rebuildLegacyHandoff(events, plan.reset, plan.covered, handoffOptionsOf({
+          budgetTokens: this.deps.config.persona.handoffBudgetTokens,
+          foldTokens: this.deps.config.persona.handoffFoldTokens,
+        }));
+        detail = '已按重置边界重建';
+      } catch (error) {
+        action = 'quarantine';
+        detail = `重建失败（${error instanceof Error ? error.message : String(error)}），已暂停自动注入`;
+      }
+    } else {
+      detail = plan.kind === 'unknown'
+        ? '来源无法确认，已暂停自动注入并保留原文'
+        : '旧摘要在重置覆盖范围内，已暂停自动注入';
+    }
+    if (action === 'quarantine') summary = LEGACY_QUARANTINE_SUMMARY;
+    const replacement = this.appendSync('compaction/summary', {
+      coveredUpToSeq: plan.covered, summary,
+      source: action === 'rebuild' ? 'migration' : 'quarantine',
+      handoffRuleVersion: HANDOFF_RULE_VERSION,
+      resetCoveredUpToSeq: plan.reset,
+      supersedes: plan.supersedes.length === 1 ? plan.supersedes[0] : plan.supersedes,
+    }, 'model');
+    this.deps.log.flush();
+    this.write(`[交接] 旧版摘要 seq=${plan.target.seq}（重置点 ${plan.reset}）：${detail} → 替代记录 seq=${replacement.seq}`);
   }
 
   /**
@@ -5566,15 +5683,32 @@ export class RealLoop {
     // 只在开关打开时取（关着时一个字节都不该多读），一轮一次，下面注入与账目共用。
     const visibleHistory = recentInputs.length > 0 && memoryHostingEnabled(d.config)
       && d.config.persona.recallEnabled === true ? this.visibleHistoryText() : '';
+    // 已确认的主人在群里发言也按主人受众带记忆（更自然）；其他人/混批仍按最严信任级不发私人记忆。
+    const ownerAudience = trust === 'owner';
+    this.turnMemoryAudience = ownerAudience ? 'owner' : 'external';
+    const firstWake = wakeEvents.length === 1 ? wakeEvents[0] : undefined;
+    const localOwnerPreference = ownerAudience && (
+      (firstWake?.type === 'wake/manual' && firstWake.data.via === undefined
+        && !!firstWake.data.person && firstWake.data.person === d.config.persona.owner)
+      || firstWake?.type === 'wake/channel'
+    );
     const { text: indexText, recommendation } = heartbeatTurn || recentInputs.length === 0
       ? { text: '', recommendation: null }
       : memoryIndexPlan(
         d.config,
         d.dataDir,
         this.ensureMemoryIndexSafely,
-        ({ entries }) => (d.config.persona.recallEnabled === true
-          ? recallRecommendation(entries, recentInputs, d.dataDir, visibleHistory)
-          : selectAutomaticMemoryRecommendation(entries, recentInputs)),
+        ({ entries, incomplete }) => (d.config.persona.recallEnabled === true && ownerAudience
+          ? recallRecommendation(entries, recentInputs, d.dataDir, visibleHistory, {
+            today: localHourOf(d.now().toISOString(), d.timezone)?.day,
+            localPreferences: !incomplete && localOwnerPreference,
+            audience: 'owner',
+          })
+          : selectAutomaticMemoryRecommendation(entries, recentInputs, {
+            today: localHourOf(d.now().toISOString(), d.timezone)?.day,
+            localPreferences: !incomplete && localOwnerPreference,
+            audience: ownerAudience && d.config.persona.recallEnabled !== true ? 'owner' : 'external',
+          })),
       );
     // 查询指纹：**一次算好**（下面注入账那一格与用例都要它）。空查询（最近 5 次都是空消息）
     // 记空串——"没有查询"与"查询是空串"在这里同义，而空串比一个假哈希诚实。
@@ -5994,7 +6128,7 @@ export class RealLoop {
     const shortWakeSid = rawWakeChannel !== null && rawWakeChannel.chatId !== undefined
       ? registerSession(rawWakeChannel.channel, rawWakeChannel.chatType, rawWakeChannel.chatId) : undefined;
     const shortPerson = shortRefs !== null && this.wakeChannelData !== null
-      && this.wakeChannelData.channel === QQ_CHANNEL_NAME && this.wakeChannelData.person !== ''
+      && this.wakeChannelData.channel !== '' && this.wakeChannelData.person !== ''
       ? this.scopeMemberRef(shortRefs, this.wakeChannelData.channel, this.wakeChannelData.chatType,
         this.wakeChannelData.chatId, this.wakeChannelData.person, accountOf(this.wakeChannelData.channel))
       : undefined;
@@ -6842,57 +6976,58 @@ export class RealLoop {
   // 公开（不是 private）：这两个是**宿主接口**——main.ts 装配 catalog 时把它们递给
   // `read_channel`（工具层不读日志、不读别名表）。写成 private 就没法从 main 接线，
   // 而在 main 里另写一份"取最近 N 条"等于让同一件事有两份实现（v27/v30 记过同款坑）。
-  async readChannelMessages(sid: string, limit: number, before?: number): Promise<ChannelMessageView[]> {
+  async readChannelMessages(sid: string, limit: number, before?: number, after?: number): Promise<ChannelMessageView[]> {
     const latest = this.deps.log.latestSeq();
     const ceiling = before ?? latest + 1;
+    const viewOf = (event: AppEvent): ChannelMessageView | null => {
+      if (event.type !== 'wake/channel' && event.type !== 'channel/message') return null;
+      const d = event.data;
+      if (sidOf(d.channel, d.chatType, d.chatId) !== sid) return null;
+      return {
+        sid,
+        channel: d.channel,
+        chatType: d.chatType,
+        chatId: d.chatId,
+        person: d.person,
+        ...(d.nickname === undefined ? {} : { nickname: d.nickname }),
+        text: d.text,
+        messageId: d.messageId,
+        msgSeq: d.msgSeq,
+        seq: event.seq,
+        ts: event.ts,
+        ...(d.attachments === undefined ? {} : { attachments: d.attachments }),
+        ...(mentionedInMessage(d) ? { mentionsMe: true } : {}),
+        ...(this.flaggedNoteFor(d.messageId) === null ? {} : { flaggedNote: this.flaggedNoteFor(d.messageId)! }),
+      };
+    };
+    // 默认增量从上次读到的位置**往现在读**：只取 seq > after 的最早 limit 条。
+    // 不一次扫全历史：拿到够一屏的数量就停，后面的消息由下一次读取继续。
+    if (after !== undefined) {
+      const earliest: ChannelMessageView[] = [];
+      for await (const event of this.deps.log.readRange(Math.max(1, after + 1))) {
+        if (event.seq >= ceiling) break;
+        const view = viewOf(event);
+        if (view === null) continue;
+        earliest.push(view);
+        if (earliest.length >= limit) break;
+      }
+      this.prepareAimedContextImages(earliest);
+      return earliest;
+    }
     let hits: ChannelMessageView[] = [];
-    // 窗口化读取（2026-11-02）：以前用 `readAll()` 全量扫，28 万条 / 200+MB 时一次要十几秒，
-    // 而工具超时是 10s ⇒ 带 sid 的 `read_channel` **必然超时**（现场日志：status=timeout）。
-    // 现在从临近末尾（或 before）的一段开始，用 `readRange`（按分片 + 检查点定位）只读最近这段；
-    // 不够 limit 条就 ×2 扩，扩到 1 为止（深翻页 / 冷清会话才走全量）。
-    // 判据与全量扫逐字相同：只有"从哪开始读"不同，取到的内容必须一致。
+    // 翻历史（before）仍取游标之前最近 limit 条；窗口化扫描避免深历史一次读太久。
     let scanWindow = Math.max(2_000, limit * 500);
     for (;;) {
       hits = [];
       const from = Math.max(1, Math.min(ceiling, latest + 1) - scanWindow);
       for await (const event of this.deps.log.readRange(from)) {
         if (event.seq >= ceiling) break;
-        if (event.type !== 'wake/channel' && event.type !== 'channel/message') continue;
-        const d = event.data;
-        if (sidOf(d.channel, d.chatType, d.chatId) !== sid) continue;
-        const flagged = this.flaggedNoteFor(d.messageId);
-        hits.push({
-          sid,
-          channel: d.channel,
-          chatType: d.chatType,
-          chatId: d.chatId,
-          person: d.person,
-          // 平台昵称/群名片：**只用于显示**（认人用）；身份永远按 id 判（见 admin 的 ChannelMessageView）
-          ...(d.nickname === undefined ? {} : { nickname: d.nickname }),
-          text: d.text,
-          messageId: d.messageId,
-          msgSeq: d.msgSeq,
-          // 落库时分配的事件 seq：`read_channel` 判"这个会话有没有新东西"与翻页游标用的都是它
-          //（平台序号答不了这两个问题——官方单聊恒为 1，见 tools/admin.ts 的 ChannelMessageView.seq）
-          seq: event.seq,
-          ts: event.ts,
-          ...(d.attachments === undefined ? {} : { attachments: d.attachments }),
-          // "这条是不是在点她"：判据与唤醒那条路**同一个**（`group-at` 是平台 @、
-          // `mentionsMe` 是适配器/关键词判定如实填的），收进唯一的 `mentionedInMessage`。
-          // 为什么要在读的时候就算出来：`read_channel` 默认那一屏**只给提及**，
-          // 而工具层拿不到宿主的关键词表（判定是宿主的事，见 channel/inbox.ts）。
-          ...(mentionedInMessage(d) ? { mentionsMe: true } : {}),
-          // 判过的消息**回放时也要带预警**：那句话她可能正是在"翻旧账"这一刻才看到的，
-          // 而预警落在事件里、与她翻不翻无关——这正是把预警落成事件、而不是只在唤醒那一次
-          // 渲染里拼一句的理由（换个时刻看同一条消息，结论不该变）。
-          ...(flagged === null ? {} : { flaggedNote: flagged }),
-        });
+        const view = viewOf(event);
+        if (view !== null) hits.push(view);
       }
       if (hits.length >= limit || from === 1) break;
       scanWindow *= 2;
     }
-    // 取数窗口才是"这一屏的候选"（`slice(-limit)` 就是工具层拿到的那些），所以图片事实
-    // 也算在**窗口**上、名额也发在窗口上——不是算在整份日志上（那会为几十条历史白读文件）。
     const window = hits.slice(-limit);
     this.prepareAimedContextImages(window);
     return window;
@@ -7033,6 +7168,24 @@ export class RealLoop {
     }
   }
 
+  /** 按事件先后取 `after` 之后最早的一批（默认增量补读；只读到够数就停）。 */
+  private async channelEventsAfter<T>(
+    after: number,
+    ceiling: number,
+    map: (event: AppEvent) => T | null,
+    target: number,
+  ): Promise<T[]> {
+    const hits: T[] = [];
+    for await (const event of this.deps.log.readRange(Math.max(1, after + 1))) {
+      if (event.seq >= ceiling) break;
+      const value = map(event);
+      if (value === null) continue;
+      hits.push(value);
+      if (hits.length >= target) break;
+    }
+    return hits;
+  }
+
   /**
    * `read_channel` 的**第三个**读取口：这个会话里**发生过的事**（`channel/notice`）。
    *
@@ -7048,9 +7201,9 @@ export class RealLoop {
    * 拿不准就**不摆**：某个 notice 的 sid 算出来与本会话不同 ⇒ 它不是这个会话里的事，跳过。
    */
   // 公开理由同 `readChannelMessages`（宿主接口：main.ts 把它递给 read_channel）
-  async readChannelNotices(sid: string, limit: number, before?: number): Promise<ChannelNoticeView[]> {
+  async readChannelNotices(sid: string, limit: number, before?: number, after?: number): Promise<ChannelNoticeView[]> {
     const ceiling = before ?? this.deps.log.latestSeq() + 1;
-    const hits = await this.recentChannelEvents<ChannelNoticeView>(ceiling, (event) => {
+    const viewOf = (event: AppEvent): ChannelNoticeView | null => {
       if (event.type !== 'channel/notice') return null;
       const d = event.data;
       // 形状再判一次：畸形事件（手工改过日志、旧版本写下的）**不进这一屏**——
@@ -7058,7 +7211,9 @@ export class RealLoop {
       if (!isChannelNoticeData(d)) return null;
       if (sidOf(d.channel, d.chatType, d.chatId) !== sid) return null;
       return noticeViewOf(d, event.seq, event.ts);
-    }, limit);
+    };
+    if (after !== undefined) return await this.channelEventsAfter<ChannelNoticeView>(after, ceiling, viewOf, limit);
+    const hits = await this.recentChannelEvents<ChannelNoticeView>(ceiling, viewOf, limit);
     return hits.slice(-limit);
   }
 
@@ -7074,16 +7229,18 @@ export class RealLoop {
    * （`tools/mcp-entry.ts` 的 `onReceipt` → `channel/self-action.ts`）。
    */
   // 公开理由同 `readChannelMessages`（宿主接口：main.ts 把它递给 read_channel）
-  async readChannelActions(sid: string, limit: number, before?: number): Promise<ChannelSelfActionView[]> {
+  async readChannelActions(sid: string, limit: number, before?: number, after?: number): Promise<ChannelSelfActionView[]> {
     const ceiling = before ?? this.deps.log.latestSeq() + 1;
-    const hits = await this.recentChannelEvents<ChannelSelfActionView>(ceiling, (event) => {
+    const viewOf = (event: AppEvent): ChannelSelfActionView | null => {
       if (event.type !== 'channel/self-action') return null;
       const d = event.data;
       // 畸形事件（手工改过日志、旧版本写下的）不进这一屏：渲染不出来的一行只是噪音
       if (!isChannelSelfActionData(d)) return null;
       if (normalizeSid(d.sid) !== sid) return null;
       return { ...d, seq: event.seq, ts: event.ts };
-    }, limit);
+    };
+    if (after !== undefined) return await this.channelEventsAfter<ChannelSelfActionView>(after, ceiling, viewOf, limit);
+    const hits = await this.recentChannelEvents<ChannelSelfActionView>(ceiling, viewOf, limit);
     return hits.slice(-limit);
   }
 
@@ -7243,8 +7400,14 @@ export class RealLoop {
     const baseLabel = base.sessionLabel === undefined ? undefined
       : (base.sessionLabel === data.chatId ? sid : base.sessionLabel);
     const labelField = baseLabel === undefined ? {} : { sessionLabel: baseLabel };
-    if (data.channel !== QQ_CHANNEL_NAME) return { ...base, ...labelField, sid };
     const messageRef = refs.registerMessage({ ...scope, raw: data.messageId });
+    const quotedRawId = (text: string | undefined): string | undefined => {
+      const hit = /^\[引用 #([^\]\s]+)\]\s*/u.exec(text ?? '');
+      return hit?.[1];
+    };
+    const currentQuotedRaw = quotedRawId(data.text);
+    const quotedRef = currentQuotedRaw === undefined ? undefined
+      : refs.registerMessage({ ...scope, raw: currentQuotedRaw });
     const personRef = data.person === '' ? undefined : refs.registerMember({ ...scope, raw: data.person });
     const attachmentRefs = (data.attachments ?? []).map((attachment, index) => refs.registerAttachment({
       ...scope, messageId: data.messageId, index,
@@ -7279,6 +7442,9 @@ export class RealLoop {
             || other.data.chatId !== data.chatId || other.data.person !== data.person) continue;
           const messageRef = other.data.messageId === '' ? undefined
             : refs.registerMessage({ ...scope, raw: other.data.messageId });
+          const otherQuotedRaw = quotedRawId(other.data.text);
+          const otherQuotedRef = otherQuotedRaw === undefined ? undefined
+            : refs.registerMessage({ ...scope, raw: otherQuotedRaw });
           const personRef = other.data.person === '' ? undefined
             : refs.registerMember({ ...scope, raw: other.data.person });
           const otherAttachments = (other.data.attachments ?? []).map((attachment, index) => refs.registerAttachment({
@@ -7291,6 +7457,7 @@ export class RealLoop {
           batchRefs[String(wakeSeq)] = {
             ...(personRef === undefined ? {} : { personRef }),
             ...(messageRef === undefined ? {} : { messageRef }),
+            ...(otherQuotedRef === undefined ? {} : { quotedRef: otherQuotedRef }),
             ...(otherAttachments.length === 0 ? {} : { attachmentRefs: otherAttachments }),
           };
       }
@@ -7299,6 +7466,7 @@ export class RealLoop {
       ...base, sid, ...labelField,
       ...(personRef === undefined ? {} : { personRef }),
       ...(messageRef === '' ? {} : { messageRef }),
+      ...(quotedRef === undefined ? {} : { quotedRef }),
       ...(attachmentRefs.length === 0 ? {} : { attachmentRefs }),
       ...(Object.keys(batchRefs).length === 0 ? {} : { batchRefs }),
     };

@@ -137,7 +137,7 @@ async function makeRig(
       },
     },
     // 读取口接真 RealLoop：凭据读不读得回来，只有那条路答得了
-    channelReader: async (sid, limit, before) => await real.readChannelMessages(sid, limit, before),
+    channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     timezone: TZ,
   });

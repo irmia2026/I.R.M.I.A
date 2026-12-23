@@ -36,9 +36,9 @@
  */
 
 /** BM25 的 `k1`（词频饱和）：照报告口径，别按感觉调 */
-const BM25_K1 = 1.2;
+export const BM25_K1 = 1.2;
 /** BM25 的 `b`（长度归一）：照报告口径 */
-const BM25_B = 0.75;
+export const BM25_B = 0.75;
 
 /**
  * 切词用的"游程"正则，逐字照搬报告的 `tokenizeA`。

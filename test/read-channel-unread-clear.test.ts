@@ -160,7 +160,7 @@ async function makeRig(t: TestContext): Promise<Rig> {
   const toolkit = (): ReturnType<typeof createAdminTools> => createAdminTools({
     timers: new TimerStore(null),
     emit,
-    channelReader: async (sid, limit, before) => await real.readChannelMessages(sid, limit, before),
+    channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     channelSessions: () => real.sessionRows(),
     mentionMessage: () => null,
@@ -203,115 +203,75 @@ async function makeRig(t: TestContext): Promise<Rig> {
 test('ⓐ 5 条未读 → 默认读一次 → 未读 0 → 又来 2 条 → 未读 2', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 5; no += 1) rig.write(no, no);
-  assert.equal(await rig.unread(), 5, '五条攒在那儿（界面那一栏该显示 5）');
-
+  assert.equal(await rig.unread(), 5);
   const out = await rig.read({ sid: SID, limit: 20 });
   assert.equal(out.isError, undefined, out.content);
-  assert.equal(await rig.unread(), 0, '读过了 ⇒ 未读必须清零（用户要的"退出机制"）');
-  assert.deepEqual(rig.readEvents().at(-1), { sid: SID, upToSeq: 5 }, '已读位推到第 5 句（那一屏的最后一条）');
-
-  // 清零是"到此刻为止"的事实，不是"从此不再计数"：新消息照常重新攒
+  assert.equal(await rig.unread(), 0);
+  assert.deepEqual(rig.readEvents().at(-1), { sid: SID, upToSeq: 5, upToEventSeq: 8 });
   rig.write(6, 6);
   rig.write(7, 6);
-  assert.equal(await rig.unread(), 2, '又来 2 条 ⇒ 未读 2');
+  assert.equal(await rig.unread(), 2);
   const again = await rig.read({ sid: SID, limit: 20 });
-  assert.equal(again.isError, undefined, again.content);
-  assert.equal(await rig.unread(), 0, '再读一次又清零');
+  assert.ok(again.content.includes('第 6 句') && again.content.includes('第 7 句'), again.content);
+  assert.equal(await rig.unread(), 0);
   assert.equal(await rig.readUpToSeq(), 7);
 });
 
-// ─────────────────── ⓑ 只翻旧话：未读一动不动（既有设计） ───────────────────
-
-test('ⓑ 5 条未读 → `before` 翻到更早 → 未读保持不变（既有设计，别改坏）', async (t) => {
+test('ⓑ 翻旧话不动已读、不改未读；回执明说「不改已读」', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 10; no += 1) rig.write(no, no);
-  await rig.read({ sid: SID, limit: 5 });      // 先立水位（读到第 10 句）
-  assert.equal(await rig.unread(), 0);
-
+  await rig.read({ sid: SID, limit: 5 });
   for (let no = 11; no <= 15; no += 1) rig.write(no, no);
-  assert.equal(await rig.unread(), 5, '新来 5 条');
+  assert.equal(await rig.unread(), 5);
   const writesBefore = rig.readEvents().length;
-
-  // 游标指在第 8 句：这一页是第 1..7 句——纯往回翻旧话
   const paged = await rig.read({ sid: SID, before: rig.seqOf(8), limit: 20 });
-  assert.equal(paged.isError, undefined, paged.content);
-  assert.equal(paged.content.includes('第 8 句'), false, '游标本身那条不重复出现（严格小于）');
-  assert.equal(paged.content.includes('第 7 句'), true, `翻页照旧给游标之前那一段：\n${paged.content}`);
-  assert.match(paged.content, /\*\*翻页不改已读\*\*/u, '没到最新的翻页要把这条口径写在回执里');
-  assert.equal(await rig.unread(), 5, '**翻旧话一个字节都不许动未读**（既有设计）');
-  assert.equal(rig.readEvents().length, writesBefore, '翻旧话一笔已读都不写');
+  assert.ok(paged.content.includes('第 7 句'), paged.content);
+  assert.equal(paged.content.includes('第 8 句'), false);
+  assert.match(paged.content, /不改已读/u);
+  assert.equal(await rig.unread(), 5);
+  assert.equal(rig.readEvents().length, writesBefore);
 });
 
-// ─────────────────── ⓒ 没有新消息时读一次 → 未读 0（新口径） ───────────────────
-
-test('ⓒ 没有新消息时读一次 → 未读 0（"她确认过没有新东西"本身就是已读）', async (t) => {
+test('ⓒ 没有新消息只回一句；反复确认不多写已读', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 3; no += 1) rig.write(no, no);
-  await rig.read({ sid: SID, limit: 5 });      // 读到第 3 句
-  assert.equal(await rig.unread(), 0);
-
-  // ①② 造出**真实的那种错位**：又来了 2 条（未读该是 2），而她下一次读的那一屏被
-  // **她自己连着说的 6 行**占满了（`incrementalWindow` 的例外：她刚发出去的凭据必须摆出来，
-  // 例外**占名额**）⇒ 那一屏里一条外部消息都没有 ⇒ 已读位推不动（这是对的：那 2 条确实没给她看）。
-  // 于是界面上的未读停在 2，而她下一次读得到的是「没有新消息」——用户看到的正是这个形状。
-  rig.write(4, 4);
-  rig.write(5, 4);
-  for (let i = 0; i < 6; i += 1) rig.speak(`我说第 ${i} 段`, `call_${i}`, 10);
-  assert.equal(await rig.unread(), 2, '那 2 条确实没给她看过 ⇒ 未读 2');
-
-  const windowed = await rig.read({ sid: SID, limit: 5 });
-  assert.equal(windowed.isError, undefined, windowed.content);
-  assert.equal(await rig.unread(), 2, '这一屏一条外部消息都没有 ⇒ 未读照旧（不许凭空清零）');
-
-  // ② 再读一次：这一次**确实没有新的**（水位已经越过那 2 条）——
-  // 新口径：这句"没有新消息"就是一次确认，已读位必须推到"此刻最新"（第 5 句）⇒ 未读 0
-  const quiet = await rig.read({ sid: SID, limit: 20 });
-  assert.equal(quiet.content, '你已读过此会话，截至现在没有新消息');
-  assert.equal(await rig.unread(), 0, '确认过没有新东西 ⇒ 未读清零（2026-10-24 的新口径）');
-  assert.deepEqual(rig.readEvents().at(-1), { sid: SID, upToSeq: 5 },
-    '已读位推到"这一屏取数窗口里最新那条"（第 5 句），不是凭空乱推');
-
-  // ③ 幂等：同一批再读一次，**不写第二笔**（事实不是草稿纸）
+  await rig.read({ sid: SID, limit: 5 });
   const before = rig.readEvents().length;
+  const quiet = await rig.read({ sid: SID, limit: 20 });
+  assert.equal(quiet.content, `${SID}：没有新消息。`);
+  assert.equal(await rig.unread(), 0);
   await rig.read({ sid: SID, limit: 20 });
   assert.equal(rig.readEvents().length, before, '同一个位置不写第二笔');
 });
 
-test('ⓒ′ 跨重启：那 2 条未读在重启后照样能被她读一次清掉（水位从日志读回来）', async (t) => {
+test('ⓒ′ 跨重启：新来的消息重启后照样读得到并把未读清零', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 3; no += 1) rig.write(no, no);
   await rig.read({ sid: SID, limit: 5 });
   rig.write(4, 4);
   rig.write(5, 4);
-  for (let i = 0; i < 6; i += 1) rig.speak(`我说第 ${i} 段`, `call_${i}`, 10);
-  await rig.read({ sid: SID, limit: 5 });     // 屏被她的行占满 ⇒ 未读仍 2
   assert.equal(await rig.unread(), 2);
-
-  // 换一个工具实例（内存态全空）：水位只能从**日志里那条 channel/read** 读回来。
-  // 重启后那一屏会把这 2 条摆出来（"上次看过之后的新消息"），于是走的是默认那一支——
-  // 无论走哪一支，结论必须一样：**读一次之后未读=0**。
   const after = await rig.read({ sid: SID, limit: 20 }, { fresh: true });
   assert.equal(after.isError, undefined, after.content);
-  assert.equal(await rig.unread(), 0, '重启后读一次同样要清零');
+  assert.ok(after.content.includes('第 4 句') && after.content.includes('第 5 句'), after.content);
+  assert.equal(await rig.unread(), 0);
   assert.equal(await rig.readUpToSeq(), 5);
-  assert.equal(after.content.includes('第 5 句'), true, `那 2 条要真的摆到她眼前：\n${after.content}`);
 });
 
-// ─────────────────── ⓓ 翻页翻到了最新 → 未读 0 ───────────────────
-
-test('ⓓ 翻页翻到最新（游标在最新之后）→ 未读 0，且回执如实说动过已读位', async (t) => {
+test('ⓓ 翻到最新仍不改已读；只有默认增量读才清零', async (t) => {
   const rig = await makeRig(t);
   for (let no = 1; no <= 10; no += 1) rig.write(no, no);
-  await rig.read({ sid: SID, limit: 5 });     // 水位到第 10 句
+  await rig.read({ sid: SID, limit: 5 });
   for (let no = 11; no <= 15; no += 1) rig.write(no, no);
   assert.equal(await rig.unread(), 5);
-
-  // 游标指在**最新之后**（她抄了一个过期的/更大的游标）：这一页里摆着的就是最新那几条
+  const before = rig.readEvents().length;
   const page = await rig.read({ sid: SID, before: rig.seqOf(15) + 1, limit: 20 });
-  assert.equal(page.isError, undefined, page.content);
-  assert.equal(page.content.includes('第 15 句'), true, `这一页要真的把最新那条摆出来：\n${page.content}`);
-  assert.match(page.content, /这一页到最新了，已读位已推到 seq=15/u,
-    `动过已读位就要如实说（不许一边推一边说"不改已读"）：\n${page.content}`);
-  assert.equal(await rig.unread(), 0, '翻到最新 = 读过了 ⇒ 未读清零');
-  assert.deepEqual(rig.readEvents().at(-1), { sid: SID, upToSeq: 15 });
+  assert.ok(page.content.includes('第 15 句'), page.content);
+  assert.match(page.content, /不改已读/u);
+  assert.equal(rig.readEvents().length, before, '翻历史/翻到最新都不写已读');
+  assert.equal(await rig.unread(), 5);
+  const fresh = await rig.read({ sid: SID, limit: 20 });
+  assert.ok(fresh.content.includes('第 11 句') && fresh.content.includes('第 15 句'), fresh.content);
+  assert.equal(await rig.unread(), 0);
+  assert.deepEqual(rig.readEvents().at(-1), { sid: SID, upToSeq: 15, upToEventSeq: 19 });
 });

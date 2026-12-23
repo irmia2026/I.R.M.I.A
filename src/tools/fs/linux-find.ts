@@ -2,6 +2,7 @@ import { lstat, opendir } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
+import { isInside } from '../boundary.ts';
 import { globToRegExp } from './text-codec.ts';
 
 export const LINUX_FIND_SORT_KEYS = ['name', 'path', 'size', 'ext', 'date_created', 'date_modified', 'date_accessed'] as const;
@@ -25,6 +26,8 @@ export interface LinuxFindOptions {
   descending?: boolean;
   maxResults: number;
   detail: boolean;
+  /** 不遍历、不匹配、不计数这些根内的条目（外部受众的私人记忆域） */
+  excludedRoots?: readonly string[] | undefined;
 }
 
 interface Hit {
@@ -83,15 +86,20 @@ async function scan(options: LinuxFindOptions): Promise<ScanResult> {
   let visited = 0;
   let partial = false;
   let stopped = false;
+  const excludedRoots = options.excludedRoots ?? [];
+  const isExcluded = (candidate: string): boolean =>
+    excludedRoots.some((root) => isInside(root, candidate));
 
   async function visit(dir: string, depth: number): Promise<void> {
     if (depth > MAX_DEPTH) { partial = true; return; }
+    if (isExcluded(dir)) return;
     try {
       const entries = await opendir(dir);
       for await (const entry of entries) {
         if (visited >= MAX_ENTRIES || Date.now() >= until) { partial = stopped = true; return; }
-        visited++;
         const path = join(dir, entry.name);
+        if (isExcluded(path)) continue;
+        visited++;
         if (VIRTUAL_ROOTS.has(path)) continue;
         const folder = entry.isDirectory();
         const file = entry.isFile();

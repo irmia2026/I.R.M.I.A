@@ -146,7 +146,7 @@ async function makeRig(
         return outcome;
       },
     },
-    channelReader: async (sid, limit, before) => await real.readChannelMessages(sid, limit, before),
+    channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     timezone: TZ,
   });
@@ -212,10 +212,9 @@ test('OneBot：回投回来的 id 落进 speak/sent，`（我）`那一行行尾
   // 别人的那一行也带（同一屏、同一形态）
   assert.match(view.content, /你刚才说什么·m1739441710/u,
     `别人的行照旧带 id（\`·m\` 与正文紧贴）：\n${view.content}`);
-  // 说明那一句整屏一次，且把"你自己发的也在内"说清
-  assert.equal(view.content.split('平台消息 id').length - 1, 1, '那句说明整屏只出现一次');
-  assert.ok(view.content.includes('和你自己发的都在内'),
-    `说明要涵盖她自己的行（否则她会以为那一格只对别人的话有意义）：\n${view.content}`);
+  // 固定图例已搬进 SELF_BRIEF；回执不再逐屏重印 id 说明。
+  assert.equal(view.content.includes('平台消息 id'), false, view.content);
+  assert.equal(view.content.includes('和你自己发的都在内'), false);
 });
 
 // ──────────────────────────────── ② 反向：给不出 id 时照旧 ────────────────────────────────

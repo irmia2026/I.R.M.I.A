@@ -724,7 +724,7 @@ async function makeMediaIdRig(
     timers: new TimerStore(null),
     emit: emit as never,
     mediaPoster: createWorkspaceMediaPoster({ dataDir: dir, channels }),
-    channelReader: async (sid, limit, before) => await real.readChannelMessages(sid, limit, before),
+    channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     timezone: RIG_TZ,
   });

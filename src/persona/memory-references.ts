@@ -8,6 +8,8 @@ export interface MemoryReference {
   line: number;
   endLine: number;
   lineHash: string;
+  /** 完整条目（含子行）的内容指纹；结构化线索绑定到这一版。 */
+  entryHash: string;
   fileHash: string;
   archived: boolean;
 }
@@ -18,7 +20,9 @@ type View = { entries: readonly MemoryReference[]; turns: Map<number, readonly M
 const views = new Map<string, View>();
 const MAX_ROOTS = 4;
 const MAX_TURNS = 2;
-export const MAX_MEMORY_INDEX_ENTRIES = 5000;
+// 显式查询/推荐共用的有界索引。由 5000 提到 20000：保留原前 5000 条的编号不变，
+// 同时让 5001+ 条单文件不再必然漏掉末条；超过上限仍由 incomplete 如实报告。
+export const MAX_MEMORY_INDEX_ENTRIES = 20_000;
 
 function rootKey(root: string): string {
   const key = resolve(root);
@@ -40,7 +44,8 @@ export function attachMemoryReference(entry: MemoryIndexEntry, doc: MemoryDocume
   }
   details.set(entry, {
     id: memoryHash(`${entry.path}\0${text}`).slice(0, 20), path: entry.path,
-    line: entry.line, endLine, lineHash: memoryHash(doc.lines[entry.line - 1] ?? ''), fileHash: doc.hash, absolute: doc.path,
+    line: entry.line, endLine, lineHash: memoryHash(doc.lines[entry.line - 1] ?? ''),
+    entryHash: memoryHash(text), fileHash: doc.hash, absolute: doc.path,
     root: resolve(doc.path, ...Array(entry.path.split('/').length - 1).fill('..')),
     archived,
   });
@@ -96,7 +101,13 @@ export function rememberMemoryView(root: string, entries: readonly MemoryIndexEn
 
 export function memoryView(root: string, turn?: number): readonly MemoryReference[] | null {
   const view = views.get(rootKey(root));
-  return view ? (turn === undefined ? view.entries : view.turns.get(turn) ?? view.entries) : null;
+  if (!view) return null;
+  if (turn === undefined) return view.entries;
+  const pinned = view.turns.get(turn);
+  if (pinned !== undefined) return pinned;
+  // 已有轮次快照时，缺失/被淘汰的轮次不能回退到最新视图冒充旧编号。
+  // 仅兼容离线/旧装配：从未记录过任何轮次时，整份构建就是当前视图。
+  return view.turns.size === 0 ? view.entries : null;
 }
 
 export function pinMemoryTurn(root: string, turn: number, references: readonly MemoryReference[]): void {

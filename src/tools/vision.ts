@@ -32,8 +32,8 @@ import type { Dirent } from 'node:fs';
 
 import { PATH_HINT } from './boundary.ts';
 import { expandAliases, resolveInsideRoot } from './fs/path-guard.ts';
-import { pathAliasesFor } from './fs/env.ts';
-import { FS_ERROR_CODES } from './fs/types.ts';
+import { createEnv, isExternalAudience, isPrivateMemoryPath, memoryAudiencePathDenial, memoryPrivacyScope, pathAliasesFor } from './fs/env.ts';
+import { FS_ERROR_CODES, type MemoryAudience } from './fs/types.ts';
 // 进上下文的图片型别白名单：**只有一处**（`log/types.ts`）。inline 这条路的准入判据与渲染层
 // 挑图用的是同一个函数——两处各抄一份名单，必然漂成"回执说进了、请求体里没有"（2026-10-11 修）
 import { CONTEXT_IMAGE_MEDIA_TYPES, contextImageMimeAllowed } from '../log/types.ts';
@@ -220,6 +220,8 @@ export interface VisionToolsOptions {
   dsClient: VisionModelClient;
   /** data 目录；缓存落 `<dataDir>/vision-cache/` */
   dataDir: string;
+  /** 当前轮受众；外部受众不能读私人记忆域里的图片，目录递归也排除这些根。 */
+  memoryAudience?: () => MemoryAudience;
   model?: string;
   maxImageBytes?: number;
   maxPaths?: number;
@@ -507,7 +509,13 @@ async function writeCacheEntries(cacheDir: string, sha256: string, entries: Visi
 }
 
 /** 递归收集图片；顺序按名字排序，保证同一目录两次调用落到同一序列（可复盘） */
-async function collectImages(dir: string, out: string[], skipped: string[], depth = 0): Promise<void> {
+async function collectImages(
+  dir: string,
+  out: string[],
+  skipped: string[],
+  depth = 0,
+  exclude?: (candidate: string) => boolean,
+): Promise<void> {
   if (depth > MAX_DIR_DEPTH || out.length >= MAX_SCAN_ENTRIES) return;
   let entries: Dirent[];
   try {
@@ -519,8 +527,9 @@ async function collectImages(dir: string, out: string[], skipped: string[], dept
   for (const entry of entries) {
     if (out.length >= MAX_SCAN_ENTRIES) return;
     const full = join(dir, entry.name);
+    if (exclude?.(full) === true) continue;
     if (entry.isDirectory()) {
-      await collectImages(full, out, skipped, depth + 1);
+      await collectImages(full, out, skipped, depth + 1, exclude);
       continue;
     }
     if (!entry.isFile()) continue;
@@ -555,6 +564,10 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
   const clock = options.clock ?? (() => new Date());
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_VISION_REQUEST_TIMEOUT_MS;
   const cacheDir = join(options.dataDir, VISION_CACHE_DIR_NAME);
+  const privacyEnv = createEnv({
+    dataDir: options.dataDir,
+    ...(options.memoryAudience === undefined ? {} : { memoryAudience: options.memoryAudience }),
+  });
 
   /**
    * 路径解析：先探类型（文件/目录），再过白名单；越界优先于不存在报告，
@@ -569,12 +582,18 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
       if (!resolved.ok) {
         return { ok: false, result: errorResult(resolved.reason, FS_ERROR_CODES.NOT_FOUND) };
       }
+      const denied = await memoryAudiencePathDenial(privacyEnv, ctx, resolved.path, 'vision_read');
+      if (denied.blocked) return { ok: false, result: errorResult(`路径被拒绝：${denied.reason}`, FS_ERROR_CODES.PATH_DENIED) };
       return { ok: true, path: resolved.path, isDirectory: false };
     }
     // v64：先过**与 fs 族同一张别名表**（`MEMORIES/`、`diary/` 落记忆目录）——用户 2026-10-13
     // 的裁决要求"具名根在所有工具里语义一致"，所以这件不再是"只按仓库根 join"。
     const aliased = expandAliases(raw, pathAliasesFor(ctx, options.dataDir), ctx.workspaceRoot);
     const probe = isAbsolute(aliased) ? aliased : join(ctx.workspaceRoot, aliased);
+    const denied = await memoryAudiencePathDenial(privacyEnv, ctx, probe, 'vision_read');
+    if (denied.blocked) {
+      return { ok: false, result: errorResult(`路径被拒绝：${denied.reason}`, FS_ERROR_CODES.PATH_DENIED) };
+    }
     let kind: 'file' | 'directory' | 'missing' = 'missing';
     try {
       kind = (await stat(probe)).isDirectory() ? 'directory' : 'file';
@@ -663,7 +682,9 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
           const target = await resolveTarget(ctx, raw);
           if (!target.ok) return target.result;
           if (target.isDirectory) {
-            await collectImages(target.path, files, skipped);
+            const privacyScope = isExternalAudience(privacyEnv) ? await memoryPrivacyScope(privacyEnv, ctx) : null;
+            await collectImages(target.path, files, skipped, 0,
+              privacyScope === null ? undefined : (candidate) => isPrivateMemoryPath(privacyScope, candidate));
             continue;
           }
           if (imageMimeOf(target.path) === null) {

@@ -81,9 +81,9 @@ import { defaultVisibility, type ContextImageChosen } from '../log/types.ts';
 // 「这一轮为什么没开口」的判定与摘录只此一处（纯函数，读侧 CLI 共用同一份）
 import { idleReasonFromText } from '../log/idle-reason.ts';
 import {
-  DEFAULT_HANDOFF_BUDGET_TOKENS, DEFAULT_HANDOFF_FOLD_TOKENS, HANDOFF_EVENT_TYPES,
+  DEFAULT_HANDOFF_BUDGET_TOKENS, DEFAULT_HANDOFF_FOLD_TOKENS, HANDOFF_EVENT_TYPES, HANDOFF_RULE_VERSION,
   estimateHistoryTokens, estimateMaskedTokens, mechanicalSummaryText,
-  renderHandoffNote, type HandoffOptions,
+  handoffWindow, renderHandoffNote, resetCoveredThrough, type HandoffOptions,
 } from '../persona/handoff-note.ts';
 import { applyOne, wakeSourceOf } from '../state/fold.ts';
 import { allEventsOf, readEventTypes } from '../state/event-snapshot.ts';
@@ -95,7 +95,6 @@ import type {
   ExecutionContext, IsolationConfig, ToolCallRequest, ToolExecutionResult, ToolPlanGate,
 } from '../tools/executor.js';
 import { executeToolCalls } from '../tools/executor.ts';
-import { notedWarningsOf } from '../channel/injection.ts';
 import type { WarnExemptJudge } from '../channel/warn-exempt.ts';
 import { ASK_HUMAN_BLOCKED_BY, hasPendingPlanAsk, pendingAgentAsks } from './plan-mode.ts';
 import type { ListForModelOptions, ToolDefinition, ToolModelSpec } from '../tools/registry.js';
@@ -1271,10 +1270,7 @@ export function deriveRequest(input: RequestDerivation): RenderedRequest {
       turn: ask.turn,
       expiredAt: ask.expiredAt,
     })),
-    // 最近 24 小时被示过警的人（此刻层 `预警：` 那段历史）：同样在这里从事件算——渲染层不扫日志，
-    // 而"框架提醒过她几次"是跨多轮的事实，只有拿得到事件的人算得出来。replay 走同一个函数，
-    // 所以重建出来的这一段与当时逐字节一致（与 `machine`/`usage` 那种瞬时值不同）。
-    injection: notedWarningsOf(input.events, Date.parse(input.now)),
+    // 防注入提醒只在原消息框外出现一次；不再在每次请求尾部重发 24h 汇总。
     // 群里"有人提到了你"那一轮：本轮输入换成**框架通知**（正文她自己 read_channel 取）。
     // 算在函数开头那一处，**任务卡的标题也从它取**（v35 收敛：判据只留一份，别在这里再换一次）。
     mentionNotice,
@@ -2229,21 +2225,27 @@ export class TurnRunner {
     const covered = decision.coveredUpToSeq ?? 0;
     // `deps.compaction` 在这里必非空：结论能走到 `wrote`，只可能是 `compactionDecision` 里
     // `cfg !== null` 那一支——类型系统看不出这层关系（它只看见一个属性），所以这里断言。
+    // 先读快照里的重置点：HANDOFF_EVENT_TYPES 补取的旧正文里没有摘要事件。
+    const reset = resetCoveredThrough(this.events);
+    const omitted = Math.min(this.eventsOmittedThroughSeq, covered);
     let handoffEvents: readonly AppEvent[] = this.events;
     const filter = this.deps.eventFilter;
-    if (this.eventsOmittedThroughSeq > 0 && filter !== undefined) {
-      const old = await readEventTypes(this.log, HANDOFF_EVENT_TYPES, this.eventsOmittedThroughSeq);
+    if (omitted > reset && filter !== undefined) {
+      const old = await readEventTypes(this.log, HANDOFF_EVENT_TYPES, omitted, reset + 1);
       handoffEvents = [
         ...old.filter(filter),
-        ...this.events.filter((event) => event.seq > this.eventsOmittedThroughSeq),
+        ...this.events.filter((event) => event.seq > omitted),
       ];
     }
-    const note = renderHandoffNote(handoffEvents, handoffOptionsOf(this.deps.compaction!));
+    const note = renderHandoffNote(handoffWindow(handoffEvents, reset, covered), handoffOptionsOf(this.deps.compaction!));
     const summary = note.text.trim() === ''
       ? mechanicalSummaryText(countMaskedEvents(this.events, priorCovered, covered))
       : note.text;
 
-    this.write('compaction/summary', { coveredUpToSeq: covered, summary }, { sync: true });
+    this.write('compaction/summary', {
+      coveredUpToSeq: covered, summary,
+      source: 'auto', handoffRuleVersion: HANDOFF_RULE_VERSION, resetCoveredUpToSeq: reset,
+    }, { sync: true });
     this.log.flush();
     if (this.deps.useCompactedEventHistory === true && this.deps.eventFilter !== undefined) {
       // 即使没有下一轮，也释放进程视图中这次刚遮蔽的正文。

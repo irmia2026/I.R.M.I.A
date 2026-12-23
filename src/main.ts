@@ -178,7 +178,7 @@ import {
  * （**具体是第几个内测版、版号是什么，以这一行的字面量为准**——别把版号抄进注释：
  * 出包脚本只改版号那一行、不改注释，抄一处就留一处对不上）。
  */
-export const AGENT_VERSION = '0.1.0-beta.34';
+export const AGENT_VERSION = '0.1.0-beta.35';
 /** 事件形状版本（docs/schema.md） */
 export const SCHEMA_VERSION = '1';
 export const DEFAULT_DATA_DIR_NAME = 'data';
@@ -2300,7 +2300,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   outboundRef.media = mediaPoster;
 
   let toolRegistry: ToolRegistry | undefined;
-  const browserExtension = new BrowserExtension(dataDir, config.tools.browser ?? DEFAULT_BROWSER_CONFIG, protectedPaths);
+  const browserExtension = new BrowserExtension(dataDir, config.tools.browser ?? DEFAULT_BROWSER_CONFIG, protectedPaths,
+    () => realLoopRef.current?.memoryAudienceForTools() ?? 'external');
   // destructive 工具的开关（三态）归一到布尔：true 或非空名单都表示「开着」——
   // 名单模式的逐件过滤由注册表的 includeDestructive 负责，装配层只需知道要不要把它们造出来。
   const destructiveTools = config.tools.destructiveEnabled === true
@@ -2955,8 +2956,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // read_channel 的两个注入点（v32）：消息要现读日志、名字要现读她的别名表与联系人表，
       // 两样都在循环层手里（它持有 EventLog 与会话簿）。catalog 先于 RealLoop 就位，
       // 所以同样走惰性取值——调用发生在 turn 里，那一刻的循环才是要用的那个。
-      channelReader: async (sid, limit, before) =>
-        await realLoopRef.current?.readChannelMessages(sid, limit, before) ?? [],
+      channelReader: async (sid, limit, before, after) =>
+        await realLoopRef.current?.readChannelMessages(sid, limit, before, after) ?? [],
       // 会话簿（v66）：`read_channel` 不给 sid 时列的那一份。取的正是此刻层那张清单的**同一个口**
       // （`RealLoop.sessions()`），所以"清单上说还有 N 个没列"与"这一支列出来的全部"必然一致。
       // 惰性取值同上面几条：catalog 先于 RealLoop 就位，调用发生在 turn 里。
@@ -2968,14 +2969,14 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // 群里发生过的事（2026-10-11）：同一个循环层、同一个日志，只是**另一种事件**
       //（`channel/notice`：谁开了全员禁言、谁入群退群、谁撤回了一条……）。
       // 不接这一根线，notice 就"只进不出"——落库了、可见性也对，可她永远看不见。
-      channelNoticeReader: async (sid, limit, before) =>
-        await realLoopRef.current?.readChannelNotices(sid, limit, before) ?? [],
+      channelNoticeReader: async (sid, limit, before, after) =>
+        await realLoopRef.current?.readChannelNotices(sid, limit, before, after) ?? [],
       // 她自己的管理动作（「我做过」，2026-10-11）：同一个循环层、同一个日志，**第四种事件**。
       // 平台**不对她自己的动作发 notice**，所以这一眼只能从 MCP 管理类工具的回执那一层补
       //（catalog 的 `onReceipt` → `channel/self-action`）。不接这一根线那条账就"只进不出"：
       // 日志里有、她永远看不见——她翻那个群时看不到"我设过全员禁言"。
-      channelSelfActionReader: async (sid, limit, before) =>
-        await realLoopRef.current?.readChannelActions(sid, limit, before) ?? [],
+      channelSelfActionReader: async (sid, limit, before, after) =>
+        await realLoopRef.current?.readChannelActions(sid, limit, before, after) ?? [],
       // 群里动静那一行里说"我"的时候要用它（notice 不带昵称）。递**取值器**：这份认知是
       // 运行期长出来的（OneBot 等 self_id、官方等 /users/@me 或群里 @ 我的事件），
       // 而工具包在启动时就造好了——收快照等于永远空集。
@@ -3029,6 +3030,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       // **只放指针不放正文**（正文已经作为工具结果留在历史里）。有了它，"整理任务把常读的
       // 条目往前提"才有数据可依——在那之前这条机制一直是"设计里有、实现里没有"。
       memoryReadRecorder: (data) => emit('memory/read', data),
+      memoryAudience: () => realLoopRef.current?.memoryAudienceForTools() ?? 'external',
       // 受保护路径（钩子配置 + 本机凭据）对 agent 只读（§4.19 第 5 条）：写入口拒绝，读不受限。
       // 名单与 `send_media` 的外发门是**同一份**（见上面 protectedPaths 的定义处）
       protectedPaths,

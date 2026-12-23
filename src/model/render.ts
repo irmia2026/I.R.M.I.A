@@ -21,7 +21,7 @@ import type { ContextImageChosen } from '../log/types.ts';
 import { noteForFlagged, ruleNoteFor, type InjectionWarnFacts } from '../channel/injection.ts';
 import type { WarnExemptJudge } from '../channel/warn-exempt.ts';
 import { userInputSender } from '../channel/user-input.ts';
-import { SELF_BRIEF, renderAskNote, renderContactNote, renderInjectionNote, renderMentionNote, replyableContactSid, type ContactFacts, type OpenAskFacts } from './self-brief.ts';
+import { SELF_BRIEF, renderAskNote, renderContactNote, renderMentionNote, replyableContactSid, type ContactFacts, type OpenAskFacts } from './self-brief.ts';
 import { DEFAULT_STATE_BUDGET_BYTES } from '../config/config.ts';
 import type { RelationshipNote } from '../persona/relationship.ts';
 import {
@@ -30,6 +30,7 @@ import {
 } from './context-audit.ts';
 import { estimateTokens } from '../tools/registry.ts';
 import { orderToolBatchEvents } from './tool-batch-events.ts';
+import { compactionSummaryState } from '../persona/handoff-selection.ts';
 
 /**
  * 渲染模板版本：任何模板变更必须递增并接受一次缓存全 miss。
@@ -2144,7 +2145,10 @@ import { orderToolBatchEvents } from './tool-batch-events.ts';
 // v114: desktop SELF_BRIEF master 2026-12-16 14:58 — §7 rewritten (facts auto-maintained; episodes append-only; STATE editable from context; relationship updates only in idle/compaction windows).
 // v116：冻结首次入选的历史图片，电脑和浏览器观察仅在尾部出现。
 // v119：read_channel 短引用（sN/uN/mN/aN/rN），外部唤醒/联络地址用短会话与成员引用。
-export const RENDER_VERSION = '119';
+// v120：首步记忆推荐按发言人、重置边界、有效期与本机偏好线索筛选。
+// v121：旧摘要升级替换（supersedes 同覆盖点记录）与重置边界交接规则。
+// v122：记忆 v3 统一资格、128/48 预算与按证据选择（自动推荐段字节变化）。
+export const RENDER_VERSION = '123';
 
 // ──────────────── MCP 常驻索引那一段：唯一来源是日志里的快照（v46） ────────────────
 
@@ -2332,7 +2336,6 @@ export const NOW_LAYER_FULL_BANNER = [
  */
 const NOW_LABEL = {
   clock: '时刻',
-  warn: '预警',
   channel: '通道',
   sessions: '会话',
   asks: '在等你答复',
@@ -2980,16 +2983,13 @@ export function render(input: RenderInput): RenderedRequest {
     ? input.events
     : input.events.filter(event => !frozenUserWake.has(event.seq));
 
-  // 遮蔽点：取 coveredUpToSeq 最大的 compaction/summary
-  let coveredUpToSeq = 0;
-  let latestSummary: string | null = null;
+  // 遮蔽点：所有摘要（含被替代记录）的最大覆盖；展示文本取未被替代的当前摘要。
+  const summaryState = compactionSummaryState(events);
+  const coveredUpToSeq = summaryState.coveredUpToSeq;
+  const latestSummary: string | null = summaryState.latest?.data.summary ?? null;
   let relationshipCycle = 0;
   for (const e of events) {
     if (e.type === 'compaction/summary') relationshipCycle = Math.max(relationshipCycle, e.seq);
-    if (e.type === 'compaction/summary' && e.data.coveredUpToSeq > coveredUpToSeq) {
-      coveredUpToSeq = e.data.coveredUpToSeq;
-      latestSummary = e.data.summary;
-    }
   }
 
   /**
@@ -3527,8 +3527,9 @@ function renderNowLayer(
   const clock = `时刻：${clockLine(now, timezone, continuation)}`;
   push(NOW_LABEL.clock, clock, clock);
 
-  const warning = renderInjectionNote(injection, Date.parse(now), contact?.personNameOf ?? null).trim();
-  if (warning !== '') push(NOW_LABEL.warn, `预警：\n${warning}`);
+  // 防注入提示只在消息发生当时的原消息框外给一次；此刻层不再每轮按 24h 窗口
+  // 重发汇总（会与历史里的原提示重复，且旧提示会长期占住尾部上下文）。
+  void injection;
 
   if (contact !== null) {
     const sid = replyableContactSid(contact.wakeChannel);
@@ -6193,7 +6194,12 @@ export function renderExternalEvent(
     face === null ? attachments : attachments.filter((attachment) => attachment !== face.image),
     attachmentRefs,
   );
-  const body = `${clipWithNote(face?.text ?? data.text, EXTERNAL_TEXT_MAX_CHARS)}${attach ? `\n${attach}` : ''}`;
+  // OneBot 的引用前缀在适配器里只能拿到平台消息 id。有短引用上下文时渲染成 ·mN；
+  // 旧历史没有上下文时只保留“引用了先前消息”，原始 id 不进模型请求。
+  const visibleText = context.quotedRef !== undefined
+    ? data.text.replace(/^\[引用 #[^\]]*\]\s*/u, `[引用 ·${context.quotedRef}] `)
+    : data.text.replace(/^\[引用 #[-0-9]+\]\s*/u, '[引用 先前消息] ');
+  const body = `${clipWithNote(face?.text ?? visibleText, EXTERNAL_TEXT_MAX_CHARS)}${attach ? `\n${attach}` : ''}`;
   // 群名和附件也占预算。截断时保留框头的右括号和独立的结束标签。
   const close = `\n${EXTERNAL_EVENT_CLOSE}`;
   const maxHeadChars = EXTERNAL_BLOCK_MAX_CHARS - close.length - 1;

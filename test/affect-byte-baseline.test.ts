@@ -22,6 +22,8 @@
  *   这份关闭态 fixture 的 instructions 按当前主稿重新锚定，input/tools 不变。
  * v119：SELF_BRIEF 增加短会话/成员/消息/附件引用说明；按当前关闭态请求重新锚定
  *   instructions（input/tools 不变，本夹具不含外部会话事件）。
+ * v123：read_channel 回执换代——固定图例移入 SELF_BRIEF，重复的防注入提醒从此刻层与回执移除；
+ *   按当前关闭态请求重新锚定 instructions（input/tools/model 仍逐字相同）。
  *
  * ## 为什么不是逐字节全等
  *

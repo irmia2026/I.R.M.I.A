@@ -187,7 +187,7 @@ async function makeRig(t: TestContext): Promise<Rig> {
   const toolkit = (): ReturnType<typeof createAdminTools> => createAdminTools({
     timers: new TimerStore(null),
     emit,
-    channelReader: async (sid, limit, before) => await real.readChannelMessages(sid, limit, before),
+    channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     channelSessions: () => real.sessionRows(),
     mentionMessage: () => mention,
@@ -265,7 +265,7 @@ test('一条新的都没有 ⇒ 逐字一句短回执，且没有消息框', asy
   rig.write(1);
   await rig.read({ sid: SID, limit: 5 });
   const out = await rig.read({ sid: SID, limit: 20 });
-  assert.equal(out.content, '你已读过此会话，截至现在没有新消息');
+  assert.equal(out.content, `${SID}：没有新消息。`);
   assert.equal(out.content.includes('[external_event'), false);
   assert.equal(rowNos(out.content).length, 0);
 });
@@ -294,7 +294,7 @@ test('跨重启：没有新消息时也只有一句话（不因为重启就换�
   for (let no = 1; no <= 20; no += 1) rig.write(no);
   await rig.read({ sid: SID, limit: 20 });
   const after = await rig.read({ sid: SID, limit: 20 }, { fresh: true });
-  assert.equal(after.content, '你已读过此会话，截至现在没有新消息');
+  assert.equal(after.content, `${SID}：没有新消息。`);
   assert.equal(after.content.includes('[external_event'), false, `不许有框：\n${after.content}`);
 });
 
@@ -310,7 +310,7 @@ test('给 before 翻历史：照旧给那一页，**一笔已读都不写**、�
   const page = await rig.read({ sid: SID, before: rig.seqOf(31), limit: 10 });
   assert.deepEqual(rowNos(page.content), [21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
     `翻页照旧给游标之前那一段：\n${page.content}`);
-  assert.match(page.content, /\*\*翻页不改已读\*\*/u, '翻页那一支要把这条口径写在回执里');
+  assert.match(page.content, /不改已读/u, '翻页那一支要把这条口径写在回执里');
   assert.equal(rig.readEvents().length, eventsBefore, '翻历史**一笔已读都不写**');
   assert.equal(await rig.unread(), beforeUnread, '未读那笔账不受翻历史影响');
 
@@ -333,13 +333,13 @@ test('提及行：行首 ▶ + 行尾相对年龄（新提及不带"不是新消
   const marked = out.content.split('\n').filter((line) => line.startsWith('▶ '));
   assert.equal(marked.length, 1, `点了她的那条要带标记：\n${out.content}`);
   assert.ok(marked[0]!.includes('第 2 句'));
-  assert.match(marked[0]!, /【这条提及是.+的】/u, `行尾要有相对年龄：${marked[0]}`);
-  assert.equal(marked[0]!.includes('不是新消息'), false, '它是**新的**，不许被说成旧提及');
-  // 框外那句话要把这两个符号解释一次（新符号必须说清，否则她会猜）
-  assert.match(out.content, /行首 ▶ 是"这一条点了你"/u, `要解释那个标记：\n${out.content}`);
+  assert.match(marked[0]!, /【.+ · 点名你】/u, `行尾要有相对年龄：${marked[0]}`);
+  assert.equal(marked[0]!.includes('旧提及'), false, '它是**新的**，不许被说成旧提及');
+  // 图例已搬进 SELF_BRIEF 常驻说明，回执不再每次重印。
+  assert.equal(out.content.includes('行首 ▶ 是'), false, `固定图例不再进出每次回执：\n${out.content}`);
 });
 
-test('旧提及（水位之内）：明写"不是新消息"，且**不算进"新的 N 条"**', async (t) => {
+test('旧提及（水位之内）：不再因「这一轮叫她的那条」被翻出来重讲', async (t) => {
   const rig = await makeRig(t);
   // 第 7 句是那条 @ 她的消息；先把它读过去（水位推到它之后 ⇒ 它是"旧提及"）
   for (let no = 1; no <= 8; no += 1) rig.write(no, no === 7 ? { at: true } : {});
@@ -355,19 +355,11 @@ test('旧提及（水位之内）：明写"不是新消息"，且**不算进"新
   const out = await rig.read({ sid: SID, limit: 20 }, { fresh: true });
   assert.equal(out.isError, undefined, out.content);
 
-  // ① 新的两条照给；旧提及那一条也在（它是**这一轮叫她的那条**，不给就等于白叫）
-  assert.deepEqual(rowNos(out.content), [7, 9, 10],
-    `新消息 + 叫她的那条旧提及：\n${out.content}`);
-  // ② 那一条必须**在同一行**写明它是旧的
-  const staleRow = out.content.split('\n').find((line) => line.startsWith('▶ ')) ?? '';
-  assert.ok(staleRow.includes('第 7 句'), `旧提及要带标记：\n${out.content}`);
-  assert.match(staleRow, /不是新消息/u, `旧提及必须在同一行点明：${staleRow}`);
-  // ③ 它**不算进"新的 N 条"**（头一行只报 2 条）
-  assert.match(out.content, /上次看过之后 2 条新的/u,
-    `旧提及不许被算成新消息：\n${out.content}`);
-  assert.equal(out.content.includes('上次看过之后 3 条'), false, '3 = 把旧提及也算进去了');
-  // ④ 框外那句说明要说清"不是新消息"是什么意思（她据此判断要不要往前翻）
-  assert.match(out.content, /不要当成刚有人叫你/u, `要解释那一格：\n${out.content}`);
+  // 提醒只在发生的当时出现一次；旧提及已在水位内，后续读取不能反复把它塞回来。
+  assert.deepEqual(rowNos(out.content), [9, 10], `只给上次之后的新消息：\n${out.content}`);
+  assert.equal(out.content.includes('第 7 句'), false, '旧提醒/旧提及不反复出现');
+  assert.match(out.content, /上次看过之后 2 条新的/u, out.content);
+  assert.equal(out.content.includes('不是新消息'), false, '不再输出旧提及长说明');
 });
 
 test('这一轮没人叫她、也没有新消息 ⇒ 照旧一句话（旧提及不会自己冒出来）', async (t) => {
@@ -375,7 +367,7 @@ test('这一轮没人叫她、也没有新消息 ⇒ 照旧一句话（旧提及
   for (let no = 1; no <= 8; no += 1) rig.write(no, no === 7 ? { at: true } : {});
   await rig.read({ sid: SID, limit: 8 });
   const out = await rig.read({ sid: SID, limit: 20 }, { fresh: true });
-  assert.equal(out.content, '你已读过此会话，截至现在没有新消息');
+  assert.equal(out.content, `${SID}：没有新消息。`);
   assert.equal(out.content.includes('第 7 句'), false,
     `旧提及不许因为"曾经点过她"就每次冒出来：\n${out.content}`);
 });
@@ -424,10 +416,7 @@ test('页脚游标：她四天前那句老发言不许再当游标（取数窗�
  * ——它不是修辞：超了 `register` 会抛错、这一件**静默消失**（`registry.ts` 的
  * `MAX_DESCRIPTION_TOKENS`，`test/tool-catalog.test.ts` 那一条守的就是这个后果）。
  */
-test('⑦ v67 描述与行为一致：默认=增量 · 翻历史不改已读 · 提及带 ▶ 与相对时间 · 看过的标已读', async () => {
-  // 判据从**注册表里那一份**上取（与 `test/tool-catalog.test.ts` 同源）：她看到的描述就是它。
-  // ⚠ 这一条**不走那一台事件日志的夹具**（与 ①~⑥ 不同）：它量的是清单里的字节，
-  // 建一个 `makeRig` 再不用它，等于给这一条白搭一套日志与 RealLoop。
+test('描述与当前口径一致：增量、双上限、下一步、短引用符号', async () => {
   const { registry, problems } = await buildCatalogRegistry({
     dataDir: 'data',
     timers: new TimerStore(null),
@@ -436,61 +425,68 @@ test('⑦ v67 描述与行为一致：默认=增量 · 翻历史不改已读 · 
   });
   assert.deepEqual(problems, [], `工具因描述超预算被跳过：${problems.join('；')}`);
   const tool = registry.get('read_channel');
-  assert.ok(tool !== null, 'read_channel 不在清单里（被跳过了？见上一条）');
+  assert.ok(tool !== null, 'read_channel 不在清单里（被跳过了？）');
   const description = tool.description;
-  const params = tool.parameters['properties'] as {
-    before: { description: string };
-    sid: { description: string };
-  };
-
-  // (a) 默认那一屏是"上次查看之后"的增量 + "没有就明说"
-  assert.match(description, /默认只给\*\*上次查看之后\*\*的新消息/u,
-    `默认口径必须按字写清（旧口径那半句就是在这里骗她的）：${description}`);
-  assert.match(description, /没有就明说/u, `"一条都没有"时回一句话也要写在描述里：${description}`);
-  // (b) 翻历史 = 她自己给参数，且**不改已读**——两句都要在（各钉一处，少一句就是少一条边界）
-  assert.match(description, /想看更早的自己给 before/u, `翻历史是"她自己填参数"这件事要说清：${description}`);
-  assert.match(description, /翻历史不改已读/u, `"翻旧的不动已读"是这条工具唯一的只读路径，必须在描述里`);
-  assert.match(params.before.description, /不改已读/u, 'before 的参数描述里也要有同一条口径（她两个都看得到）');
-  // (c) 提及行的两个符号 + 旧提及的定性
-  assert.match(description, /提及行带 ▶ 与相对时间/u, `提及怎么认（▶ + 相对时间）要在描述里：${description}`);
-  assert.match(description, /旧的写明"不是新消息"/u,
-    `旧提及会被误当成"刚有人叫我"——这一句就是治它的（措辞与框外那句同源）：${description}`);
-  // (d) 看过的标已读（这条原来就有，改动不许把它弄丢）
-  assert.match(description, /看过的标记已读/u, `"看过的标已读"不许在改写里丢掉：${description}`);
-  // 既有的两句不许被顺手改掉：她自己的发言在里面、不给 sid 就是列会话簿
-  assert.match(description, /也包括你自己说过的/u, `她自己的发言仍在里面：${description}`);
-  assert.match(description, /（我）/u, '要告诉她怎么认那一行（行首那个 `（我）` 是全角括号）');
-  assert.match(description, /不给 sid 则列出全部会话/u, `"不给 sid = 列会话簿"这一支要留着：${description}`);
-  // **旧口径一个字节都不许留**：留着就是这次没改干净（行为早换了）
-  assert.equal(description.includes('之前十条'), false, `旧口径那半句必须删净：${description}`);
-  assert.equal(description.includes('未读里'), false, `旧口径的判据说法也不许留：${description}`);
-  // 描述是**单行**：换行会让这一份字节带上一处没人预期的空白
-  assert.equal(description.includes('\n'), false, '描述里不许出现换行');
-  // 单件 token ≤100（硬门）——这一次改动的代价读数就落在这里
+  assert.match(description, /默认给上次查看之后的新消息/u, description);
+  assert.match(description, /没有就明说/u, description);
+  assert.match(description, /看过标已读/u, description);
+  assert.match(description, /想看更早给 before，不改已读/u, description);
+  assert.match(description, /行数、总字数上限/u, description);
+  assert.match(description, /照下一步接着读/u, description);
+  assert.match(description, /▶=点名你/u, description);
+  assert.match(description, /含你的，行首（我）/u, description);
+  assert.match(description, /不给 sid 列会话/u, description);
+  assert.match(description, /想接着说就 speak/u, description);
+  // 不再描述旧的重复提醒/内部 seq 文案。
+  assert.equal(description.includes('不是新消息'), false, description);
+  assert.equal(description.includes('已标记读过'), false, description);
+  assert.equal(description.includes('之前十条'), false, description);
   const tokens = estimateTokens(description);
-  assert.ok(tokens <= MAX_DESCRIPTION_TOKENS,
-    `read_channel 描述 ${tokens} token，超过硬门 ${MAX_DESCRIPTION_TOKENS}：超了不是"长一点"，是这件工具静默消失`);
-  assert.equal(tokens, 90,
-    `这一次（v67）的代价是 84 → 90：数字变了就同批把 render.ts 的 v67 那一篇与这里一起改准（现在 ${tokens}）`);
-
-  // 整段 `tools` 的两口径：① 代码口径（**唯一的门**）；② 运行期口径 = ① ＋ `mcp` 那一件 110
+  assert.ok(tokens <= MAX_DESCRIPTION_TOKENS, `read_channel 描述 ${tokens} token 超过硬门 ${MAX_DESCRIPTION_TOKENS}`);
+  assert.equal(tokens, 70);
   const specs = registry.listForModel({ includeDestructive: true });
-  assert.equal(specs.length, 20, `代码口径的件数变了（本轮 delegate 并入 subagent 后 21 → 20）：${specs.length}`);
+  assert.equal(specs.length, 20);
   const catalogTotal = registry.catalogTokens({ includeDestructive: true });
-  // v90：记忆全文检索、稳定引用和版本入口后的实测值（浏览器默认关闭）。
-  // 预算门仍是 5500；这里只记录**当前代码口径**，改动工具描述时同批复测。
-  assert.equal(catalogTotal, 4688,
-    `整段 tools 的代码口径变了（当前代 4688；件数 20，v119 短引用说明；v104 工具缩编；v106 关系本改 write_persona 描述；v107 PTC 在 pwsh 参数描述里加只读桥指引）：`
-    + `要动这个数就同批复测 docs/design.md §4.18 与工具描述（现在 ${catalogTotal}）`);
-  assert.ok(5500 - catalogTotal >= 30, `上界 5500 只剩 ${5500 - catalogTotal}（判据 ≥30）`);
-  assert.equal(catalogTotal + 110, 4798, '运行期口径（+ mcp 110，推算值）');
-  // 单件那一件：名称、描述和完整参数 schema
+  assert.equal(catalogTotal, 4670);
+  assert.ok(5500 - catalogTotal >= 30);
+  assert.equal(catalogTotal + 110, 4780);
   assert.equal(
     estimateTokens(tool.name) + tokens + estimateTokens(JSON.stringify(tool.parameters) ?? ''),
-    259,
-    'read_channel 整件估算变动，请复核会话与翻页说明',
+    241,
   );
-  // 「离硬门不足 10 token 就红」那条线：这次把余量定在正好 10（判据是 `< 10` ⇒ 不红）
-  assert.equal(MAX_DESCRIPTION_TOKENS - tokens, 10,
-    `余量必须是 10 或更多：${MAX_DESCRIPTION_TOKENS} − ${tokens} = ${MAX_DESCRIPTION_TOKENS - tokens}`);
+});
+
+test('跨重启：上次水位早于尾窗时仍从最早未读开始连续补读，不跳过也不误标已读', async (t) => {
+  const rig = await makeRig(t);
+  for (let no = 1; no <= 5; no += 1) rig.write(no);
+  assert.deepEqual(rowNos((await rig.read({ sid: SID, limit: 5 })).content), [1, 2, 3, 4, 5]);
+  for (let no = 6; no <= 35; no += 1) rig.write(no, { minutes: 1 });
+
+  const seen: number[] = [];
+  let out = await rig.read({ sid: SID, limit: 5 }, { fresh: true });
+  assert.deepEqual(rowNos(out.content), [6, 7, 8, 9, 10], `重启后不能把尾窗当成首次读取并跳过 6–30：\n${out.content}`);
+  assert.match(out.content, /上次看过之后 6\+ 条新的/u, out.content);
+  seen.push(...rowNos(out.content));
+  for (let page = 0; page < 5; page += 1) {
+    out = await rig.read({ sid: SID, limit: 5 });
+    seen.push(...rowNos(out.content));
+    if (page < 4) assert.match(out.content, /还有未读/u, out.content);
+  }
+  assert.deepEqual(seen, Array.from({ length: 30 }, (_, i) => i + 6), '重启后分页连续覆盖 6–35，不重不漏');
+  assert.match((await rig.read({ sid: SID, limit: 5 })).content, /没有新消息/u);
+  const marks = rig.readEvents();
+  assert.equal(marks.at(-1)!.upToSeq, 35);
+  assert.ok((marks.at(-1) as { upToEventSeq?: number }).upToEventSeq! > 0, '同时持久事件级水位');
+});
+
+test('跨重启：末尾是她自己的发言时已读过的不再当“新消息”重放', async (t) => {
+  const rig = await makeRig(t);
+  for (let no = 1; no <= 5; no += 1) rig.write(no);
+  await rig.read({ sid: SID, limit: 5 });
+  rig.speak('只有我刚说的这一句', 'sp-trailing', 1);
+  const before = await rig.read({ sid: SID, limit: 5 });
+  assert.ok(before.content.includes('只有我刚说的这一句'), before.content);
+  const after = await rig.read({ sid: SID, limit: 5 }, { fresh: true });
+  assert.equal(after.content.includes('只有我刚说的这一句'), false, after.content);
+  assert.match(after.content, /没有新消息/u, after.content);
 });

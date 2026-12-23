@@ -213,12 +213,16 @@ describe('read_channel · 她自己说过的话', () => {
     spokenByHer.push(outgoing(85, '最新的回复'));
     const { content } = await tool.handler({ sid, limit: 3 }, CTX);
 
-    assert.match(content, /这一屏摆 3 条/u);
-    assert.doesNotMatch(content, /旧发言|这一屏放不下的发言/u);
-    assert.match(content, /刚发出的消息[\s\S]*刚收到的私聊[\s\S]*最新的回复/u);
-    assert.match(content, /另有 1 条新的这一屏没摆下/u);
+    assert.match(content, /上次看过之后 4\+ 条新的｜本页 3 行｜未展示 1\+ 条/u, content);
+    assert.doesNotMatch(content, /旧发言/u, '已经看过、在水位之内的旧发言不再倒出来');
+    assert.match(content, /刚发出的消息[\s\S]*刚收到的私聊/u);
+    assert.equal(content.includes('最新的回复'), false, '一屏 3 行只装得下最早 3 条，最新一条在下一屏');
+    assert.match(content, /还有未读：继续 read_channel/u);
+    const next = await tool.handler({ sid, limit: 3 }, CTX);
+    assert.match(next.content, /最新的回复/u, '下一次接着读，不重复前面的');
+    assert.equal(next.content.includes('刚收到的私聊'), false);
     const repeat = await tool.handler({ sid, limit: 3 }, CTX);
-    assert.equal(repeat.content, '你已读过此会话，截至现在没有新消息');
+    assert.equal(repeat.content, `${sid}：没有新消息。`);
   });
 
   test('窗口窄到只剩她的发言时：她的行挤不掉"更早的"外部消息（limit 是这一屏的总行数）', async () => {
@@ -253,7 +257,7 @@ describe('read_channel · 她自己说过的话', () => {
     assert.match(result.content, /张三|…|OPENID|你好/u, '外部消息照旧');
   });
 
-  test('头一行报清"这一屏几行、其中你自己的几行"', async () => {
+  test('头行只报模式与本页行数：不再逐行报自己的发言数', async () => {
     const rec = recorder();
     const tk = toolkit(
       async () => [message({ chatId: 'G1', ts: '2026-10-03T09:01:00.000Z' })],
@@ -261,7 +265,8 @@ describe('read_channel · 她自己说过的话', () => {
       { timezone: 'UTC', spoken: [spoken(), spoken({ ts: '2026-10-03T09:06:00.000Z', seq: 600 })] },
     );
     const text = (await tk.byName('read_channel').handler({ sid: 'qq:group:G1' }, CTX)).content;
-    assert.match(text, /最近 3 条，其中你自己的发言 2 行/u, `要报清成分：${text.split('\n')[0]}`);
+    assert.match(text, /首次读取｜本页 3 行/u, text);
+    assert.equal(text.includes('其中你自己的发言'), false, '不是 agent 需要的信息，不再出现');
   });
 
   test('框仍是那一批的框，`count=` 跟她要的行数对得上', async () => {
@@ -517,7 +522,7 @@ test('工具描述里写明了"也会列出你自己说过的话"（她看不到
   const description = tk.byName('read_channel').description;
   // 2026-10-08 把这半句压短了（描述是每轮常驻开销，同一批里 timer 那边还多了一个动作要付）：
   // 判据没变——她必须从描述里知道**自己的发言也在里面**，以及怎么认那一行。
-  assert.match(description, /也包括你自己说过的/u, `她只能靠描述理解这条能力：${description}`);
+  assert.match(description, /含你的/u, `她只能靠描述理解这条能力：${description}`);
   assert.match(description, /（我）/u, '要告诉她怎么认那一行');
   const limit = tk.byName('read_channel').parameters.properties['limit'] as { description: string };
   assert.match(limit.description, /也占行/u, 'limit 的口径变了，描述必须跟着变（她据此决定要几行）');

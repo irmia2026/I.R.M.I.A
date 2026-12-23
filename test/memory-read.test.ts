@@ -66,7 +66,8 @@ interface Fixture {
 }
 
 /** 夹具：真建一份 MEMORIES/，再走 `buildCatalogRegistry`（顺带把"注册进清单了没有"测到） */
-async function fixture(t: TestContext, files?: Record<string, string>): Promise<Fixture> {
+async function fixture(t: TestContext, files?: Record<string, string>,
+  audience?: () => 'owner' | 'external'): Promise<Fixture> {
   const dataDir = tempDirSync('irmia-memread-');
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const memDir = join(dataDir, 'workspace', 'MEMORIES');
@@ -82,6 +83,7 @@ async function fixture(t: TestContext, files?: Record<string, string>): Promise<
     emit: (type, data) => events.push({ type, data }),
     destructiveEnabled: true,
     memoryReadRecorder: (data) => events.push({ type: 'memory/read', data }),
+    ...(audience === undefined ? {} : { memoryAudience: audience }),
   });
   assert.deepEqual(problems, [], `memory_read 必须注册成功（描述超预算会被静默跳过）：${problems.join('；')}`);
   const tool = registry.get('memory_read');
@@ -604,4 +606,24 @@ test('按 index 多读时不跨入下一条，接续指引只在条目范围内�
     assert.doesNotMatch(result.content, /喝茶不挑|line=10/u);
     assert.match(result.content, /该条记忆末尾/u);
   }
+});
+
+test('memory_read 在外部受众全入口拒绝；主人受众正常回读', async t => {
+  let audience: 'owner' | 'external' = 'external';
+  const h = await fixture(t, undefined, () => audience);
+  const read = (args: Record<string, unknown>) => h.tool.handler(args, h.ctx);
+  for (const args of [
+    { path: 'MEMORIES/facts.md', line: 10 },
+    { query: '阿岚' },
+    { index: 1 },
+    { path: 'MEMORIES/facts.md', history: true },
+  ]) {
+    const result = await read(args);
+    assert.equal(result.isError, true, JSON.stringify(args));
+    assert.match(result.content, /外部受众/u);
+  }
+  audience = 'owner';
+  const owner = await read({ path: 'MEMORIES/facts.md', line: 10 });
+  assert.equal(owner.isError, undefined, owner.content);
+  assert.match(owner.content, /喝茶不挑/u);
 });

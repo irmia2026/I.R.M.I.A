@@ -26,12 +26,12 @@ const bool = { type: 'boolean' };
 const number = (min: number, max: number, description = '') =>
   ({ type: 'integer', minimum: min, maximum: max, description });
 const id = { ...number(1, Number.MAX_SAFE_INTEGER), type: ['integer','string'], maxLength: 256,
-  description: '官机传群成员短引用 uN（read_channel member_ids=true 或群查询回执里取），原始 member_openid 仍兼容；OneBot 传 QQ 号整数。跨群/跨账号/错类型会拒绝。' };
+  description: '传群成员短引用 uN（read_channel member_ids=true 或群查询回执里取）或兼容的原始 member_openid / QQ 号；OneBot 也接受整数，框架会还原短引用为平台整数。跨群/跨账号/错类型会拒绝。' };
 const sid = text(1200, '目标会话短引用 sN（取自会话清单/read_channel）；原始 sid 仍兼容');
 const group = { sid };
 const member = { ...group, user_id: id };
 const message = { sid, message_id: {...id,minimum:-Number.MAX_SAFE_INTEGER,maxLength:1024,
-  description:'官机传 read_channel 行尾 ·m 后的短消息引用 mN（原始 ID 仍兼容），OneBot 传非零整数（可负）'} };
+  description:'传 read_channel 行尾 ·m 后的短消息引用 mN（原始 ID 仍兼容）；OneBot 也接受非零整数和短引用还原出的数字串'} };
 const cursor = text(2048,'官机分页，续页传 next_cursor，首屏省略');
 const file = { file: text(512, 'file 和 file_id 二选一'), file_id: text(512) };
 const page = { offset: number(0, Number.MAX_SAFE_INTEGER, '从 0 开始'), limit: number(1, 50, '默认 20') };

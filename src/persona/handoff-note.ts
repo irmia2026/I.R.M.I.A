@@ -40,6 +40,8 @@ export const DEFAULT_HANDOFF_BUDGET_TOKENS = 4096;
 export const DEFAULT_HANDOFF_FOLD_TOKENS = 1024;
 /** 更早条目的最小保留量：persona.md §4「1/16，下限 48 token」 */
 export const HANDOFF_MIN_FOLD_TOKENS = 48;
+/** 交接生成规则版本：2 = v3.1 起按重置边界裁剪，并记录来源/重置点（旧记录缺省）。 */
+export const HANDOFF_RULE_VERSION = 2;
 
 /**
  * 纯流程类工具：只推进流程、不携带交接信息，入参与回执都不收录。
@@ -122,6 +124,8 @@ export interface HandoffEntry {
   tool?: string;
   /** 状态类去重键；无 key 即非状态类条目（不参与"只留最新"） */
   stateKey?: string;
+  /** 逐字重复合并的内部来源键；包含会话/说话人，绝不写进展示文本。 */
+  dedupeKey?: string;
   /** 条目正文（尚未按档位截断） */
   text: string;
 }
@@ -306,6 +310,23 @@ export const HANDOFF_EVENT_TYPES = [
   'timer/set', 'timer/cancelled', 'tool/call', 'tool/result', 'input/claimed',
 ] as const;
 
+/** 从已按会话过滤的原快照取重置边界。普通压缩允许再折，待处理输入可早于重置事件。 */
+export function resetCoveredThrough(events: readonly AppEvent[]): number {
+  let through = 0;
+  for (const event of events) {
+    if (event.type !== 'compaction/summary' || event.visibility !== 'internal') continue;
+    const n = event.data.coveredUpToSeq;
+    through = Math.max(through, Number.isSafeInteger(n) && n >= 0 && n < event.seq ? n : event.seq - 1);
+  }
+  return through;
+}
+
+/** 正文与配对材料只取 (reset, covered]。较晚写入的拉黑认领仅用于剔除已被拦截的输入。 */
+export function handoffWindow(events: readonly AppEvent[], reset: number, covered: number): AppEvent[] {
+  return events.filter(e => e.seq > reset && (e.seq <= covered
+    || (e.type === 'input/claimed' && e.data.reason === 'conversation-blocked')));
+}
+
 /**
  * 收录事件 → 条目（保持输入的时间正序）。
  *
@@ -344,10 +365,12 @@ export function collectHandoffEntries(
   for (const e of events) {
     if (e.type === 'wake/channel') {
       if (blocked.has(e.seq)) continue;
+      const sourceKey = `channel\u0000${e.data.channel}\u0000${e.data.chatType === 'group-at' ? 'group' : e.data.chatType}\u0000${e.data.chatId}\u0000${e.data.person}`;
       // 谁在哪儿说的：只写会话类型（私聊/群聊），不写 openid——名字在会话清单里，这里要的是"他说了什么"
       const where = e.data.chatType === 'c2c' ? '私聊' : '群聊';
       out.push({
         seq: e.seq, ts: e.ts, kind: 'user',
+        dedupeKey: sourceKey,
         text: `[他 · ${where}] ${oneLine(e.data.text)}`,
       });
       continue;
@@ -355,6 +378,7 @@ export function collectHandoffEntries(
     if (WAKE_TYPES.has(e.type)) {
       const entry: HandoffEntry = {
         seq: e.seq, ts: e.ts, kind: 'wake',
+        dedupeKey: `wake\u0000${e.type}`,
         // P1-15：`wake/job` 除了标题，还带一条"全文在哪儿"的回读线索（见 jobRereadHintOf）。
         // 折叠之后连这句话都没有，她就只剩"任务完成了"这个印象、没有任何回读的路。
         text: `[唤醒] ${oneLine(wakeTitle(e, payloads))}${e.type === 'wake/job' ? jobRereadHintOf(e.data) : ''}`,
@@ -367,6 +391,7 @@ export function collectHandoffEntries(
     if (e.type === 'message/user') {
       out.push({
         seq: e.seq, ts: e.ts, kind: 'user',
+        dedupeKey: `message/user\u0000${e.data.source}`,
         text: `[用户] ${oneLine(e.data.text)}`,
       });
       continue;
@@ -374,7 +399,7 @@ export function collectHandoffEntries(
     if (e.type === 'message/assistant') {
       const text = oneLine(e.data.text ?? '');
       if (text === '') continue;
-      out.push({ seq: e.seq, ts: e.ts, kind: 'assistant', text: `[我] ${text}` });
+      out.push({ seq: e.seq, ts: e.ts, kind: 'assistant', dedupeKey: 'message/assistant', text: `[我] ${text}` });
       continue;
     }
     if (e.type === 'tool/call') {
@@ -382,6 +407,7 @@ export function collectHandoffEntries(
       if (cls === 'flow') continue; // 纯流程调用：不收录
       const entry: HandoffEntry = {
         seq: e.seq, ts: e.ts, kind: 'tool-call', tool: e.data.name,
+        dedupeKey: `tool-call\u0000${e.data.name}`,
         text: `[调用] ${e.data.name}(${noteArgsOf(e.data.arguments)})`,
       };
       if (cls === 'state') entry.stateKey = `tool:${e.data.name}:call`;
@@ -395,6 +421,7 @@ export function collectHandoffEntries(
       if (cls === 'flow') continue;
       const entry: HandoffEntry = {
         seq: e.seq, ts: e.ts, kind: 'tool-result', tool: name,
+        dedupeKey: `tool-result\u0000${name}`,
         text: resultText(name, e),
       };
       if (cls === 'state') entry.stateKey = `tool:${name}:result`;
@@ -519,17 +546,20 @@ function dedupeByStateKey(entries: readonly HandoffEntry[]): HandoffEntry[] {
  */
 function mergeRepeats(entries: readonly HandoffEntry[]): HandoffEntry[] {
   const countByText = new Map<string, number>();
+  const repeatKey = (entry: HandoffEntry): string => `${entry.dedupeKey ?? ''}\u0000${entry.text}`;
   for (const entry of entries) {
-    countByText.set(entry.text, (countByText.get(entry.text) ?? 0) + 1);
+    const key = repeatKey(entry);
+    countByText.set(key, (countByText.get(key) ?? 0) + 1);
   }
   const seen = new Set<string>();
   const out: HandoffEntry[] = [];
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i];
     if (entry === undefined) continue;
-    if (seen.has(entry.text)) continue;
-    seen.add(entry.text);
-    const times = countByText.get(entry.text) ?? 1;
+    const key = repeatKey(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const times = countByText.get(key) ?? 1;
     out.push(times > 1 ? { ...entry, text: `${entry.text}${repeatLabel(times)}` } : entry);
   }
   return out.reverse();

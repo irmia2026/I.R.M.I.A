@@ -10,20 +10,24 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { killProcessTree, spawnManagedProcess } from '../../process/kill-tree.ts';
 
 import { buildSkipSet } from './search-core.ts';
 import { DEFAULT_MAX_EDIT_BYTES } from './edit-core.ts';
 import { decodeText, utf8ConsoleEnv, type DecodedText } from '../../util/bytes-text.ts';
 import {
+  canonicalizeForComparison,
+  comparisonKey,
   expandAliases,
+  isInside,
   resolveInsideRoot,
   type GuardOptions,
   type GuardResult,
   type PathAlias,
 } from './path-guard.ts';
-import type { FsToolDeps, FsToolOptions, ProcessResult, RunProcessOptions } from './types.ts';
+import { FS_ERROR_CODES } from './types.ts';
+import type { FsToolDeps, FsToolOptions, MemoryAudience, ProcessResult, RunProcessOptions } from './types.ts';
 
 /** 子进程输出的兜底上限：超过即停止累积并标记（正常搜索远不会到这里） */
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -53,6 +57,11 @@ export interface FsEnv {
   /** undefined = 启动时自动探测；null = 显式禁用（测试注入用） */
   ripgrepPath: string | null | undefined;
   everythingPath: string | null | undefined;
+  /**
+   * 当前轮受众回调（动态读取）：未传 = 旧行为；传了且非 owner 时，
+   * 文件工具拒绝读写私人记忆域（见 `privateMemoryRootPaths`）。
+   */
+  memoryAudience?: (() => MemoryAudience) | undefined;
 }
 
 /** 默认只读区：技能目录（与 skill/skills.ts 的 SKILL_READ_ONLY_PREFIXES 同口径） */
@@ -326,8 +335,194 @@ export function createEnv(options: FsToolOptions = {}, overrides: Partial<FsTool
     protectedPaths: options.protectedPaths ?? [],
     ripgrepPath: options.ripgrepPath,
     everythingPath: options.everythingPath,
+    memoryAudience: options.memoryAudience,
   };
   return env;
+}
+
+// ──────────────────────────────── 私人记忆域受众门 ────────────────────────────────
+
+/**
+ * 私人记忆域根：外部受众绝不可经由文件工具读写的内容。
+ *
+ * 三类位置都算：
+ *   · 配置口径的 `<dataDir>/workspace/MEMORIES`、`<dataDir>/workspace/diary`、
+ *     `<dataDir>/persona/RELATIONSHIPS`；
+ *   · 工作根下的同名落点——别名是 primary-first（主根有同名就先按主根），而
+ *     `data/workspace/MEMORIES/` 等价于工作根下的 `MEMORIES/`，所以两种布局下
+ *     这些「记忆名字」都必须一视同仁地关门；
+ *   · 私人记忆的版本/备份/日志/历史归档副本：`<dataDir>/.versions`（persona 版本与
+ *     memory-history）、`<dataDir>/backups` 与实际备份根 `env.backupRoot(ctx)`（默认
+ *     `<HOME>/.irmia/backups`）、`<dataDir>/events`（事件日志保存过工具回执正文）、
+ *     `<dataDir>/logs`、`<dataDir>/_archive`（关系本等历史归档），以及工作根下可能存在的
+ *     `.versions`。这些位置一个都不能从外部受众读到。
+ *
+ * 普通工作区文件不在其中；未传 audience 回调时整道门不启用（旧行为）。
+ */
+export function privateMemoryRootPaths(env: FsEnv, ctx: { workspaceRoot: string }): readonly string[] {
+  const dataDir = env.dataDir(ctx);
+  return [...new Set([
+    // 活目录
+    join(dataDir, 'workspace', MEMORY_DIR_NAME),
+    join(dataDir, 'workspace', DIARY_DIR_NAME),
+    join(dataDir, PERSONA_DIR_NAME, 'RELATIONSHIPS'),
+    join(ctx.workspaceRoot, MEMORY_DIR_NAME),
+    join(ctx.workspaceRoot, DIARY_DIR_NAME),
+    join(ctx.workspaceRoot, PERSONA_DIR_NAME, 'RELATIONSHIPS'),
+    // 版本、备份、事件/日志与历史归档（可能保存着曾被读到的记忆正文或副本）
+    join(dataDir, '.versions'),
+    join(ctx.workspaceRoot, '.versions'),
+    join(dataDir, 'backups'),
+    env.backupRoot(ctx),
+    join(dataDir, 'events'),
+    join(dataDir, 'logs'),
+    join(dataDir, '_archive'),
+    // 工具结果外置区：主人的大段记忆/检索结果会落在 <dataDir>/blobs/<id>（或 state.blobDir）。
+    // 这里无法逐条证明 blob 来源，外部受众一律不能经 `blobs` 别名或绝对路径枚举/回读。
+    join(dataDir, 'blobs'),
+  ].map((p) => resolve(p)))];
+}
+
+export interface MemoryPrivacyScope {
+  /** 配置口径的根（未解符号链接） */
+  readonly raw: readonly string[];
+  /** 已解开现存符号链接的根（与 resolveInsideRoot 的 effective 同口径） */
+  readonly canonical: readonly string[];
+}
+
+/** 构造私人记忆域比较用的根集合（外部受众才需要；owner/未传回调不调用） */
+export async function memoryPrivacyScope(
+  env: FsEnv,
+  ctx: { workspaceRoot: string },
+): Promise<MemoryPrivacyScope> {
+  const raw = privateMemoryRootPaths(env, ctx);
+  const canonical = [...new Set(await Promise.all(raw.map((p) => canonicalizeForComparison(p))))];
+  return { raw, canonical };
+}
+
+/**
+ * 非 fs 工具（http_download / vision_read / browser upload）共用的受众门。
+ * 这些工具有自己的路径解析，但不能因此绕过 fs 族同一份私人记忆域判定。
+ * 未传受众回调 = 旧装配/独立工具工厂，不启用；只有明确的 owner 放行。
+ */
+export async function memoryAudiencePathDenial(
+  env: FsEnv,
+  ctx: { workspaceRoot: string },
+  target: string,
+  purpose?: string,
+): Promise<{ blocked: false } | { blocked: true; reason: string }> {
+  if (!isExternalAudience(env) || typeof target !== 'string' || target.trim() === '' || target.includes('\0')) {
+    return { blocked: false };
+  }
+  const scope = await memoryPrivacyScope(env, ctx);
+  const lexical = isAbsolute(target) ? resolve(target) : resolve(ctx.workspaceRoot, target);
+  if (isPrivateMemoryPath(scope, lexical)) {
+    return { blocked: true, reason: privateMemoryDeniedReason(purpose, lexical) };
+  }
+  const effective = await canonicalizeForComparison(lexical);
+  if (isPrivateMemoryPath(scope, effective)) {
+    return { blocked: true, reason: privateMemoryDeniedReason(purpose, effective) };
+  }
+  return { blocked: false };
+}
+
+/**
+ * 当前轮是否为外部受众。
+ *
+ * 未传 `memoryAudience` = 旧行为（不是外部）；传了但返回非 `'owner'` 一律按外部处理
+ * （与 `memory_read` 的判据一致：只有明确的 owner 才放行）。
+ */
+export function isExternalAudience(env: FsEnv): boolean {
+  const audience = env.memoryAudience;
+  if (audience === undefined) return false;
+  return audience() !== 'owner';
+}
+
+const PRIVATE_MEMORY_ALIAS_PATTERNS: readonly RegExp[] = [
+  /^memories(?:\/|$)/u,
+  /^diary(?:\/|$)/u,
+  /^\.versions(?:\/|$)/u,
+  /^persona\/relationships(?:\/|$)/u,
+  /^(?:data\/)?workspace\/memories(?:\/|$)/u,
+  /^(?:data\/)?workspace\/diary(?:\/|$)/u,
+  /^(?:data\/)?workspace\/persona\/relationships(?:\/|$)/u,
+  /^(?:data\/)?persona\/relationships(?:\/|$)/u,
+];
+
+function looksLikePrivateMemoryAlias(candidate: string): boolean {
+  const normalized = candidate
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/)+/u, '')
+    .replace(/\/+/gu, '/')
+    .toLowerCase();
+  return PRIVATE_MEMORY_ALIAS_PATTERNS.some((re) => re.test(normalized));
+}
+
+/**
+ * 给定路径是否落在私人记忆域内（供受众门与搜索结果的路径级兜底过滤共用）。
+ *
+ * 绝对路径与相对路径都收：相对路径会按 `bases` 里的根展开；同时识别
+ * `MEMORIES/`、`diary/`、`persona/RELATIONSHIPS/`、`data/workspace/MEMORIES/`
+ * 等别名写法（大小写与分隔符不敏感）。`isInside` 已处理 Windows 的大小写、
+ * 正反斜杠与尾点空格归一化。
+ */
+export function isPrivateMemoryPath(
+  scope: MemoryPrivacyScope,
+  candidate: string,
+  bases: readonly string[] = [],
+): boolean {
+  if (typeof candidate !== 'string') return false;
+  const raw = candidate.trim();
+  if (raw === '') return false;
+  const variants = new Set<string>();
+  const add = (value: string, base?: string): void => {
+    if (value === '') return;
+    if (isAbsolute(value)) variants.add(resolve(value));
+    else if (base !== undefined) variants.add(resolve(base, value));
+  };
+  add(raw);
+  const unified = raw.replaceAll('\\', '/');
+  add(unified);
+  for (const base of bases) {
+    add(raw, base);
+    add(unified, base);
+  }
+  for (const target of variants) {
+    if (scope.raw.some((root) => isInside(root, target))) return true;
+    if (scope.canonical.some((root) => isInside(root, target))) return true;
+  }
+  // 目标可能尚不存在或换了布局；别名写法本身也不许从外部受众漏出去。
+  return !isAbsolute(raw) && looksLikePrivateMemoryAlias(raw);
+}
+
+function escapeGlobLiteral(value: string): string {
+  return value.replaceAll('\\', '/').replace(/[*?[\]{}]/gu, '\\$&');
+}
+
+/**
+ * 给 ripgrep 的绝对排除 glob（`--glob '!<root>'` / `'!<root>/**'`）。
+ * ripgrep 的 glob 按当前工作目录匹配，用绝对路径对任意 searchRoot 都生效。
+ */
+export function privateMemoryExclusionGlobs(scope: MemoryPrivacyScope): readonly string[] {
+  const globs: string[] = [];
+  const seen = new Set<string>();
+  for (const root of [...scope.raw, ...scope.canonical]) {
+    const literal = escapeGlobLiteral(root);
+    for (const glob of [`!${literal}`, `!${literal}/**`]) {
+      const key = comparisonKey(glob);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      globs.push(glob);
+    }
+  }
+  return globs;
+}
+
+function privateMemoryDeniedReason(purpose: string | undefined, target: string): string {
+  const action = purpose === undefined ? '访问' : `${purpose} `;
+  return `外部受众不可读写私人记忆：${action}目标 ${target} 落在私人记忆域`
+    + '（MEMORIES/、diary/、persona/RELATIONSHIPS/ 及其版本、备份、事件日志与历史归档）。'
+    + '这些内容只对主人受众开放。';
 }
 
 /**
@@ -358,6 +553,31 @@ export async function resolveGuarded(
   options: GuardOptions,
 ): Promise<GuardResult> {
   const expanded = expandAliases(input, env.pathAliases(ctx), ctx.workspaceRoot);
+  const external = isExternalAudience(env);
+  let privacyScope: MemoryPrivacyScope | null = null;
+  if (external) {
+    privacyScope = await memoryPrivacyScope(env, ctx);
+    if (typeof expanded === 'string' && expanded.trim() !== '' && !expanded.includes('\0')) {
+      // 先按「未解符号链接」和「已解符号链接」各看一次：目标即使不存在，也统一按
+      // PATH_DENIED 拒绝（而不是用 NOT_FOUND / NOT_A_FILE 泄露它是否存在于记忆域内）。
+      const lexical = isAbsolute(expanded) ? resolve(expanded) : resolve(ctx.workspaceRoot, expanded);
+      if (isPrivateMemoryPath(privacyScope, lexical)) {
+        return {
+          ok: false,
+          code: FS_ERROR_CODES.PATH_DENIED,
+          reason: privateMemoryDeniedReason(options.purpose, lexical),
+        };
+      }
+      const effective = await canonicalizeForComparison(lexical);
+      if (isPrivateMemoryPath(privacyScope, effective)) {
+        return {
+          ok: false,
+          code: FS_ERROR_CODES.PATH_DENIED,
+          reason: privateMemoryDeniedReason(options.purpose, effective),
+        };
+      }
+    }
+  }
   const result = await resolveInsideRoot(
     ctx.workspaceRoot,
     expanded,
@@ -367,6 +587,13 @@ export async function resolveGuarded(
       ...(ctx.boundaryRoot === undefined ? {} : { boundaryRoot: ctx.boundaryRoot }),
     },
   );
+  if (result.ok && privacyScope !== null && isPrivateMemoryPath(privacyScope, result.path)) {
+    return {
+      ok: false,
+      code: FS_ERROR_CODES.PATH_DENIED,
+      reason: privateMemoryDeniedReason(options.purpose, result.path),
+    };
+  }
   // `inputPath` 交回**别名改写前**的原样输入：写入口的只读区判定要看模型写下的那个前缀
   // （`skills/x` 被改写到数据目录之后，`skills` 这个只读前缀已经不在 relPath 里了）。
   return result.ok ? { ...result, inputPath: input } : result;

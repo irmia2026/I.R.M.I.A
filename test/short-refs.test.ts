@@ -130,7 +130,7 @@ test('read_channel 只用短引用；member_ids 不改已读；普通阅读和�
   // 1) 查成员：短 sid 即可；短消息/成员/附件引用齐全，原始长串不出现。
   const lookup = await tool.handler({ sid: 's1', member_ids: true, limit: 20 }, CTX);
   assert.equal(lookup.isError, undefined, lookup.content);
-  assert.match(lookup.content, /^s1 最近 20 条/m);
+  assert.match(lookup.content, /^s1 · QQ 官方 Bot API · 群聊\n最近 \d+ 行｜查成员 uN · 不改已读/m);
   assert.match(lookup.content, /小林 u1/);
   assert.match(lookup.content, /小林 u2/);
   assert.match(lookup.content, /\[图片 a1/);
@@ -145,16 +145,16 @@ test('read_channel 只用短引用；member_ids 不改已读；普通阅读和�
   // 2) 普通阅读（用短 sid）：仍按原规则写已读，事件与缓存保留真实 sid；
   const normal = await tool.handler({ sid: 's1', limit: 20 }, CTX);
   assert.equal(normal.isError, undefined, normal.content);
-  assert.match(normal.content, /^s1 第一次读它/m);
+  assert.match(normal.content, /^s1 · QQ 官方 Bot API · 群聊\n首次读取｜本页 \d+ 行/m);
   assert.equal(normal.content.includes('小林 u1'), false, '未要求 member_ids 时应省略成员标记');
   const marks = rec.events.filter((e) => e.type === 'channel/read') as Array<{ data: { sid: string; upToSeq: number } }>;
   assert.equal(marks.length, 1);
-  assert.deepEqual(marks[0]!.data, { sid: rawSid, upToSeq: 20 });
+  assert.deepEqual(marks[0]!.data, { sid: rawSid, upToSeq: 20, upToEventSeq: 119 });
 
   // 3) 原始长 sid 仍兼容，并得到同一个短会话引用。
   const legacy = await tool.handler({ sid: rawSid, before: 200, limit: 5 }, CTX);
   assert.equal(legacy.isError, undefined, legacy.content);
-  assert.match(legacy.content, /^s1 从 before=200 往前 5 条/m);
+  assert.match(legacy.content, /^s1 · QQ 官方 Bot API · 群聊\n历史 \d+ 行｜不改已读/m);
 
   // 同一批 20 条脱敏数据的模型回执：短引用版严格更短，且不再出现长 ID/签名 URL。
   const legacyKit = createAdminTools({

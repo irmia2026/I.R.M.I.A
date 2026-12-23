@@ -184,6 +184,12 @@ export interface SessionEntry {
    */
   readUpToSeq: number;
   /**
+   * `read_channel` 已连续读到的**事件 seq**（含自己的发言/notice/self-action）。
+   * 平台 `msgSeq` 在官方单聊恒为 1，无法表达“读到了哪”；跨重启增量用这一格，
+   * 旧日志的 channel/read 没有负载时由该事件自身的 seq 回填。
+   */
+  readThroughSeq?: number;
+  /**
    * 这个会话里 `msgSeq > readUpToSeq` 的条数 = **她还没看的**。
    *
    * 为什么按"最近一次已读位置"算、而不是维护一个自减计数：计数会被重启、丢事件、并发写
@@ -362,6 +368,7 @@ function applyChannelMessage(map: Map<string, SessionEntry>, event: ChannelEvent
     // 别名不在这里查：折叠只管事实（谁在什么时候说了什么），名字是单独的、可以随时改的一份表
     label: prev?.label ?? null,
     readUpToSeq,
+    ...(prev?.readThroughSeq === undefined ? {} : { readThroughSeq: prev.readThroughSeq }),
     unread: (prev?.unread ?? 0) + (accrues && d.msgSeq > readUpToSeq ? 1 : 0),
   });
 }
@@ -381,7 +388,14 @@ function applyChannelRead(map: Map<string, SessionEntry>, event: AppEvent & { ty
   const sid = normalizeSid(event.data.sid);
   const upToSeq = event.data.upToSeq;
   const prev = map.get(sid);
-  if (prev === undefined || upToSeq <= prev.readUpToSeq) return;
+  if (prev === undefined) return;
+  const reported = event.data.upToEventSeq;
+  const through = typeof reported === 'number' && Number.isSafeInteger(reported) && reported > 0
+    ? reported : event.seq;
+  const previousThrough = prev.readThroughSeq ?? 0;
+  const advancedPlatform = upToSeq > prev.readUpToSeq;
+  const advancedEvent = through > previousThrough;
+  if (!advancedPlatform && !advancedEvent) return;
   // 未读**不按"减掉读过的条数"算**（读一半、跳着读都会算错），而是按位置重算：
   // 已读位置一动，未读的定义（msgSeq > readUpToSeq 的条数）就跟着变，位置是唯一的真相。
   //
@@ -389,7 +403,11 @@ function applyChannelRead(map: Map<string, SessionEntry>, event: AppEvent & { ty
   // 就是"介于旧已读位与最新一条之间"的条数，推高已读位最多把它清零。若新旧之间实际少于未读
   // 数（跳着读、平台序号有洞），剩下的部分会在她下一次 read_channel 时被一并归零——
   // 保守留一点，不凭空多减。而 read_channel 取回的永远是最新的若干条，不会因此丢掉内容。
-  map.set(sid, { ...prev, readUpToSeq: upToSeq, unread: 0 });
+  map.set(sid, {
+    ...prev,
+    ...(advancedPlatform ? { readUpToSeq: upToSeq, unread: 0 } : {}),
+    readThroughSeq: Math.max(previousThrough, through),
+  });
 }
 
 /** 排序的唯一实现：最近说话的排最前（她要的是"现在谁在那头"） */

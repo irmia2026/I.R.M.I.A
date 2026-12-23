@@ -49,8 +49,8 @@ import {
   MEMORY_READ_MAX_LINES,
 } from '../persona/memory-access.ts';
 import { formatScore } from '../persona/bm25.ts';
-import { buildMemoryIndex } from '../persona/memory-injection.ts';
-import { memoryReference, memoryView, type MemoryReference } from '../persona/memory-references.ts';
+import { buildMemoryIndex, findMemoryReferenceById } from '../persona/memory-injection.ts';
+import { MAX_MEMORY_INDEX_ENTRIES, memoryReference, memoryView, type MemoryReference } from '../persona/memory-references.ts';
 import { MEMORY_SEARCH_MAX_QUERY_CHARS, searchMemory } from '../persona/memory-search.ts';
 import { readMemoryDocument } from '../persona/memory-source.ts';
 import { listMemoryRevisions, readMemoryRevision } from '../persona/memory-history.ts';
@@ -91,6 +91,8 @@ export interface MemoryToolsOptions {
    * 而不是让它静默变成"机制设计里有、实现里没有"（§4.17 那条病）。
    */
   onAccess?: MemoryReadRecorder | undefined;
+  /** 当前轮受众；未传（旧/离线装配）保持原有可读行为，生产由宿主提供。 */
+  audience?: () => 'owner' | 'external';
 }
 
 /**
@@ -113,13 +115,17 @@ function resolveMemoryPath(dataDir: string, relPath: string): { abs: string; rel
 
 function resolveMemoryReference(
   dataDir: string, id: string, previous: MemoryReference | undefined, includeArchive: boolean,
+  preferredLine?: number,
 ): MemoryReference | undefined {
+  const covers = (ref: MemoryReference | undefined): ref is MemoryReference =>
+    ref !== undefined && (preferredLine === undefined || (preferredLine >= ref.line && preferredLine <= ref.endLine));
   const target = previous ? resolveMemoryPath(dataDir, previous.path) : null;
-  if (previous && target && readMemoryDocument(target.abs, target.root)?.hash === previous.fileHash) return previous;
+  if (previous && covers(previous) && target && readMemoryDocument(target.abs, target.root)?.hash === previous.fileHash) return previous;
   const find = (includeArchive: boolean) => buildMemoryIndex(dataDir, { full: true, trackView: false, includeArchive })
-    .entries.map(memoryReference).find(reference => reference?.id === id) ?? undefined;
-  if (previous?.archived === true) return find(true);
-  return find(false) ?? (includeArchive ? find(true) : undefined);
+    .entries.map(memoryReference).find(reference => reference?.id === id && covers(reference)) ?? undefined;
+  if (previous?.archived === true) return find(true) ?? findMemoryReferenceById(dataDir, id, true, preferredLine) ?? undefined;
+  return find(false) ?? (includeArchive ? find(true) : undefined)
+    ?? findMemoryReferenceById(dataDir, id, includeArchive, preferredLine) ?? undefined;
 }
 
 /** 三个入口的取值（`null` = 这个入口没被指定） */
@@ -260,6 +266,9 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
     timeoutMs: 10_000,
     async handler(rawArgs: unknown, ctx: ToolContext) {
       if (ctx.signal.aborted) return ABORTED_RESULT;
+      if (options.audience !== undefined && options.audience() !== 'owner') {
+        return fail(FS_ERROR_CODES.PATH_DENIED, '当前会话是外部受众，不能用 memory_read 读取私人记忆；请只在本人对话中回读。');
+      }
       const args = argsObject(rawArgs, 'memory_read');
       if (args === null) {
         return invalidArgs(
@@ -323,7 +332,7 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
       const view = snapshot(ctx.turn);
       if (id !== null) {
         if (!/^[a-f0-9]{20}$/u.test(id)) return invalidArgs('memory_read', 'id 应是读取或查询回执中的 20 位内容指纹。');
-        const found = resolveMemoryReference(dataDir, id, view.find(ref => ref.id === id), true);
+        const found = resolveMemoryReference(dataDir, id, view.find(ref => ref.id === id), true, entry.line ?? undefined);
         if (!found) return fail(FS_ERROR_CODES.NO_MATCH, '该条记忆已修改、删除或超出索引范围，请重新 query。');
         if (entry.path && !samePath(entry.path, found.path)) return invalidArgs('memory_read', 'path 与 id 指向的文件不一致。');
         const line = entry.line ?? found.line;
@@ -358,27 +367,32 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
         const n = nRes.value ?? MEMORY_QUERY_DEFAULT_N;
         if (entry.query.length > MEMORY_SEARCH_MAX_QUERY_CHARS) return invalidArgs('memory_read', 'query 最多 1000 字符，请缩短查询。');
         const search = searchMemory(dataDir, entry.query, { limit: n, includeArchive: args.archived === true });
+        const segmented = search.coverage?.mode === 'segmented'
+          ? `；已分段扫描 ${search.coverage.scanned} 条（${search.coverage.complete ? '覆盖完整' : '覆盖不完整，受文件或条目上限限制'}）`
+          : '';
         if (search.total === 0) {
           return ok('记忆索引现在是空的（她还没写过任何记忆）——没有相关的。');
         }
         if (search.results.length === 0) {
           // **不许编**：一个词都对不上就直说，并给出路
           return ok(
-            `没有相关的：「${entry.query}」在当次索引（${search.total} 条）里一个词都对不上。${search.incomplete ? '部分文件超出大小或条数上限，未完整索引。' : ''}`
+            `没有相关的：「${entry.query}」在当次索引（${search.total} 条）里一个词都对不上${segmented}。${search.incomplete ? '部分文件超出大小或条数上限，未完整索引。' : ''}`
             + '换个说法再试，或者用 safe_read 看 MEMORIES/ 目录里有哪些文件。',
           );
         }
         const rows = search.results.map(({ entry: e, reference: ref, score, match, index }) => {
           const pinned = e.pinned ? ' **!pinned**' : '';
-          let number = ref ? view.findIndex(item => item.id === ref.id) : index - 1;
-          if (ref && number < 0 && view.length < 5000) { number = view.length; view.push(ref); }
+          let number = ref
+            ? view.findIndex(item => item.id === ref.id && ref.line >= item.line && ref.line <= item.endLine)
+            : (index === null ? -1 : index - 1);
+          if (ref && number < 0 && view.length < MAX_MEMORY_INDEX_ENTRIES) { number = view.length; view.push(ref); }
           const excerpt = !match.excerpt || e.summary.includes(match.excerpt) ? '' : ` · ${match.excerpt}`;
           return `${number >= 0 ? number + 1 : '—'}. \`${e.path}:${e.line}\`${pinned} ${ref ? `id=${ref.id} ` : ''}`
             + `分数=${formatScore(score)} ${e.summary} · 命中行=${match.line}${excerpt}${ref?.archived ? ' [归档]' : ''}`;
         });
         return ok(
           `${rows.join('\n')}\n（共 ${search.total} 条里挑出 ${rows.length} 条；`
-          + `按相关度排序。核实原文用 id + line=命中行，跨轮勿用编号。${args.archived === true ? '包含归档，历史内容不保证仍然有效。' : ''}${search.incomplete ? '索引受容量上限限制，可用文件工具补查。' : ''}）`,
+          + `按相关度排序。核实原文用 id + line=命中行，跨轮勿用编号。${args.archived === true ? '包含归档，历史内容不保证仍然有效。' : ''}${search.incomplete ? '索引或文件受容量上限限制，覆盖不完整时可用文件工具补查。' : ''}${segmented}）`,
         );
       }
 

@@ -1107,6 +1107,8 @@ export interface ChannelSessionRow {
    * 缺席 = 这个会话她一次都没读过（那时照既有的"宁可多给一次"办，见 handler 的 `firstSight`）。
    */
   readUpToSeq?: number;
+  /** `readUpToSeq` 的事件 seq 版本：跨重启默认增量用这一格，旧宿主/旧夹具缺省时退回平台序号换算。 */
+  readThroughSeq?: number;
 }
 
 /**
@@ -1348,6 +1350,11 @@ export function readMarkOf(items: readonly ReadChannelItem[]): number {
   );
 }
 
+/** 这一屏真正展示到的最大事件 seq（所有来源；用于跨重启连续读，不与平台 msgSeq 混用）。 */
+export function readEventMarkOf(items: readonly ReadChannelItem[]): number {
+  return items.reduce((max, item) => Math.max(max, eventSeqOf(item)), 0);
+}
+
 /**
  * 她自己的行首标记（占"谁"那一格）。
  *
@@ -1393,7 +1400,7 @@ export function mentionAgeCellText(tsIso: string, nowMs: number, stale: boolean)
   const span = Number.isFinite(at) && Number.isFinite(nowMs) && nowMs >= at
     ? ageSpanText(nowMs - at)
     : '不知道多久';
-  return `【这条提及是${span}的${stale ? '——不是新消息' : ''}】`;
+  return `【${span} · ${stale ? '旧提及' : '点名你'}】`;
 }
 
 /**
@@ -1755,6 +1762,8 @@ export type ChannelReader = (
   sid: string,
   limit: number,
   before?: number,
+  /** 只看事件 seq 严格大于 after 的消息；此时取**最早**的 limit 条（默认增量按时间顺序补读）。 */
+  after?: number,
 ) => Promise<readonly ChannelMessageView[]>;
 
 /**
@@ -1776,7 +1785,7 @@ export type ChannelSpokenReader = (sid: string) => Promise<readonly ChannelSpoke
  *
  * 顺序不作要求（合批时由 `sortByTimeline` 排）。没接线 = 读不到动静，其余照旧。
  */
-export type ChannelNoticeReader = (sid: string, limit: number, before?: number) => Promise<readonly ChannelNoticeView[]>;
+export type ChannelNoticeReader = (sid: string, limit: number, before?: number, after?: number) => Promise<readonly ChannelNoticeView[]>;
 
 /**
  * 这个会话里**她做过什么**（`channel/self-action`：全员禁言、禁言、踢人、改群名、退群……）——
@@ -1789,7 +1798,7 @@ export type ChannelNoticeReader = (sid: string, limit: number, before?: number) 
  *
  * 顺序不作要求（合批时由 `sortByTimeline` 排）。没接线 = 读不到自己的动作，其余照旧。
  */
-export type ChannelSelfActionReader = (sid: string, limit: number, before?: number) => Promise<readonly ChannelSelfActionView[]>;
+export type ChannelSelfActionReader = (sid: string, limit: number, before?: number, after?: number) => Promise<readonly ChannelSelfActionView[]>;
 
 /**
  * 外部内容的渲染器：一条消息 → 一个 `[external_event …]` 包裹。
@@ -1909,6 +1918,35 @@ export const READ_CHANNEL_MAX_LIMIT = 100;
  *     无游标 ⇒ `READ_CHANNEL_DEFAULT_LIMIT`（20）——两档混用会让页脚说的数与实发条数对不上。
  */
 export const READ_CHANNEL_PAGE_SIZE = 15;
+
+/**
+ * read_channel 回执的硬预算：按字符数（含头尾格式），不是只数行。
+ * 以前只限行数，长消息 / 几十条自己的发言 / 附件直链仍可让一次回执上万字。
+ * 单条正文另限，避免一条超长转发把整屏挤成一条。
+ */
+export const READ_CHANNEL_MAX_RESULT_CHARS = 2400;
+export const READ_CHANNEL_MAX_ITEM_CHARS = 600;
+/** 单行硬上限：昵称/附件名/附件数量都来自外部，不能靠总预算的裸切片保护安全框。 */
+export const READ_CHANNEL_MAX_LINE_CHARS = 1600;
+const READ_CHANNEL_MAX_FIELD_CHARS = 120;
+
+function clipReadChannelText(text: string): string {
+  const flat = text.replace(/\s+/gu, ' ').trim();
+  if (flat.length <= READ_CHANNEL_MAX_ITEM_CHARS) return flat;
+  return `${flat.slice(0, READ_CHANNEL_MAX_ITEM_CHARS)}…（原文 ${flat.length} 字，已截断；回执单条上限 ${READ_CHANNEL_MAX_ITEM_CHARS} 字）`;
+}
+
+function clipReadChannelField(text: string, max = READ_CHANNEL_MAX_FIELD_CHARS): string {
+  const flat = text.replace(/\s+/gu, ' ').trim();
+  const chars = [...flat];
+  return chars.length <= max ? flat : `${chars.slice(0, Math.max(0, max - 1)).join('')}…`;
+}
+
+function boundReadLine(line: string): string {
+  const chars = [...line];
+  return chars.length <= READ_CHANNEL_MAX_LINE_CHARS
+    ? line : `${chars.slice(0, READ_CHANNEL_MAX_LINE_CHARS - 1).join('')}…`;
+}
 
 /**
  * 往回翻页的游标：**事件 seq**（`ChannelMessageView.seq` / `ChannelSpoken.seq`，
@@ -3329,7 +3367,6 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     const account = shortAccountOf(channel);
     return { channel, chatType, chatId, ...(account === undefined || account === '' ? {} : { account }) };
   };
-  const usesChannelRefs = (channel: string): boolean => shortRefs !== null && channel === QQ_CHANNEL_NAME;
   const registerSessionAlias = (channel: string, chatType: string, chatId: string): string | undefined => {
     if (shortRefs === null) return undefined;
     const account = shortAccountOf(channel);
@@ -3405,23 +3442,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   const readState = new Map<string, {
     /** "她已经看到哪了"：上一屏给她看过的**最大事件 seq**（未读与"有没有新东西"的唯一判据） */
     seq: number;
-    /** 上一屏要了多宽的窗口（只用于"这一轮读了第几次"那句措辞，不参与任何判定） */
+    /** 上一屏的 limit（观测用；不参与是否新消息的判定） */
     limit: number;
-    /**
-     * 上一屏之后**还有多少条没给她的未读**（"另有 N 条你还没看"那句话的判据）。
-     *
-     * 为什么要记它：同一批未读连读两次，那句话一个字都没变——重复说一遍就是白花她的注意力
-     * （与"没有新消息"那条闸同一个理由）。N 变了说明又来了她没看到的新话，那时**要**照说。
-     */
-    pending: number;
-    /**
-     * 页脚那个落点：**"这一屏之前、一条都还没给她看过"的那一段的下界**（＝下一页的 `before`）。
-     *
-     * 为什么必须记在状态里：默认那一屏只挑提及，而"取数下界"与"给过她哪儿"是两件事。
-     * 不记它就只能拿"看到的"或"取到的"去猜，两种猜法都会出错——前者会**跳过取数窗口里
-     * 没给她的那几条**（空洞），后者会把已给过的再摆一遍（重复）。
-     */
-    pageBelow: number;
   }>();
   /**
    * 本进程里"上一次为她写下的已读位"（`sid → upToSeq`）——**只用来挡住同值的重复写入**。
@@ -3433,7 +3455,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
    *
    * 它是缓存，不是账：账仍在日志里（重启后靠 `durableReadMark` 那条路兜住）。
    */
-  const writtenReadMarks = new Map<string, number>();
+  const writtenReadMarks = new Map<string, { upToSeq: number; upToEventSeq: number }>();
   /**
    * 「上次查看读到哪」——**从日志读回来的那一份**（v67，跨重启的唯一来源）。
    *
@@ -3458,6 +3480,16 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     } catch {
       // 读会话簿是**宿主**的动作：它抛了就当作"这次拿不到水位"（退回"宁可多给一次"），
       // 而不是让整次读取失败——她要看的是消息，水位那条路不该把这个动作拖垮。
+      return 0;
+    }
+  };
+  /** 事件级持久水位；旧日志由 sessions.applyChannelRead 回填为 channel/read 事件自身 seq。 */
+  const durableReadThrough = (sid: string): number => {
+    if (channelSessions === null) return 0;
+    try {
+      const mark = channelSessions().find((it) => it.sid === sid)?.readThroughSeq ?? 0;
+      return Number.isSafeInteger(mark) && mark > 0 ? mark : 0;
+    } catch {
       return 0;
     }
   };
@@ -3512,7 +3544,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     refContext: { channel: string; chatType: string; chatId: string } | null = null,
     deliveredRefs?: Set<string>,
   ): string[] => {
-    const refsActive = shortRefs !== null && refContext !== null && refContext.channel === QQ_CHANNEL_NAME;
+    const refsActive = shortRefs !== null && refContext !== null && refContext.channel !== '';
     const refScope: ShortRefScope | null = refsActive
       ? shortScopeOf(refContext.channel, refContext.chatType, refContext.chatId)
       : null;
@@ -3520,6 +3552,13 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       ? shortRefs.registerMember({ ...refScope!, raw }) : '';
     const messageRefOf = (raw: string): string => refsActive && raw !== ''
       ? shortRefs.registerMessage({ ...refScope!, raw }) : '';
+    const quotedRefOfText = (text: string): string => {
+      if (!refsActive) return text;
+      return text.replace(/^\[引用 #([^\]\s]+)\]\s*/u, (whole, raw: string) => {
+        const ref = messageRefOf(raw);
+        return ref === '' ? whole : `[引用 ·${ref}] `;
+      });
+    };
     const attachmentRefOf = (
       messageId: string, index: number,
       attachment: { type: string; url?: string; name?: string; fileId?: string },
@@ -3572,7 +3611,6 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     const actionNamer: SelfActionNamer = (chatSid) => resolveChannelName?.(chatSid) ?? null;
     // 每次渲染现读一次（"我是谁"是运行期长出来的；收快照会让这一行永远写成 id 锚）
     const noticeSelfIds = new Set(selfIdsOf());
-    const notes: string[] = [];
     /**
      * 两个**整批**才说一次的计数（逐行缀一句太贵，而这两件都是"整个框"的事）：
      *   · `addressOnly` = 框里有"只给了地址"的图（默认那条路）⇒ 框后指一次"怎么自己看"；
@@ -3627,7 +3665,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       if (isChannelSpoken(item)) {
         // 她的行：`（我）` 占"谁"那一格，后面是她说的完整文本（一次 speak 的所有气泡拼在一起，
         // 不论几十条都只占这一行）。正文同样压成一行——换行会把"一行一条"这条预算结构打破。
-        const spoken = item.text.replace(/\s+/gu, ' ').trim();
+        const spoken = clipReadChannelText(item.text);
         /**
          * 行尾那个 id 单元：**她这一行也印**（与别人的行同一个形态、同一个判据）。
          *
@@ -3644,7 +3682,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             : `${MESSAGE_ID_MARK}${item.messageId}`)
           : '';
         if (spokenId !== '') idCount += 1;
-        lines.push(`${at}${when} ${SELF_SPEAK_LABEL}：${spoken}${spokenId}${mentionTail}`);
+        lines.push(boundReadLine(`${at}${when} ${SELF_SPEAK_LABEL}：${spoken}${spokenId}${mentionTail}`));
         continue;
       }
       if (isChannelNotice(item)) {
@@ -3661,7 +3699,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          */
         const notice = noticeLineText(item, noticeNamer, noticeSelfIds);
         if (notice === null) continue;
-        lines.push(`${at}${when} ${notice}${mentionTail}`);
+        lines.push(boundReadLine(`${at}${when} ${notice}${mentionTail}`));
         continue;
       }
       if (isChannelSelfAction(item)) {
@@ -3675,20 +3713,22 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          * 不认识的 `action` ⇒ `selfActionLineText` 照摆**协议原名**（不编中文动作名）；
          * 名字查不到 ⇒ 那一格写成一个如实锚（`一个群聊（…6782）`）。两条都是"宁可难看，不可编"。
          */
-        lines.push(`${at}${when} ${SELF_SPEAK_LABEL}：${selfActionLineText(item, actionNamer)}${mentionTail}`);
+        lines.push(boundReadLine(`${at}${when} ${SELF_SPEAK_LABEL}：${selfActionLineText(item, actionNamer)}${mentionTail}`));
         continue;
       }
-      const showId = memberIds && anchor.channel === QQ_CHANNEL_NAME &&
+      const showId = memberIds && (refsActive || anchor.channel === QQ_CHANNEL_NAME) &&
         (anchor.chatType === 'group' || anchor.chatType === 'group-at') && item.person;
       let label: string;
-      if (refsActive && (anchor.chatType === 'group' || anchor.chatType === 'group-at') && item.person) {
+      const isGroupLabel = anchor.chatType === 'group' || anchor.chatType === 'group-at';
+      if (refsActive && item.person) {
         const memberRef = memberRefOf(item.person);
         const named = (resolvePersonName?.(item.person) ?? '').trim();
         const nick = (item.nickname ?? '').trim();
-        const shownName = named !== '' ? named : nick;
-        label = showId
+        const shownName = clipReadChannelField(named !== '' ? named : nick, 80);
+        // 群聊按需给 uN；单聊没有 group 命令入口，但仍给成员短引用，避免回执退回原始 QQ 号。
+        label = showId || !isGroupLabel
           ? (shownName === '' ? memberRef : `${shownName} ${memberRef}`)
-          : (named !== '' ? named : nick !== '' ? nick : memberRef);
+          : (shownName !== '' ? shownName : memberRef);
       } else {
         label = alias(item.person, item.nickname) + (showId ? ' [user_id='+item.person+']' : '');
       }
@@ -3718,7 +3758,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             }
             const label = a.type.startsWith('audio/') || a.type === 'record' ? '语音'
               : a.type.startsWith('video/') || a.type === 'video' ? '视频' : '文件';
-            return `[${label}${a.name === undefined || a.name === '' ? '' : ` ${a.name}`} ${alias}]`;
+            const fileName = clipReadChannelField(a.name ?? '', 80);
+            return `[${label}${fileName === '' ? '' : ` ${fileName}`} ${alias}]`;
           }
           if (!isImageAttachment(a)) {
             const url = typeof a.url === 'string' ? a.url.trim() : '';
@@ -3728,7 +3769,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
               : fileId === ''
                 ? ''
                 : `（file_id: ${fileId}）`;
-            return `［文件${a.name === undefined ? '' : ` ${a.name}`}${where}］`;
+            const fileName = clipReadChannelField(a.name ?? '', 80);
+            return `［文件${fileName === '' ? '' : ` ${fileName}`}${where}］`;
           }
           const fact = facts?.[imageAt];
           imageAt += 1;
@@ -3741,7 +3783,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           return imageCellText(a, fact);
         })
         .join('');
-      const text = item.text.replace(/\s+/gu, ' ').trim();
+      const shownMessageId = refsActive && item.messageId !== ''
+        ? messageRefOf(item.messageId) : item.messageId;
+      const text = clipReadChannelText(quotedRefOfText(item.text));
       /**
        * 行尾那个 id 单元：`·m<平台消息 id>`（判据见上面 `printIds`）。
        *
@@ -3764,85 +3808,20 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
        * `d.messageId`，而适配器对没有 `message_id` 的消息一律 `return null` 不落库），
        * 这里只是"给不出就不摆"这条既有纪律的第二道。
        */
-      const shownMessageId = refsActive && item.messageId !== ''
-        ? messageRefOf(item.messageId) : item.messageId;
       const idCell = printIds && shownMessageId !== ''
         ? (refsActive ? `·${shownMessageId}` : `${MESSAGE_ID_MARK}${shownMessageId}`)
         : '';
-      if (idCell !== '') idCount += 1;
-      lines.push(`${at}${when} ${label}：${attach}${text}${idCell}${mentionTail}`);
-      // 判过注入的那条：框架那句话**留在框外**（框里是别人的话，框外才是框架说的话）。
-      // 原来每条一个框、预警就挂在各自框外；现在整批一个框，所以它们统一排在框后，
-      // 各自带上"哪一条"的坐标——归属没丢，字数省下来了。
-      const note = (item as { flaggedNote?: string }).flaggedNote;
-      if (typeof note === 'string' && note.trim() !== '') notes.push(`· ${when} ${label}：${note.trim()}`);
+      lines.push(boundReadLine(`${at}${when} ${label}：${attach}${text}${idCell}${mentionTail}`));
+      // 示警只在原消息第一次出现时的框外提醒（render.ts）；read_channel 回读不重印。
     }
     lines.push(EXTERNAL_EVENT_CLOSE);
-    /**
-     * 行尾那个 `·m<id>` 是什么 —— **框外**说一次（2026-10-12）。
-     *
-     * 为什么落在这里而不是 `read_channel` 的 `description` 里：`description` 与 `parameters`
-     * 属于 `parameters` / `tools` 段，**逐字节进每一条请求**，改它们 = 一次全 miss
-     *（≈9.6 万 token）且必须同批递 `RENDER_VERSION` + 用户批（判据见 `mcp-entry.ts:58-61`）。
-     * 而这一段是**工具结果**的一部分，只在被调用的那一次付、进的是 `input` ——
-     * 与 `mcp-entry.ts` 那句"要加说明就往 `list` 的回执里加"是同一条纪律。
-     *
-     * 为什么必须说这一句：`·m` 是个**新符号**，而这一屏会永远留在历史里。不说，
-     * 她下一次读到 `·m-754521710` 时只能猜"m 后面这串是什么、能不能用、怎么用"——
-     * 那正是这次要消掉的那类猜测。两句都只说**事实**：它是什么、它不能用在哪。
-     */
-    if (idCount > 0 && anchor.channel === QQ_CHANNEL_NAME) {
-      lines.push(refsActive
-        ? '（·m 是短消息引用（如 m81），uN 是本群成员引用，aN 是附件引用；可直接填进消息/群管理 command 的参数，或交给 http_download / vision_read。短引用只在本会话/账号有效，跨群、跨账号、错类型或过期会被拒绝并提示重新读取。）'
-        : '（·m 后是原始平台消息 ID。官机群消息 2 分钟内可用 message.recall 申请撤回，受群权限限制。）');
-    } else if (idCount > 0) {
-      lines.push(`（行尾 ·m 后面那串是这一条的平台消息 id（这一屏 ${idCount} 条带它，别人的` +
-        '和你自己发的都在内）：要撤哪条、要查哪条，用的就是它。别猜——猜错就是撤掉别人的话。');
-    }
-    /**
-     * 行首 `▶` 与行尾那格提及年龄 —— **框外**说一次（v67；同 `·m` 那条纪律：新符号必须先解释）。
-     *
-     * 为什么非说不可（2026-10-17 用户第二条口径）：她的病害是"**以为有人在前面 at 了自己**"，
-     * 于是往回想、往前翻。实测 426 次提及唤醒里，62% 的后续读取回执**一个 `▶` 都没有**；
-     * 而给了标记的那些，行上只有一个 `MM-DD HH:MM`——那答"什么时候"，**答不了"多久之前"**，
-     * 她没法一眼判"这条是刚叫我的，还是几天前就有的"。这一格就是补上那一个判断。
-     *
-     * 旧提及单说一句（`staleMentionRows > 0` 才出现）：那是唯一会被误当成"刚有人叫我"的东西，
-     * 措辞直接说破"不是你上次看过之后的新消息"——**它不在"新的"计数里**（见 handler 那一行）。
-     */
-    if (mentionRows > 0) {
-      lines.push('（行首 ▶ 是"这一条点了你"；行尾【这条提及是 …… 的】是它离现在多久。'
-        + (staleMentionRows > 0
-          ? `这一屏有 ${staleMentionRows} 条写着"不是新消息"——那是**你上次看过之前**就有的旧提及，`
-            + '不要当成刚有人叫你，也算不进"新消息"的条数。'
-          : '')
-        + '）');
-    }
-    // 只给了地址的那些图：一次性说清"为什么只有地址、想看得走哪条路"。
-    // 为什么必须说：地址是**临时直链**（腾讯富媒体带 rkey，过期后服务端拒绝下载），而这一屏
-    // 会永远留在历史里——不说这一句，她下一次读到这一行时只会以为图还在那儿。
-    // 措辞与唤醒那条路的附件行同源（render.ts 的 renderAttachments："想看就现在下载"）。
-    if (addressOnly) {
-      lines.push('（框里的图只给了地址：那是临时直链，过期就取不到了——想看就把地址交给 '
-        + 'http_download 存下来，再 vision_read 读那个文件。）');
-    }
-    if (refsActive && attachmentRefsUsed) {
-      lines.push('（aN 是附件短引用：要下载用 http_download({url:"aN", dest_path:"downloads/…"})，要识图用 vision_read({paths:["aN"]})；过期就重新 read_channel。）');
-    }
-    // 名额用完的那些：如实报数（地址都在各自那一行里，一条都没丢）。判据是这一屏自己数出来的
-    // `overCount`——它由宿主按**这一次读**的名额标记（见 real-loop 的 `contextImageBudget`）。
-    // 这一句**自带出路**（不复用上面那句）：超上限的那一屏可能一张"只给地址"的图都没有，
-    // 指过去会指个空（"地址都在各自那一行里"是这里唯一必须说清的事）。
-    if (overCount > 0) {
-      lines.push(`（其中 ${overCount} 张图这次没带进上下文：一次读带不了那么多——`
-        + (refsActive ? '短引用都在各自那一行里，想看就用 aN 交给 http_download 或 vision_read。'
-          : '地址都在各自那一行里，想看就把地址交给 http_download 存下来，再 vision_read 读那个文件。')
-        + '）');
-    }
-    if (notes.length > 0) {
-      lines.push(`框架对其中 ${notes.length} 条的提示（不属于框里的内容）：`);
-      lines.push(...notes);
-    }
+    // 图例（·m / uN / aN / ▶ / 图片直链等）在 SELF_BRIEF 说明一次。
+    // 回执不再每次重复图例，也不再重印原消息旁已经给过的框架提示。
+    void mentionRows;
+    void staleMentionRows;
+    void addressOnly;
+    void attachmentRefsUsed;
+    void overCount;
     return lines;
   };
 
@@ -3928,12 +3907,10 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   const readChannel: ToolDefinition = {
     name: 'read_channel',
-      description:
-      '看某个会话的消息（**也包括你自己说过的**，行首 `（我）`）。'
-      + '不给 sid 则列出全部会话（未读、最后活跃、在聊什么）。'
-      + '默认只给**上次查看之后**的新消息，没有就明说，看过的标记已读。'
-      + '想看更早的自己给 before，翻历史不改已读。'
-      + '提及行带 ▶ 与相对时间、旧的写明"不是新消息"。想接着说就 speak。',
+    description:
+      '看会话消息（含你的，行首（我））。不给 sid 列会话。'
+      + '默认给上次查看之后的新消息，没有就明说，看过标已读；想看更早给 before，不改已读。'
+      + '回执每次有行数、总字数上限，还有未读就照下一步接着读。▶=点名你。想接着说就 speak。',
     parameters: {
       type: 'object',
       properties: {
@@ -3948,7 +3925,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         },
         limit: {
           type: 'integer', minimum: 1, maximum: READ_CHANNEL_MAX_LIMIT,
-          description: `默认 ${READ_CHANNEL_DEFAULT_LIMIT} 行，翻页 ${READ_CHANNEL_PAGE_SIZE} 行。自己的发言也占行，一次回复合为一行。`,
+          description: `行数上限：默认 ${READ_CHANNEL_DEFAULT_LIMIT}，翻页 ${READ_CHANNEL_PAGE_SIZE}；另有总字数硬上限 ${READ_CHANNEL_MAX_RESULT_CHARS}，自己发言也占行。`,
         },
       },
       required: [],
@@ -4000,7 +3977,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         const displaySid = resolvedInput.displaySid;
         const refChannel = resolvedInput.channel;
         const refChatId = resolvedInput.chatId;
-        const lookup = args['member_ids'] === true && parsed.namespace === 'qq' && parsed.chatType === 'group';
+        const lookup = args['member_ids'] === true && (parsed.chatType === 'group' || parsed.chatType === 'group-at');
         const effectiveCursor = cursor ?? (lookup ? {before: Number.MAX_SAFE_INTEGER} : null);
         // 缺省值**按分支给**（2026-10-23，v80 同代补的那一笔）：翻页模式一页 = `READ_CHANNEL_PAGE_SIZE`，
         // 默认那一屏 = `READ_CHANNEL_DEFAULT_LIMIT`。为什么必须分开：默认那一屏的页脚报的就是
@@ -4012,435 +3989,211 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           effectiveCursor === null ? READ_CHANNEL_DEFAULT_LIMIT : READ_CHANNEL_PAGE_SIZE,
         );
         /**
-         * 写一笔已读位——**这个工具里唯一的写入处**（2026-10-24）。
-         *
-         * 为什么收成一处：用户报的 bug 原话是「一旦 `read_channel` 过对应的群聊之后，就不把未读
-         * 标签取消掉了」。查下来的机械原因是**写入点只有一个分支有**（默认那一屏摆出了东西时），
-         * 而另外两条"她同样读过了"的路一笔都不写：
-         *   · **没有新消息**那一条（她刚确认过"这儿没有新东西"——这条确认本身就是已读）；
-         *   · **翻页翻到了最新**那一页（翻旧话不该动已读，但翻到最新就是读过了）。
-         * 界面那一栏算的是 `msgSeq > readUpToSeq` 的条数（`channel/sessions.ts`），已读位不动它
-         * 就永远停在旧水位上——实测用户截图上 418 / 1151 / 510 / 392 那几个群全是这个形状。
-         *
-         * 两条纪律：
-         *   • **只增不减**（`applyChannelRead` 同一条）：已读位是一个位置，"推进"只有一种写法；
-         *   • **只推到她确实看过的那一段**（各调用点自己算，见 `readMarkOf`）：翻旧话、没摆下的
-         *     那些都不许被这一笔顺手标成已读。
+         * 已读位只进不退、同一个位置不写第二遍。只记录**真正展示给她**的那一段。
+         * 翻历史 / member_ids 查询 / 仅旧提及的复查都不动已读。
          */
-        const markReadUpTo = (upToSeq: number): void => {
+        const markReadUpTo = (upToSeq: number, upToEventSeq: number): void => {
           if (lookup) return;
-          if (!(upToSeq > 0)) return;
-          writtenReadMarks.set(sid, Math.max(writtenReadMarks.get(sid) ?? 0, upToSeq));
-          emit('channel/read', { sid, upToSeq } satisfies ChannelReadPayload);
+          if (!(upToSeq > 0) && !(upToEventSeq > 0)) return;
+          const previous = writtenReadMarks.get(sid) ?? { upToSeq: 0, upToEventSeq: 0 };
+          const persisted = { upToSeq: durableReadMark(sid), upToEventSeq: durableReadThrough(sid) };
+          const platform = Math.max(upToSeq, previous.upToSeq, persisted.upToSeq);
+          const eventSeq = Math.max(upToEventSeq, previous.upToEventSeq, persisted.upToEventSeq);
+          if (platform <= Math.max(previous.upToSeq, persisted.upToSeq)
+            && eventSeq <= Math.max(previous.upToEventSeq, persisted.upToEventSeq)) return;
+          writtenReadMarks.set(sid, { upToSeq: platform, upToEventSeq: eventSeq });
+          emit('channel/read', {
+            sid, upToSeq: platform,
+            ...(eventSeq > 0 ? { upToEventSeq: eventSeq } : {}),
+          } satisfies ChannelReadPayload);
         };
+
+        const refContext = { channel: refChannel, chatType: parsed.chatType, chatId: refChatId };
+
         /**
-         * 同上，但**只在它比已知水位更新时才写**——给两条"她确认过、但可能什么都没推进"的路用
-         * （没有新消息 / 翻页翻到最新）。同一个位置不写第二笔：那是事实，不是草稿纸。
-         *
-         * 已知水位取"会话簿"与"本进程写过"里更高的那个：前者是**账**（跨重启），后者补上
-         * 宿主那一拍还没折到的空档（CLI 与一部分用例里会话簿甚至没接线）。
-         *
-         * 为什么默认那一屏不走这一支：c2c 的平台序号**恒为 1**，那里的"摆出了新消息"与
-         * "位置推进了"本来就是两件事（`msgSeq` 推不动，但那一屏确实给过她）。它照旧每次都记。
+         * 按「行数 + 总字数」双预算从候选集里选一屏。
+         * prefix = 默认增量：从最早未读往新读（读过哪里是连续水位，不漏消息）。
+         * suffix = 翻历史 / 首次取最近 / member_ids 查询：从最新往旧选。
          */
-        const advanceReadUpTo = (upToSeq: number): void => {
-          if (lookup) return;
-          if (!(upToSeq > 0)) return;
-          if (upToSeq <= Math.max(durableReadMark(sid), writtenReadMarks.get(sid) ?? 0)) return;
-          markReadUpTo(upToSeq);
+        const renderBounded = async (
+          candidates: readonly ReadChannelItem[],
+          options: {
+            fromEnd: boolean;
+            memberIds: boolean;
+            watermark: number;
+            mentioned?: ReadonlySet<number>;
+            fallbackAnchor?: ChannelMessageView | undefined;
+          },
+        ): Promise<{ display: ReadChannelItem[]; lines: string[]; anchor: ChannelMessageView } | null> => {
+          const maxCount = Math.min(limit, candidates.length);
+          const initialRefs = [...deliveredAttachmentRefs];
+          // 从最大候选往下试：短引用的注册顺序跟时间正序一致（不会因为先试一条
+          // 最新消息而把 m1 分给最新、把旧消息倒着编号）。
+          for (let count = maxCount; count >= 1; count -= 1) {
+            deliveredAttachmentRefs.clear();
+            for (const alias of initialRefs) deliveredAttachmentRefs.add(alias);
+            const pickedRaw = options.fromEnd
+              ? candidates.slice(candidates.length - count)
+              : candidates.slice(0, count);
+            const picked = await resolveReadChannelFiles(pickedRaw);
+            const pickedAnchor = picked.find((item): item is ChannelMessageView => isExternalMessage(item))
+              ?? picked.find((item) => isChannelNotice(item) || isChannelSelfAction(item))
+              ?? options.fallbackAnchor;
+            if (pickedAnchor === undefined) return null;
+            // notice / self-action 也带 channel/chatType/chatId：旧实现同样用它们当框的锚。
+            const anchor = pickedAnchor as ChannelMessageView;
+            const lines = renderReadBatch(
+              picked, sessionEntryOf(anchor), anchor, options.mentioned, {
+                nowMs: readAtMs,
+                watermark: options.watermark,
+              }, options.memberIds, refContext, deliveredAttachmentRefs,
+            );
+            // 约 300 字留给头行 + 下一步；正文块实际长度仍以最终字符串复核。
+            if (lines.join('\n').length <= READ_CHANNEL_MAX_RESULT_CHARS - 300 || count === 1) {
+              return { display: [...picked], lines, anchor };
+            }
+          }
+          return null;
         };
-        // ── ① 翻页模式：给游标 ⇒ 读**全部历史**，一页 15 条；**只翻旧话时一个字都不动已读** ──
+
+        const finishBounded = (
+          header: string,
+          parts: { display: ReadChannelItem[]; lines: string[]; anchor: ChannelMessageView },
+          next: readonly string[],
+        ): ToolHandlerResult => {
+          const full = [
+            `${displaySid} · ${whereOf(parts.anchor)}`,
+            header,
+            '',
+            ...parts.lines,
+            ...(next.length === 0 ? [] : ['', ...next]),
+          ].join('\n');
+          // 兜底：正常路径在 renderBounded 已按预算收过，这里保证任何异常长行都不会突破硬上限。
+          return finishRead(okResult(full.length <= READ_CHANNEL_MAX_RESULT_CHARS
+            ? full
+            : `${full.slice(0, READ_CHANNEL_MAX_RESULT_CHARS - 1)}…`));
+        };
+
+        // ── ① 翻历史 / member_ids 查询：不改已读，不动增量状态 ──
         if (effectiveCursor !== null) {
-          const messages = await channelReader(sid, limit, effectiveCursor.before);
-          // 游标是**记在日志里的事实**（事件 seq），但"这个会话里没有比它更早的了"与
-          // "这个游标根本不属于这个会话/已经过期"从这一侧看不出区别——所以两句话一起给，
-          // 并**明确指路**：空结果与"到头了"是两件完全不同的事，不许让它静默地看起来像后者。
+          const fetchLimit = limit + 1;
+          const cursorBefore = effectiveCursor.before;
+          const messages = await channelReader(sid, fetchLimit, cursorBefore);
           if (messages.length === 0) {
             return okResult(
-              (lookup && args['before'] == null ? `${displaySid} 暂无群消息。` : `${displaySid} 里没有比 ${cursorText(effectiveCursor.before)} 更早的了。`)
-              + '——要么你已经翻到头（最早那条就在前面那一屏），要么这个游标不属于这个会话/已经过期。'
-              + `想确认现在有什么，就不带 before 读一次（默认那一屏给"上次查看之后"的新消息）。`,
+              (lookup && args['before'] == null ? `${displaySid} 暂无群消息。` : `${displaySid} 没有更早的消息了（或游标已过期）。`)
+                + '想看当前的新消息就不带 before 读一次。',
             );
           }
-          const spoken = channelSpokenReader === null ? [] : await channelSpokenReader(sid);
-          // 群里动静（notice）也按**同一个游标**切：翻页翻的是"这段历史"，不是"别人说的话"
-          //（时间轴只有一条，见 mergeChannelSpeech）。没接线就是空。
-          const notices = channelNoticeReader === null
-            ? []
-            : await channelNoticeReader(sid, limit, effectiveCursor.before);
-          // 她自己的动作（「我做过」）也按同一个游标切：翻页翻的是"这段历史"
-          const actions = channelSelfActionReader === null
-            ? []
-            : await channelSelfActionReader(sid, limit, effectiveCursor.before);
-          // 她自己的行也按**同一个游标**切：翻页翻的是"这段历史"，不是"别人说的话"
-          //（时间轴只有一条，见 mergeChannelSpeech）
-          const pool = sortByTimeline([
-            ...messages,
-            ...notices,
-            ...actions,
-            ...spoken.filter((item) => eventSeqOf(item) < effectiveCursor.before),
-          ]);
-          const batch = await resolveReadChannelFiles(mergeChannelSpeech(
-            pool.filter((item): item is ChannelMessageView | ChannelNoticeView | ChannelSelfActionView =>
-              !isChannelSpoken(item)),
-            pool.filter(isChannelSpoken),
-            limit,
-          ));
-          // ⚠️ **翻旧话不 emit `channel/read`、也不动 readState**：往回翻旧消息既不能把已读位置
-          // 退回去、也不能把旧消息重新标成未读（"已读"只按"读到最新"推进，见 sessions.ts 的
-          // applyChannelRead）。这是用户 2026-10-08 那条口径的落点。
-          //
-          // **但"翻到了最新"是例外**（2026-10-24 用户报的那个 bug）：原来这一支一刀切"一个字都
-          // 不动已读"，于是「她手里那个游标已经指在最新之后（比如抄了上一屏页脚、而那一屏就是
-          // 最近的一屏）」时，这一页明明把最新一条摆给她看了，未读标签照旧不退——直到又有新消息
-          // 来才跟着动（用户原话：「直到再次有未读消息」）。判据只有一个：
-          // **这一页里有没有"该会话最新一条"**。有 ⇒ 推已读位；没有（纯往回翻旧话）⇒ 照旧不推。
-          //
-          // 判"最新"为什么要再取一次（`limit=1`）：游标是事件 seq，"比游标更早"与"是不是最新"
-          // 是两个问题——`before` 只答前一个。这一取只在翻页这一支发生（实测两个月里 23 次），
-          // 默认那一屏一次都不多花。
-          const newest = await channelReader(sid, 1);
-          const newestSeq = newest.length === 0 ? 0 : eventSeqOf(newest[newest.length - 1]!);
-          const coversLatest = newestSeq > 0
-            && batch.some((item) => isExternalMessage(item) && eventSeqOf(item) >= newestSeq);
-          const pagedUpTo = lookup ? 0 : (coversLatest ? readMarkOf(batch) : 0);
-          if (pagedUpTo > 0) advanceReadUpTo(pagedUpTo);
-          //
-          // 点名例外**两条路都适用**：翻页看到的那几条里点了她的，图同样按现有准入装配
-          // （一次翻页最多带几张由宿主按这次读的名额定，见 real-loop 的 contextImageBudget）。
-          attachAimedImages(batch);
-          return finishRead(okResult([
-            (lookup && args['before'] == null ? `${displaySid} 最近 ${batch.length} 条` : `${displaySid} 从 ${cursorText(effectiveCursor.before)} 往前 ${batch.length} 条`)
-            // 回执要如实说这一次到底动没动已读位：动了却说"翻页不改已读"是骗她，
-            // 她会据此以为自己还得再读一次（这正是"反复核对"那条路的起点）
-            + (pagedUpTo > 0
-              ? `（本机时间，正序；**这一页到最新了，已读位已推到 seq=${pagedUpTo}**）· ${whereOf(messages[0]!)}`
-              : `（本机时间，正序；**翻页不改已读**）· ${whereOf(messages[0]!)}`),
-            // 翻页那一屏**不加提及标记**（`mentioned` 缺席 = 空集）：往回翻是"她主动去看一段历史"，
-            // 那一屏里点了她的话不构成"现在有人在叫她"——加了标记反而会把旧 @ 说成新的。
-            // 所以年龄格在这里也不出现（`watermark: 0` 让"哪条算旧"这个判据无事可做）。
-            ...renderReadBatch(batch, sessionEntryOf(messages[0]!), messages[0]!, undefined, {
-              nowMs: readAtMs,
-              watermark: 0,
-            }, args['member_ids'] === true, { channel: refChannel, chatType: parsed.chatType, chatId: refChatId },
-            deliveredAttachmentRefs),
-            // 这一屏之后还有没有更早的？宿主只回"最近 limit 条"，**它不回"是不是到日志开头了"**
-            // （`readChannelMessages` 的窗口语义），所以判据取保守的那一侧：这一屏**装满了**
-            // （`pool` 有 limit 条以上）就照实说"想接着往回翻"——多说一句的代价是白翻一次，
-            // 而少说一句的代价是**她以为到头了**，那一段就再也看不见了。
-            pagingFooter({
-              nextBefore: eventSeqOf(batch[0]!),
-              more: pool.length >= limit,
-              // "装不下了"就如实提醒她把 limit 调大——一页 15 条是**默认**，上限是 100
-              truncated: pool.length > limit,
-              limit,
-            }),
-          ].join('\n')));
+          const spoken = channelSpokenReader === null ? [] : (await channelSpokenReader(sid))
+            .filter((item) => eventSeqOf(item) < cursorBefore);
+          const notices = channelNoticeReader === null ? [] : (await channelNoticeReader(sid, fetchLimit, cursorBefore))
+            .filter((item) => eventSeqOf(item) < cursorBefore);
+          const actions = channelSelfActionReader === null ? [] : (await channelSelfActionReader(sid, fetchLimit, cursorBefore))
+            .filter((item) => eventSeqOf(item) < cursorBefore);
+          const all = sortByTimeline([...messages, ...notices, ...actions, ...spoken]);
+          const parts = await renderBounded(all, {
+            fromEnd: true,
+            memberIds: args['member_ids'] === true,
+            watermark: 0,
+            fallbackAnchor: messages[0],
+          });
+          if (parts === null) return okResult('没有可展示的消息。');
+          const rawFull = messages.length >= fetchLimit || notices.length >= fetchLimit || actions.length >= fetchLimit;
+          const moreOlder = rawFull || parts.display.length < all.length;
+          const header = lookup
+            ? `最近 ${parts.display.length} 行｜查成员 uN · 不改已读`
+            : `历史 ${parts.display.length} 行｜不改已读`;
+          const next = moreOlder ? [`更早：before=${eventSeqOf(parts.display[0]!)}`] : [];
+          attachAimedImages(parts.display);
+          return finishBounded(header, parts, next);
         }
-        const messages = await channelReader(sid, limit);
-        // 她自己在这个会话里说过的话（`speak` 的投递回执归并而来；没接线就是空）。
-        // **它不扩窗**：下面按时间轴插进去之后再压回 limit，所以这一屏最多还是 limit 行
-        //（她的发言也占行——见 mergeChannelSpeech 的取舍说明）。
-        const spoken = channelSpokenReader === null ? [] : await channelSpokenReader(sid);
-        /**
-         * 群里发生过的事（`channel/notice`：谁开了全员禁言、谁入群退群、谁撤回了一条……）。
-         *
-         * **它也不扩窗**（与她的发言同一条规矩）：插进池子、与消息同一条时间轴，
-         * 最后一起压回 `limit` 行。她读的那个群"这段时间里发生过什么"就是这一屏。
-         */
-        const notices = channelNoticeReader === null ? [] : await channelNoticeReader(sid, limit);
-        /**
-         * 她自己的管理动作（`channel/self-action`：「我做过」）。
-         *
-         * **它也不扩窗**（与她的发言、群里的动静同一条规矩）：插进池子、与消息同一条时间轴，
-         * 最后一起压回 `limit` 行。这是这条事件唯一的存在形式——平台不对她自己的动作发 notice，
-         * 没有这一眼，她翻这个群时看不到"我设过全员禁言"。
-         */
-        const actions = channelSelfActionReader === null ? [] : await channelSelfActionReader(sid, limit);
-        /**
-         * 「这个会话里什么都没有」的判据**含她自己的动作**（与上一批把 notices 算进来同一个理由）：
-         * 只做过事、没人说过话的会话（她刚建的群）读起来不该是"没有新消息"。
-         */
-        if (messages.length === 0 && notices.length === 0 && actions.length === 0) {
-          // 第一句就是结论（2026-10-08 用户的口径）：这个会话里**一条都没有**，所以照实说
-          // "没有新消息"，紧接着把两种可能说清（还没有过消息 / sid 写错了一位）——
-          // 少了后半句，她只会知道"没有"，不知道该不该去核对 sid。
-          return okResult(
-            `没有新消息：${displaySid} 里没有取到消息`
-            + '（这个会话可能还没有过消息，或者 sid 写错了一位）。'
-            + '用 read_channel({}) 查看外部会话清单并核对 sid。',
-          );
+
+        // ── ② 默认：先确认上次读到哪；没有水位才给最近一屏 ──
+        const prevState = readState.get(sid);
+        const durableMark = prevState === undefined ? durableReadMark(sid) : 0;
+        const durableThrough = prevState === undefined ? durableReadThrough(sid) : 0;
+        let prevSeq = prevState?.seq ?? 0;
+        let firstSight = prevState === undefined && durableMark <= 0 && durableThrough <= 0;
+        if (prevState === undefined && durableThrough > 0) {
+          // 新账：直接恢复到上次展示的最后一个事件（含自己的发言/notice/self-action）。
+          prevSeq = durableThrough;
+        } else if (prevState === undefined && durableMark > 0) {
+          // 旧账兼容：只有平台 msgSeq 时，才用最近一窗把平台水位换算回事件 seq。
+          const tailProbe = await channelReader(sid, Math.max(limit, READ_CHANNEL_PAGE_SIZE));
+          prevSeq = watermarkSeqOf(tailProbe, durableMark);
+          if (prevSeq <= 0) firstSight = true; // 水位在这一小窗之外：退回「给最近一屏」的既有兜底
         }
-        // 这一屏的候选池：外部消息 + 群里动静 + 她自己的动作 + 她的行，按时间轴（**同一套排序**）
-        const pool = sortByTimeline([...messages, ...notices, ...actions, ...spoken]);
-        const prev = readState.get(sid);
-        /**
-         * 「上次查看读到哪」的水位（**事件 seq**）——判据只有这一处（v67，2026-10-17）。
-         *
-         * 用户 2026-10-17 的第一条口径原话：「`read_channel` 应当默认只展示上次查看以来的新消息。
-         * 如果上次以来没有新消息就不展示。除非她自己填参数翻历史。不然每次读取都是大量输入。」
-         *
-         * 两个来源，按"手上有没有"二选一：
-         *   • **本进程里读过**（`readState` 有它）⇒ 用那一格，与这一版之前逐字节相同；
-         *   • **本进程第一次读**（含**重启后第一次**）⇒ 从**日志**读回来：会话簿的 `readUpToSeq`
-         *     （`channel/read` 折出来的已读位，`collectSessions` 启动时折好），
-         *     再由 `watermarkSeqOf` 换算成事件 seq。
-         *
-         * 为什么要这一步（重启后不再"照给最近一屏"）：实测 1227 次真实调用里 **458 次（37.3%）**
-         * 拿回的是一屏**一条新的都没有**的旧内容，合计 491,315 字（占全部回执 **37.5%**）——
-         * "宁可多给一次"那条既有取舍正是其中"重启后第一次"那一份的来源。账本来就在日志里，
-         * 只是没读过。
-         *
-         * `readState` 仍然是缓存（它还记着 `pageBelow`/`pending` 这些只服务"下一屏措辞"的东西），
-         * 但**"上次查看"这件事从今往后以日志为准**：重启不再把水位归零。
-         *
-         * 为什么水位用**事件 seq** 而不是 `msgSeq`（2026-10-05 修的真缺陷）：官方**单聊的 msgSeq
-         * 恒为 1**（平台不给会话内序号，见 `channel/qq-official.ts` 的实证结论）。同一个进程里第二次
-         * 读单聊，"这批最大的 msgSeq"还是 1 ⇒ 回一句"没有新消息"，哪怕用户这中间刚发了十条。
-         * 事件 seq 没有这个毛病：新消息落库必得更大的 seq。
-         *
-         * 这个数**含她自己的凭据**（2026-10-07 修的缺陷，见 `SENT_CREDENTIAL_NOTE`）：她 report
-         * 出站成功后的那一篇是一条 `speak/sent`，不是平台消息、原先不进这个数，于是"刚报告过、
-         * 回头核对"必然得到「没有新消息」——她要找的那一行永远拿不到，她会据此再发一遍。
-         */
-        const durableMark = prev === undefined ? durableReadMark(sid) : 0;
-        const prevSeq = prev?.seq ?? watermarkSeqOf(pool, durableMark);
-        /**
-         * 「这个会话她**一次都没读过**」——**两条都拿不到**才算（进程里没有、日志里也没有）。
-         *
-         * 那时照既有取舍办：把最近一屏给她（宁可多给一次，也别让她两手空空）。
-         * 它也是老日志（事件没有 seq 字段、`eventSeqOf` 退回 0）唯一读得出来的路径。
-         */
-        const firstSight = prev === undefined && durableMark <= 0;
-        /**
-         * 这一屏取数的下界——**页脚那个游标的两个来源之一**。
-         *
-         * `< 取数下界` 恰好是"这一屏没覆盖到的那一段"：给过她的一条不重复，没给过的一条不落。
-         * 为什么不拿"她看到的最旧那一条"当游标（先写成那样，实测踩到）：默认那一屏只挑提及，
-         * "看到的"常常比"取到的"新——按它往回翻会**跳过取数窗口里没给她的那几条**
-         * （它们既不在这一屏里、也不在下一页里）。
-         *
-         * ⚠ **v67 修的一处独立缺陷（2026-10-17；不在用户那两条口径里，是顺手修掉的）**：
-         * 原来取的是**整个池子**最旧的那一条（`pool[0]`），而池子里的 `spoken` 是
-         * `readChannelSpoken(sid)` 给回来的**她在那个会话里说过的全部**（无 limit、无 before）——
-         * 于是 `pool[0]` 常常是她**几天前**的一句 `speak/sent`，页脚与"另有 N 条"从此**永久**
-         * 指着那一天。实测（1227 次真实调用）：373 份有可解析页脚的回执里 **288 份（77%）** 的游标
-         * 比同一屏的已读标记早 500 个事件以上，最陈旧的早 **119,152** 个事件（约 4–5 天）；
-         * **90 次**她真照那个陈旧游标去翻了——`before=45995` 在五天里被抄了 5 次，每次都拿回
-         * 同一屏 6566 字的 10-07/10-08 内容（seq 45995 已逐字核对：就是 10-07 的一句 `speak/sent`）。
-         * 这正是"她往前翻、把旧提及当新的"那条路的机械原因。
-         *
-         * 现在取**取数窗口**（宿主这一次交给这一屏的 `messages`/`notices`/`actions`，各自都带窗口）
-         * 里最旧的那一条；窗口为空（notice-only 且没接线之类）才退回 `pool[0]`——那条兜底只为
-         * "别给 0"，不是为了覆盖她自己的发言。
-         */
-        const windowItems = [...messages, ...notices, ...actions];
-        const fetchFloor = windowItems.length === 0
-          ? (pool.length === 0 ? 0 : eventSeqOf(pool[0]!))
-          : windowItems.reduce((min, item) => Math.min(min, eventSeqOf(item)), Number.POSITIVE_INFINITY);
-        /**
-         * 这一屏的候选：**她上次查看之后的东西**（v67 起这就是"默认那一屏"的全部候选）。
-         *
-         * 判据两条，都是刻意的：
-         *   • **一次都没读过**（`firstSight`）⇒ 全部算候选。这与"宁可多给一次、也别让她两手空空"
-         *     那条既有口径同源，也是老日志（事件没有 seq 字段、`eventSeqOf` 退回 0）唯一读得出来的
-         *     路径；
-         *   • 否则按**事件 seq > `prevSeq`** 取——严格单调、重放稳定，且**无论哪个平台都拿得到**
-         *     （`msgSeq` 在官方单聊恒为 1，判不了"新不新"，见上面 `prevSeq` 那段）。
-         *
-         * `prevSeq` 里**含她自己的凭据**（2026-10-07 修的缺陷，见 `SENT_CREDENTIAL_NOTE`）：
-         * 她 report 出站后那一篇是一条 `speak/sent`、不是平台消息；不含它的话，"刚报告过、
-         * 回头核对"必然得到「没有新消息」——她要找的那一行永远拿不到，她会据此再发一遍。
-         */
-        const unread = firstSight ? pool : pool.filter((item) => eventSeqOf(item) > prevSeq);
-        /**
-         * 往回翻的落点（＝页脚让她填进 `before` 的那个数）。
-         *
-         * 规则一句话：**"还没给她看过的那一段"从哪里开始**——取"取数下界"与"最旧那条没给她的"
-         * 里更早的那个。两者都要，因为两种错都很贵：
-         *   • 只看"她看到的最旧那一条" ⇒ 会**跳过取数窗口里没给她的那几条**（既不在这一屏、
-         *     也不在下一页 ⇒ 空洞）；
-         *   • 只看"最旧那条没给她的" ⇒ 在"全给过了"时会指到自己那条上（下一页把同一批再摆一遍）。
-         * 取更早的那个只会让她在下一页**多看几条已经看过的**（无害）；两种错里任何一种都会让她
-         * **看不到**那一段（有害）。所以宁可重复，也不许漏。
-         *
-         * ⚠ v67：**她自己的发言不参与这个下界**（`isChannelSpoken` 那一支跳过）——`fetchFloor`
-         * 上那条修的是同一个病害的另一半：她自己的行**本来就走同一条翻页游标**
-         *（翻页分支把 `spoken` 按同一个 `before` 切），让它去定下界换不来任何"多看一条"，
-         * 只会把游标拽回几天前。
-         */
-        const unreadFloor = unread.reduce(
-          (min, item) => (isChannelSpoken(item) ? min : Math.min(min, eventSeqOf(item))),
-          Number.POSITIVE_INFINITY,
-        );
-        const pageBelow = Math.min(fetchFloor, Number.isFinite(unreadFloor) ? unreadFloor : fetchFloor);
-        /**
-         * 这一屏之后**还有没有更早的**（页脚照它说"想接着往回翻"还是"到头了"）。
-         *
-         * 判据取保守的那一侧：取数窗口**装满了**（`limit` 条）就说还有——宿主只回"最近 limit 条"，
-         * 它**不回"是不是到日志开头了"**，所以取满时不能替她断言"到头了"。多说一句的代价是白翻一次，
-         * 少说一句的代价是**她以为到头了**——那一段就再也看不见了。
-         */
-        const moreBelow = pool.length >= limit;
-        const caller = mentionMessage?.() ?? null;
-        const calledThisTurn = caller !== null && caller.sid === sid;
-        // 默认增量屏没有新内容时只回一句；本轮被 @ 的会话例外仍保留。
-        // 确认过没有新内容也照常推进已有算法的已读位，不改变账本语义。
-        if (unread.length === 0 && !calledThisTurn) {
-          advanceReadUpTo(readMarkOf(pool));
-          return okResult('你已读过此会话，截至现在没有新消息');
+
+        const readPool = async (messageCount: number, afterSeq: number | undefined): Promise<{
+          messages: readonly ChannelMessageView[];
+          spoken: readonly ChannelSpoken[];
+          notices: readonly ChannelNoticeView[];
+          actions: readonly ChannelSelfActionView[];
+        }> => {
+          const messages = await channelReader(sid, messageCount, undefined, afterSeq);
+          const spokenRaw = channelSpokenReader === null ? [] : await channelSpokenReader(sid);
+          const noticesRaw = channelNoticeReader === null ? [] : await channelNoticeReader(sid, messageCount, undefined, afterSeq);
+          const actionsRaw = channelSelfActionReader === null ? [] : await channelSelfActionReader(sid, messageCount, undefined, afterSeq);
+          const keep = (seq: number): boolean => afterSeq === undefined || seq > afterSeq;
+          return {
+            messages: messages.filter((item) => keep(eventSeqOf(item))),
+            spoken: spokenRaw.filter((item) => keep(eventSeqOf(item))),
+            notices: noticesRaw.filter((item) => keep(eventSeqOf(item))),
+            actions: actionsRaw.filter((item) => keep(eventSeqOf(item))),
+          };
+        };
+
+        if (firstSight) {
+          const fetched = await readPool(limit + 1, undefined);
+          const pool = sortByTimeline([...fetched.messages, ...fetched.spoken, ...fetched.notices, ...fetched.actions]);
+          if (fetched.messages.length === 0 && fetched.notices.length === 0 && fetched.actions.length === 0) {
+            return okResult(`${displaySid}：没有新消息。`);
+          }
+          const mentioned = new Set(pool.filter((item) => isExternalMessage(item) && item.mentionsMe === true).map(eventSeqOf));
+          const parts = await renderBounded(pool, {
+            fromEnd: true, memberIds: args['member_ids'] === true, watermark: 0, mentioned,
+            fallbackAnchor: fetched.messages[0],
+          });
+          if (parts === null) return okResult(`${displaySid}：还没有可展示的消息。`);
+          const moreOlder = fetched.messages.length > parts.display.length
+            || fetched.messages.length >= limit + 1 || fetched.notices.length >= limit + 1
+            || fetched.actions.length >= limit + 1 || pool.length > parts.display.length;
+          markReadUpTo(readMarkOf(parts.display), readEventMarkOf(parts.display));
+          readState.set(sid, { seq: Math.max(prevSeq, ...parts.display.map(eventSeqOf)), limit });
+          attachAimedImages(parts.display);
+          return finishBounded(`首次读取｜本页 ${parts.display.length} 行`, parts, moreOlder
+            ? [`更早：before=${eventSeqOf(parts.display[0]!)}`]
+            : []);
         }
-        /**
-         * 这一屏给她什么，**两个分支，判据都写在这里**（她与事后读日志的人都按这几条核对）：
-         *
-         *   ① **这个会话她一次都没读过**（`firstSight`：进程里没有、日志里也没有已读位）
-         *      ⇒ 把最近一屏照给她（"宁可多给一次"那条既有取舍的落点，也是老日志唯一的读法）。
-         *      它同时是"叫她的那条"的兜底——`tailWindow` 会从叫她那条往回数（见那边）。
-         *   ② 其余**一律走 `incrementalWindow`**：只给"上次查看之后"的（v67 用户的第一条口径），
-         *      其中提及与"本轮叫她的那条"不许被 `limit` 挤掉。细节与取舍见那个函数。
-         *
-         * 为什么把 2026-10-08 那版"未读装得下一屏就全给 / 否则只给提及+前十条"整个换掉：
-         * 那一版把默认屏变成了"提及屏"——没被点到的日子她读不到正聊的内容（她自己的绕道姿势是
-         * "带上翻页游标读当前在聊的那一屏"，见 2026-10-09 的复盘），而**一条新的都没有**时它还会
-         * 照给一整屏旧内容（实测 458 次 / 491,315 字，见 handler 开头 `durableMark` 那段）。
-         */
-        const digest: DigestView = firstSight
-          ? tailWindow(pool, limit, calledThisTurn ? (caller?.messageId ?? null) : null)
-          : incrementalWindow(
-            unread, pool, limit, calledThisTurn ? (caller?.messageId ?? null) : null, parsed.chatType !== 'c2c',
-          );
-        const display = await resolveReadChannelFiles(digest.items);
-        // ④ **已读只推进到"确实给她看过的那几条"**（用户 2026-10-08 的第二条口径原话：
-        //    「不视作已处理。提示她还有没看到的，往上翻页」）。判据是这一屏里最大的一条的事件 seq：
-        //      · 没给她的那些（掉在 limit 之外、或本来就没提及）**保持未读**，于是下一次读
-        //        她**仍然会被告诉"还有没看到的"**——这正是用户要的；
-        //      · 往回翻的那条路上面已经 return 了，碰不到这两行。
-        const shownUpTo = display.reduce((max, item) => Math.max(max, eventSeqOf(item)), prevSeq);
-        /**
-         * 「这一屏之后**还有几条新的没摆下**」——判据是 `unread` 里没出现在屏上的那些（v67）。
-         *
-         * 与这一版之前的区别（那时数的是"池子里比这一屏更新的、还没给她看的**别人的话**"）：
-         *   · **现在数的是"新的"**（四类来源全算：别人的话、她自己的行、群里的动静、她做过的事）。
-         *     为什么不再把 notice 与她自己的行排除在外（旧注释的理由是"那句话问的是还有多少
-         *     **别人的话**你没看"）：这一句现在问的是"**这一屏没装下什么**"，而它给的那个游标
-         *     捞回来的正是这些——两头口径不一致的话，她照着游标翻过去会发现数目对不上
-         *     （实测形状：她自己的发言是**无界**的，未读多过一屏时被挤掉的往往正是它们）。
-         *   · 措辞因此跟着改成"**条新的**"：一个"新"字对四类来源都成立，"条消息"只对其中一类成立。
-         */
-        const shownSeqs = new Set(display.map((item) => eventSeqOf(item)));
-        const notShown = unread.filter((item) => !shownSeqs.has(eventSeqOf(item))).length;
-        /**
-         * 那一批"没摆下的新消息"该从哪个游标翻回来（**与页脚那个不是同一个数**）。
-         *
-         * 取**最旧的那条没摆下的新消息**的下一位（`seq + 1`）。为什么要它、而不是"这一屏最旧那条"
-         * 或页脚那个 `pageBelow`：
-         *   · 默认那一屏是从**新的一头**往下装的，所以没摆下的恰好是**最旧**的那几条；
-         *     翻页是严格向下（`seq < before`），游标必须**高于**它们全部才捞得回来
-         *     ——所以取"最旧那条没摆下的"再抬一位，正好把它们连同更早的一段一起给她；
-         *   · `pageBelow` 是**取数窗口**的下界（比这一批更早），照它翻会**跳过**这一批
-         *     （实测形状：她照着页脚跟过去，却怎么也读不到那句"还有 N 条"说的是哪几条）；
-         *   · 拿"这一屏最旧那条"当游标只在"没摆下的全在它下面"时才对——而提及是被**例外**
-         *     强行摆进来的（它可能比没摆下的那几条更旧），那时这个前提不成立。
-         *
-         * 一条都没摆下时（理论上到不了）退回 `pageBelow`——宁可指远，不指空。
-         */
-        const unshownNew = unread.filter((item) => !shownSeqs.has(eventSeqOf(item)));
-        const newestUnshown = unshownNew.at(-1);
-        const newCursor = newestUnshown === undefined ? pageBelow : eventSeqOf(newestUnshown) + 1;
-        if (display.length > 0) {
-          // 已读那笔账的**唯一一处**写入：平台序号（"这条是这个会话里的第几条"），只由**别人**的
-          // 消息推进——她自己的发言从不把自己算成未读（见 mergeChannelSpeech ②）。
-          // 平台给不出时宿主填的就是事件 seq（`channel/inbox.ts` 的 `msgSeqOf`）。
-          //
-          // **只推到"这一屏里真的出现过的那几条"**：没给她的那些保持未读（用户 2026-10-08 的
-          // 第二条口径）。她自己的行不参与（`isChannelSpoken` 那一支直接跳过）——那从来不是"未读"。
-          // 群里动静同样不参与：它没有"这个会话里第几条"的语义（未读只数别人的话）。
-          // 这条判据收在 `readMarkOf` 里（另外两条会写已读的路也走它）——一份口径，不是三份。
-          markReadUpTo(readMarkOf(display));
+
+        // ── ③ 默认增量：从上次读到的位置向现在读，按连续前缀推进水位 ──
+        const scanCount = limit + 1;
+        const fetched = await readPool(scanCount, prevSeq);
+        const unread = sortByTimeline([...fetched.messages, ...fetched.spoken, ...fetched.notices, ...fetched.actions]);
+        if (unread.length === 0) {
+          readState.set(sid, { seq: prevSeq, limit });
+          return okResult(`${displaySid}：没有新消息。`);
         }
-        readState.set(sid, {
-          seq: Math.max(shownUpTo, prevSeq),
-          limit,
-          // "还有 N 条没看到"那句的判据：N 没变就不再重复说一遍（同一批连读两次不该把同一句
-          // 提示摆两遍）。N 变了（又来了没提及的新话）就照说——那句提示是**新的信息**。
-          pending: notShown,
-          // 页脚那个落点（见上面 `pageBelow` 的口径说明）：只用于"她下次翻页该填哪个数"，
-          // 与判"新不新"的 `seq` 是两件事，所以分开记、只增不减地往前推。
-          pageBelow,
+        const mentioned = new Set(unread.filter((item) => isExternalMessage(item) && item.mentionsMe === true).map(eventSeqOf));
+        const parts = await renderBounded(unread, {
+          fromEnd: false, memberIds: args['member_ids'] === true, watermark: prevSeq, mentioned,
+            fallbackAnchor: fetched.messages[0] ?? (await channelReader(sid, 1))[0],
         });
+        if (parts === null) return okResult(`${displaySid}：没有可展示的新消息。`);
+        const shown = parts.display.length;
+        const remaining = Math.max(0, unread.length - shown);
+        const moreThanFetched = unread.length >= scanCount;
+        const header = `上次看过之后 ${unread.length}${moreThanFetched ? '+' : ''} 条新的｜本页 ${shown} 行`
+          + (remaining > 0 ? `｜未展示 ${remaining}${moreThanFetched ? '+' : ''} 条` : '');
+        markReadUpTo(readMarkOf(parts.display), readEventMarkOf(parts.display));
+        readState.set(sid, { seq: Math.max(prevSeq, ...parts.display.map(eventSeqOf)), limit });
+        attachAimedImages(parts.display);
+        const next = remaining > 0
+          ? [`还有未读：继续 read_channel({sid:"${displaySid}"})`]
+          : [`更早：before=${eventSeqOf(parts.display[0]!)}`];
+        return finishBounded(header, parts, next);
 
-        if (display.length === 0) {
-          // **兜底**（v67 起这一支理论上到不了）：默认那一屏要么给出"上次查看之后"的至少一条，
-          // 要么给出"本轮叫她的那条"，要么退回最近一屏（见 `incrementalWindow` 的两处兜底）。
-          // 留着它是"宁可说一句'没有新消息'，也不要给她一个空框"那道闸——`renderReadBatch`
-          // 拿到空批会印出一个 `count=0` 的框，那比一句话难读。
-          //
-          // 措辞与上面那一支**必须分得开**：那一支是"确实没有新的"（不带数），这一支**一定带数**
-          //（走到这里说明 `unread` 非空、只是没摆上）。她把两句话一比就知道是哪种。
-          return okResult(
-            `没有新消息：${displaySid} 有 ${notShown} 条新的这一屏摆不下`
-            + `——想看就翻页：带上 ${cursorText(newCursor)} 重读一次`
-            + `（每页 ${READ_CHANNEL_PAGE_SIZE} 条，翻页不改已读）。`,
-          );
-        }
-
-        const anchor = display.find((item): item is ChannelMessageView => !isChannelSpoken(item))
-          ?? messages[0]!;
-        const mineCount = display.filter(isChannelSpoken).length;
-        const atCount = display.filter((item) => digest.mentioned.has(eventSeqOf(item))).length;
-        // 头一行把这一屏的成分说清：几条在点她、其中她自己的几行——她据此决定要不要接着翻
-        //（不报的话，"我说过的话怎么不见了"在下一次读更窄的窗口时会变成一次误判）。
-        const composition = (atCount === 0 ? '' : `，其中点你的 ${atCount} 条`)
-          + (mineCount === 0 ? '' : `，其中你自己的发言 ${mineCount} 行`);
-        /**
-         * 头一行（v67 起**先说清"这是增量"**——她照这一行判断"要不要接着往下看"）：
-         *   · 一次都没读过 ⇒ 直说"第一次读它，先给最近 N 条"（不谎称"上次看过之后"）；
-         *   · 一条新的都没有、只有本轮叫她的那条 ⇒ 直说"没有新的，下面这条是**这一轮叫你的那条**"
-         *     ——那一行自带年龄格（`【这条提及是 4 天前的——不是新消息】`），两处一起把
-         *     "别把旧 @ 当成刚叫人"这件事说死；
-         *   · 其余 ⇒ "上次看过之后 N 条新的（这一屏摆了几条）"。
-         */
-        const head = firstSight
-          ? `${displaySid} 第一次读它，先给最近 ${display.length} 条${composition}`
-            + `（本机时间，正序；已标记读过 seq=${shownUpTo}） · ${whereOf(anchor)}`
-          : unread.length === 0
-            ? display.length === 1 && atCount === 1
-            ? `${displaySid} 上次看过之后**没有新的**——下面只有这一轮叫你的那条`
-                + `（**不是新消息**；本机时间） · ${whereOf(anchor)}`
-            : `${displaySid} 上次看过之后**没有新的**；叫你的那条已经不在最近的 ${limit} 条里了`
-                + `——下面给的是最近 ${display.length} 条（本机时间，正序） · ${whereOf(anchor)}`
-            : `${displaySid} 上次看过之后 ${unread.length} 条新的（这一屏摆 ${display.length} 条${composition}）`
-              + `（本机时间，正序；已标记读过 seq=${shownUpTo}） · ${whereOf(anchor)}`;
-        // 「还有 N 条新消息没摆下」只在"确实有没摆上的新消息"时出现（判据只有 `notShown` 一个）；
-        // 与上一屏同一个数就不重复说（除非这一轮是它在叫她——她正要回那句话，这个数有用）。
-        //
-        // 游标是 `newCursor`（**这一屏最旧的那条新消息**）而**不是**页脚那个 `pageBelow`：
-        // 这一批没摆下的就在它下面，照页脚翻会跳过它们（口径见上面 `newCursor` 那段）。
-        const pending = notShown > 0 && (notShown !== prev?.pending || calledThisTurn)
-          ? `另有 ${notShown} 条新的这一屏没摆下——往上翻页：带上 ${cursorText(newCursor)} 重读一次`
-            + `（每页 ${READ_CHANNEL_PAGE_SIZE} 条，翻页不改已读）`
-          : null;
-        // 点名例外（2026-10-11 用户拍板）：这一屏里点了她的那些，图按现有准入装配进上下文。
-        // **必须在 renderReadBatch 之前**：那一行写的"已带进上下文"指的就是这里写下去的事件。
-        attachAimedImages(display);
-        return finishRead(okResult([
-          head,
-          ...renderReadBatch(display, sessionEntryOf(anchor), anchor, digest.mentioned, {
-            nowMs: readAtMs,
-            watermark: prevSeq,
-          }, args['member_ids'] === true, { channel: refChannel, chatType: parsed.chatType, chatId: refChatId },
-          deliveredAttachmentRefs),
-          // 默认那一屏**也要给"下一页怎么翻"**（2026-10-08：返回里必须告诉她还有没有更多、
-          // 下一页怎么翻；不给的话她只能反复拉同一屏）。游标是这一屏取数的下界：
-          // 翻过去正好接上"这一屏之前"的那一段，不重不漏；上面真的没有更早的了就如实说。
-          pagingFooter({
-            nextBefore: pageBelow,
-            more: moreBelow,
-            truncated: false,
-            limit: READ_CHANNEL_PAGE_SIZE,
-          }),
-          ...(pending === null ? [] : [pending]),
-        ].join('\n')));
       } catch (err) {
         return errorResultFromThrown(err, TOOL_ERROR_CODES.invalidArgs);
       }
@@ -4739,7 +4492,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       const where = resolved.atCurrent === true ? '本会话' : `已发往 ${resolved.displayTo ?? target.url}`;
       let receiptIdLine = mediaReceiptIdLine(outcome.messageId);
       if (shortRefs !== null && outcome.messageId !== undefined && outcome.messageId !== ''
-        && resolved.scope !== undefined && resolved.scope.channel === QQ_CHANNEL_NAME) {
+        && resolved.scope !== undefined && resolved.scope.channel !== '') {
         const alias = shortRefs.registerMessage({
           raw: outcome.messageId,
           channel: resolved.scope.channel,
@@ -4782,6 +4535,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 interface ChannelReadPayload {
   sid: string;
   upToSeq: number;
+  upToEventSeq?: number;
 }
 
 /**

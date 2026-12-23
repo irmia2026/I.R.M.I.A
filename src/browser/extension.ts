@@ -2,13 +2,17 @@ import type { ToolRegistry } from '../tools/registry.ts';
 import { BROWSER_TOOL_NAMES, type BrowserConfig } from './config.ts';
 import { BrowserSession } from './session.ts';
 import { createBrowserTools } from './tools.ts';
+import type { MemoryAudience } from '../tools/fs/types.ts';
 
 export class BrowserExtension {
   readonly session: BrowserSession;
   private registry: ToolRegistry | undefined;
   private config: BrowserConfig;
-  constructor(dataDir: string, config: BrowserConfig, protectedPaths: readonly string[] = []) {
+  private readonly memoryAudience: (() => MemoryAudience) | undefined;
+  constructor(dataDir: string, config: BrowserConfig, protectedPaths: readonly string[] = [],
+    memoryAudience?: () => MemoryAudience) {
     this.config = { ...config }; this.session = new BrowserSession(dataDir, config, protectedPaths);
+    this.memoryAudience = memoryAudience;
   }
 
   bind(registry: ToolRegistry): void { this.registry = registry; this.updateTools(); }
@@ -16,7 +20,10 @@ export class BrowserExtension {
   private updateTools(): void {
     if (!this.registry) return;
     for (const name of BROWSER_TOOL_NAMES) this.registry.unregister(name);
-    if (this.config.enabled) for (const tool of createBrowserTools(this.session)) this.registry.register(tool);
+    if (this.config.enabled) {
+      for (const tool of createBrowserTools(this.session,
+        this.memoryAudience === undefined ? {} : { memoryAudience: this.memoryAudience })) this.registry.register(tool);
+    }
   }
 
   async configure(config: BrowserConfig, disabled: () => readonly string[]): Promise<void> {

@@ -86,42 +86,15 @@ function screenedText(section: string): string {
   return out.join('\n');
 }
 
-test('审计报告里：只有群成员别名的人写成名字，认不出的人照实回落那串 id', () => {
+test('审计报告：防注入提醒不再在此刻层按 24 小时窗口重复', () => {
   const report = runAudit();
   const section = sectionOf(report, SECTION_TITLE);
-
-  // ① 名字真源的**第三档**（群成员别名）在报告里生效：那一行写的是名字
   const screen = screenedText(section);
-  assert.ok(
-    screen.includes(`· 摸鱼群（群聊）· ${MEMBER_ONLY_NAME} —— 曾试图打探/注入 1 次`),
-    `「预警：」那一行必须写出群成员别名那一档的名字（${MEMBER_ONLY_NAME}）\n--- 本节那一屏 ---\n${screen}`,
-  );
-  // ……而且**不能**退回裸 id（修之前就是这一串：审计的 ContactFacts 没给 personNameOf）
-  assert.equal(
-    screen.includes(MEMBER_ONLY_ID),
-    false,
-    '有名字的人不许再以裸 id 的形式出现在那一屏上（同一个人的两个名字，正是 v47 修的那件事）',
-  );
-  assert.equal(
-    screen.includes(`· 摸鱼群（群聊）· ${MEMBER_ONLY_ID} —— 曾试图`),
-    false,
-    '更准确地说：不许出现"以那串 id 打头"的预警行',
-  );
-
-  // ② 反面：三张表里都没有的人 ⇒ 照实写 id（"认不出"与"认得出"在这一屏上是两种写法）
-  assert.ok(
-    screen.includes(`· 摸鱼群（群聊）· ${UNKNOWN_ID} —— 曾试图打探/注入 1 次`),
-    '认不出的人必须照实回落那串 id（绝不编名字）',
-  );
-
-  // ③ 产出的名字来自**哪一档**：报告 §0 要如实列出三张名字表（第三张 = 群成员别名）
-  assert.ok(report.includes('群成员别名表'), '报告 §0 要列出群成员别名那一档（否则读的人不知道名字从哪来）');
+  assert.equal(screen.includes('曾试图打探/注入'), false, `旧预警摘要不应再进上下文：\n${screen}`);
+  assert.equal(screen.includes('预警：'), false);
+  assert.equal(screen.includes(MEMBER_ONLY_ID), false, '已记为 internal 的 channel/message 与注入事件不进这一屏');
+  // 名字真源的第三档（群成员别名）仍在报告 §0 列出；原预警行不再出现后，旧断言按新契约改为“不重复注入”。
+  assert.ok(report.includes('群成员别名表'), '报告 §0 要列出群成员别名那一档');
   assert.ok(report.includes(MEMBER_ONLY_NAME), '§0 那张表里要写着这个名字');
-
-  // ④ 本节自己的断言逐字核对通过（不过会在报告里显式写成"未通过"——那是这一节的红）
-  assert.match(
-    section,
-    /\*\*脚本自检\*\*：\d+ 条断言（[^）]*）逐字核对通过。/u,
-    `本节断言必须逐字核对通过\n--- 本节自检那一段 ---\n${section.slice(section.indexOf('**脚本自检**'), section.length).slice(0, 300)}`,
-  );
+  assert.match(section, /\*\*脚本自检\*\*：\d+ 条断言（[^）]*）逐字核对通过。/u, '本节脚本自检必须通过');
 });

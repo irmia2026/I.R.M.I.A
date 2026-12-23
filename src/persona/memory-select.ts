@@ -43,6 +43,8 @@ export const MEMORY_RECOMMEND_PREFIX = '【可能相关的记忆】';
  */
 
 import { memoryMatchLine } from './memory-references.ts';
+import { eligibilityFor, factOf, occurredAtOf, preferenceCue, questionFor, type AutomaticMemoryOptions } from './memory-cues.ts';
+import { estimateTokens } from '../tools/registry.ts';
 import { hasMemoryEvidence, rankMemoryEntries } from './memory-search.ts';
 import type { MemoryIndexEntry } from './memory-injection.ts';
 import type { RecallTrace } from './recall.ts';
@@ -72,6 +74,11 @@ export const MEMORY_QUERY_INPUT_MAX_CHARS = 200;
  * 1000 字 ≈ 5×200，正好是"每条都吃满"的上界，所以正常情况下它不截断任何东西。
  */
 export const MEMORY_QUERY_MAX_CHARS = 1000;
+
+/** 普通自动推荐的动态正文估算预算（相对仅合规置顶的同一渲染）；超出按低优先级截到预算内。 */
+export const MEMORY_DYNAMIC_TOKEN_BUDGET = 128;
+/** 单条主动偏好线索的增量估算上限（沿用 v120 的 48）。 */
+export const MEMORY_PREFERENCE_TOKEN_BUDGET = 48;
 
 // ──────────────────────────────── 查询聚合 ────────────────────────────────
 
@@ -160,7 +167,7 @@ export interface MemoryRecommendationItem {
   /** BM25 分数（pinned 若不在 top-N 里而被保底收进来，这里是 0） */
   score: number;
   /** 为什么进来：'pinned'（保底）还是 'bm25'（按分） */
-  via: 'pinned' | 'bm25';
+  via: 'pinned' | 'bm25' | 'preference' | 'cue';
   /** 命中的查询词（回执里的凭据；pinned 保底进来的可能为空） */
   matched: string[];
   evidence?: { line: number; excerpt: string };
@@ -197,7 +204,7 @@ export interface MemoryRecommendation {
    *   pinned 多了不该让"相关的"变少，相关的多了也不该把置顶挤掉。
    *   ⚠ 这个数**不写进那一段文本**（她要的是行本身，不是账目）——事件账里数 `selected` 即可。
    */
-  counts: { pinned: number; bm25: number };
+  counts: { pinned: number; bm25: number; preference?: number; cue?: number };
   /** 全量索引条数（"另有 N 条"那个 N 的基数） */
   total: number;
   /** 这一轮实际用的查询（回执不印它，但事件账与用例要看） */
@@ -217,6 +224,45 @@ export interface MemoryRecommendation {
    * （开关关着，或老调用点）。它进 `memory/selected.recall`（internal，不进请求体）。
    */
   recall?: RecallTrace;
+  /**
+   * 本轮自动选择的匿名计数（不含查询原文/敏感路径）：用于离线对照与解释，
+   * 不进入请求正文。
+   */
+  audit?: {
+    conflicts: number;
+    excluded: Record<string, number>;
+    budgetTokens: number;
+    pinnedOnlyTokens: number;
+    spentTokens: number;
+    droppedByBudget: number;
+    generatedCuesUsed: number;
+  };
+}
+
+function latestInputText(inputs: readonly MemoryQueryInput[]): string {
+  const latest = [...inputs].sort((a, b) => a.seq - b.seq).at(-1);
+  return latest?.text.trim() ?? '';
+}
+
+const PREFERENCE_TEXT_TOPIC: Record<string, RegExp> = {
+  'travel.seat': /靠窗|过道|座位|动车|高铁|二等座|一等座/u,
+  'travel.hotel': /酒店|住宿|住店|海景房|民宿/u,
+  'food.coffee': /咖啡|拿铁|美式|卡布奇诺/u,
+  'food.dinner': /晚饭|晚餐|饮食|忌口|不吃|不喝|餐厅/u,
+  'drink.tea': /茶|乌龙|绿茶|红茶|普洱/u,
+};
+
+/**
+ * 主动偏好/历史偏好只允许偏好型候选进入。新结构化事实看元数据；
+ * 旧库自由文本没有 topic 字段，保守要求同时出现自我偏好措辞与主题词。
+ */
+function preferenceCandidateMatches(entry: MemoryIndexEntry, excerpt: string | undefined, topic: string | null): boolean {
+  const fact = factOf(entry);
+  if (fact?.kind === 'preference') return topic === null || fact.topic === topic;
+  if (fact?.kind === 'project') return false;
+  const text = `${entry.summary}\n${excerpt ?? ''}`;
+  if (topic !== null && PREFERENCE_TEXT_TOPIC[topic] && !PREFERENCE_TEXT_TOPIC[topic]!.test(text)) return false;
+  return /(?:用户|主人|本人|我)[^。\n]{0,24}(?:喜欢|偏好|习惯|优先|常点|忌口|不吃|不喝|只喝|不加|过敏|通常|一般|平时)|(?:用户|主人|本人)(?:通常|平时|常|偏好|习惯|优先)/u.test(text);
 }
 
 /**
@@ -239,8 +285,34 @@ export function selectMemoryRecommendation(
   inputs: readonly MemoryQueryInput[],
   topN: number = MEMORY_RECOMMEND_TOP_N,
   automatic = false,
+  options?: AutomaticMemoryOptions,
 ): MemoryRecommendation {
   const query = buildMemoryQuery(inputs, automatic);
+  // 自动模式必须有有效 today；受众缺省仅兼容旧离线调用（生产调用点始终显式传入）。
+  // 显式 external、未知时间都连置顶/BM25 不注入。
+  const automaticAudience = options?.audience ?? 'owner';
+  if (automatic && (options?.today === undefined || automaticAudience !== 'owner')) {
+    return {
+      items: [], counts: { pinned: 0, bm25: 0 }, total: entries.length, query,
+      audit: {
+        conflicts: 0, excluded: { 'missing-context': entries.length },
+        budgetTokens: MEMORY_DYNAMIC_TOKEN_BUDGET, pinnedOnlyTokens: 0, spentTokens: 0,
+        droppedByBudget: 0, generatedCuesUsed: 0,
+      },
+    };
+  }
+  const automaticContext = automatic
+    ? (() => {
+      const text = options?.currentText ?? latestInputText(inputs);
+      const analysis = questionFor(entries, text === '' ? query.text : text, options?.today);
+      const eligibility = eligibilityFor(entries, analysis, {
+        today: options?.today, localPreferences: options?.localPreferences === true,
+        audience: automaticAudience,
+      });
+      return { analysis, eligibility, text: text === '' ? query.text : text };
+    })()
+    : null;
+  const isAllowed = (index: number): boolean => automaticContext === null || automaticContext.eligibility.allowed.has(index);
   const refOf = (entry: MemoryIndexEntry): string => `${entry.path}:${entry.line}`;
   const found = new Map<number, MemoryRecommendationItem>();
 
@@ -248,6 +320,7 @@ export function selectMemoryRecommendation(
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     if (entry === undefined || entry.pinned !== true) continue;
+    if (automatic && !isAllowed(i)) continue;
     found.set(i, {
       index: i + 1,
       ref: refOf(entry),
@@ -261,22 +334,40 @@ export function selectMemoryRecommendation(
     });
   }
   const pinnedItems = [...found.values()].sort((a, b) => a.index - b.index);
+  const latestEventQuery = automaticContext !== null && /(?:上次|上一次|最近一次|最近去)/u.test(automaticContext.text);
+  const preferenceIntent = automaticContext?.analysis.preference;
+  const suppressDynamicForPreference = automaticContext !== null && preferenceIntent === 'blocked';
+  const restrictToPreferenceCandidates = automaticContext !== null
+    && (preferenceIntent === 'allowed' || preferenceIntent === 'history')
+    && (automaticContext.analysis.preferenceTopic !== null || automaticContext.analysis.asksOwnPreference);
 
   // ② 相关那 topN 个位置（而不是 topN − pinned 个）：语料 = `路径 + 摘要`，口径见 `bm25.ts` 文件头
   const rest: MemoryRecommendationItem[] = [];
   if (query.text !== '') {
     const ranked = rankMemoryEntries(entries, query.text, automatic);
-    const seen = new Set(pinnedItems.map(item => item.summary.trim().toLowerCase()));
+    // 旧口径按渲染文本去重只适用于没有结构化版本的普通笔记；结构化事实的版本、
+    // 有效期和来源不同，不能因为摘要相同就吞掉新版本。
+    const seen = new Set<string>();
+    for (const item of pinnedItems) {
+      const fact = automaticContext ? factOf(entries[item.index - 1]!) : undefined;
+      if (!fact || fact.kind === 'other') seen.add(item.summary.trim().toLowerCase());
+    }
     for (const hit of ranked) {
-      if (rest.length >= topN) break;
+      if (!latestEventQuery && rest.length >= topN) break;
       if (found.has(hit.index)) continue; // 已在保底段里（或已在下面收进来），不重复占位
       const entry = entries[hit.index];
       if (entry === undefined) continue;
+      if (automatic && !isAllowed(hit.index)) continue;
+      if (suppressDynamicForPreference) continue;
       if (automatic && !hasMemoryEvidence(hit.matched, query.text)) continue;
       const evidence = automatic ? memoryMatchLine(entry, hit.matched) : undefined;
+      if (restrictToPreferenceCandidates
+        && !preferenceCandidateMatches(entry, evidence?.excerpt, automaticContext!.analysis.preferenceTopic)) continue;
       const candidateText = (evidence?.excerpt || entry.summary).trim().toLowerCase();
-      if (automatic && seen.has(candidateText)) continue;
-      seen.add(candidateText);
+      const fact = automaticContext ? factOf(entry) : undefined;
+      const legacyDedupe = !fact || fact.kind === 'other';
+      if (automatic && legacyDedupe && seen.has(candidateText)) continue;
+      if (automatic && legacyDedupe) seen.add(candidateText);
       const item: MemoryRecommendationItem = {
         index: hit.index + 1,
         ref: refOf(entry),
@@ -292,31 +383,168 @@ export function selectMemoryRecommendation(
       rest.push(item);
       found.set(hit.index, item);
     }
+    if (latestEventQuery && rest.length > 1) {
+      rest.sort((a, b) => {
+        const da = occurredAtOf(entries[a.index - 1]!);
+        const db = occurredAtOf(entries[b.index - 1]!);
+        if (da !== null && db !== null && da !== db) return db.localeCompare(da);
+        if (da !== null && db === null) return -1;
+        if (da === null && db !== null) return 1;
+        return (b.score - a.score) || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
+      });
+      rest.splice(topN);
+    }
+    // 生成线索只做附加检索键：独立成路，不拼进原始 BM25 文本；仍需通过同一资格判定。
+    if (automatic && options?.generatedCues === true && rest.length < topN && !suppressDynamicForPreference) {
+      const lowerQuery = query.text.toLowerCase();
+      for (let index = 0; index < entries.length && rest.length < topN; index++) {
+        if (found.has(index) || !isAllowed(index)) continue;
+        const fact = factOf(entries[index]!);
+        const cue = fact?.cues.find(item => lowerQuery.includes(item.toLowerCase()));
+        if (!fact || cue === undefined) continue;
+        const entry = entries[index]!;
+        if (restrictToPreferenceCandidates
+          && !preferenceCandidateMatches(entry, entry.summary, automaticContext!.analysis.preferenceTopic)) continue;
+        const item: MemoryRecommendationItem = {
+          index: index + 1, ref: refOf(entry), path: entry.path, line: entry.line,
+          summary: entry.summary, pinned: entry.pinned, score: 0, via: 'cue', matched: [cue],
+        };
+        rest.push(item);
+        found.set(index, item);
+      }
+    }
   }
 
   const items = [...pinnedItems, ...rest];
-  return {
+  const cueCount = rest.filter(item => item.via === 'cue').length;
+  const result: MemoryRecommendation = {
     items,
-    counts: { pinned: pinnedItems.length, bm25: rest.length },
+    counts: {
+      pinned: pinnedItems.length, bm25: rest.length - cueCount,
+      ...(cueCount > 0 ? { cue: cueCount } : {}),
+    },
     total: entries.length,
     query,
   };
+  if (automaticContext) {
+    const excluded: Record<string, number> = {};
+    for (const reason of automaticContext.eligibility.reasons.values()) excluded[reason] = (excluded[reason] ?? 0) + 1;
+    result.audit = {
+      conflicts: automaticContext.eligibility.conflicts.length,
+      excluded,
+      budgetTokens: MEMORY_DYNAMIC_TOKEN_BUDGET,
+      pinnedOnlyTokens: 0,
+      spentTokens: 0,
+      droppedByBudget: 0,
+      generatedCuesUsed: cueCount,
+    };
+  }
+  return result;
 }
+
+function automaticLine(item: MemoryRecommendationItem): string {
+  // facts 的结构化限定（有效期/来源）只在原文里可靠；短摘录从命中词附近切会把
+  // `[valid …]` 截成 `…alid`，这里回退到干净的 40 字摘要，完整限定交给 memory_read。
+  if (item.path === 'MEMORIES/facts.md') return recommendationLine(item);
+  const evidence = item.evidence;
+  if (evidence === undefined) return recommendationLine(item);
+  const location = evidence.line === item.line ? '' : `（第 ${evidence.line} 行）`;
+  const chars = [...evidence.excerpt];
+  const excerpt = chars.length <= 76 ? evidence.excerpt : `${chars.slice(0, 75).join('')}…`;
+  return `${item.index}. \`${item.ref}\`${location} ${excerpt}`;
+}
+
+function automaticSegment(items: readonly MemoryRecommendationItem[]): string {
+  const lines = items.map(automaticLine);
+  return lines.length === 0 ? ''
+    : `${MEMORY_RECOMMEND_PREFIX}用 memory_read 的 index 回读，标出命中行时可加 line\n${lines.join('\n')}`;
+}
+
+function preferenceSegment(items: readonly MemoryRecommendationItem[]): string {
+  return items.length === 0 ? ''
+    : `${MEMORY_RECOMMEND_PREFIX}偏好线索（memory_read 按 index 核实）\n${items.map(automaticLine).join('\n')}`;
+}
+
+function withAudit(
+  recommendation: MemoryRecommendation,
+  patch: Partial<NonNullable<MemoryRecommendation['audit']>>,
+): NonNullable<MemoryRecommendation['audit']> {
+  return {
+    conflicts: 0, excluded: {}, budgetTokens: MEMORY_DYNAMIC_TOKEN_BUDGET,
+    pinnedOnlyTokens: 0, spentTokens: 0, droppedByBudget: 0, generatedCuesUsed: 0,
+    ...recommendation.audit, ...patch,
+  };
+}
+
+export type AutomaticSelectionOptions = Omit<AutomaticMemoryOptions, 'audience'> & { audience: 'owner' | 'external' };
 
 export function selectAutomaticMemoryRecommendation(
   entries: readonly MemoryIndexEntry[], inputs: readonly MemoryQueryInput[],
+  options: AutomaticSelectionOptions,
 ): MemoryRecommendation {
-  const picked = selectMemoryRecommendation(entries, inputs, 3, true);
-  const lines = picked.items.map(item => {
-    const evidence = item.evidence;
-    if (evidence === undefined) return recommendationLine(item);
-    const location = evidence.line === item.line ? '' : `（第 ${evidence.line} 行）`;
-    const chars = [...evidence.excerpt];
-    const excerpt = chars.length <= 76 ? evidence.excerpt : `${chars.slice(0, 75).join('')}…`;
-    return `${item.index}. \`${item.ref}\`${location} ${excerpt}`;
-  });
-  return { ...picked, segment: lines.length === 0 ? ''
-    : `${MEMORY_RECOMMEND_PREFIX}用 memory_read 的 index 回读，标出命中行时可加 line\n${lines.join('\n')}` };
+  // JS 旧离线评测（v120 口径）可能省略 audience；TypeScript 新调用必须显式。
+  // 运行时缺省按旧口径 owner 兼容，但缺 today 仍 fail-closed。
+  const settings: AutomaticMemoryOptions = { ...options, audience: options?.audience ?? 'owner' };
+  const picked = selectMemoryRecommendation(entries, inputs, 3, true, settings);
+  const pinned = picked.items.filter(item => item.pinned);
+  const dynamic = picked.items.filter(item => !item.pinned);
+  const pinnedOnly = automaticSegment(pinned);
+  const pinnedOnlyTokens = estimateTokens(pinnedOnly);
+
+  // 主动偏好线索只在没有普通相关候选时补位，并且与整段（相对同一渲染下的仅置顶）比较增量。
+  if ((settings.audience === undefined || settings.audience === 'owner')
+    && settings.localPreferences === true && settings.today && dynamic.length === 0
+    && !picked.query.truncated) {
+    const currentText = settings.currentText ?? latestInputText(inputs);
+    const cue = preferenceCue(entries, currentText === '' ? picked.query.text : currentText, settings.today,
+      undefined, { localPreferences: true, audience: settings.audience ?? 'owner', today: settings.today });
+    if (cue) {
+      const entry = entries[cue.index]!;
+      const index = cue.index + 1;
+      const preferenceItem: MemoryRecommendationItem = {
+        index, ref: `${entry.path}:${entry.line}`, path: entry.path,
+        line: entry.line, summary: entry.summary, pinned: false, score: 0, via: 'preference', matched: [],
+      };
+      const items = [...pinned, preferenceItem];
+      const segment = preferenceSegment(items);
+      const spent = estimateTokens(segment) - pinnedOnlyTokens;
+      if (spent <= MEMORY_PREFERENCE_TOKEN_BUDGET) return {
+        ...picked, segment, counts: { ...picked.counts, preference: 1 },
+        items, audit: withAudit(picked, { spentTokens: spent, pinnedOnlyTokens, droppedByBudget: 0 }),
+      };
+    }
+  }
+
+  // 动态推荐按 128 估算 token 硬顶；从最低优先级的尾部开始放弃，不截半句、不动合规置顶。
+  let keptDynamic = [...dynamic];
+  let dropped = 0;
+  while (keptDynamic.length > 0) {
+    const candidateItems = [...pinned, ...keptDynamic];
+    const segment = automaticSegment(candidateItems);
+    const spent = estimateTokens(segment) - pinnedOnlyTokens;
+      if (spent <= MEMORY_DYNAMIC_TOKEN_BUDGET) {
+        const usedCues = keptDynamic.filter(item => item.via === 'cue').length;
+        return {
+          ...picked, items: candidateItems,
+          counts: {
+            pinned: pinned.length, bm25: keptDynamic.filter(item => item.via === 'bm25').length,
+            ...(usedCues > 0 ? { cue: usedCues } : {}),
+          },
+          segment,
+          audit: withAudit(picked, {
+            spentTokens: spent, pinnedOnlyTokens, droppedByBudget: dropped, generatedCuesUsed: usedCues,
+          }),
+        };
+    }
+    keptDynamic.pop();
+    dropped += 1;
+  }
+  return {
+    ...picked, items: pinned, counts: { pinned: pinned.length, bm25: 0 }, segment: pinnedOnly,
+    audit: withAudit(picked, {
+      spentTokens: 0, pinnedOnlyTokens, droppedByBudget: dropped,
+    }),
+  };
 }
 
 // ──────────────────────────────── 渲染 ────────────────────────────────

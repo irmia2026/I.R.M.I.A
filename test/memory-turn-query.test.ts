@@ -34,6 +34,21 @@ test('a burst keeps the text before its trailing attachment', () => {
   assert.deepEqual(collectMemoryQueryInputs([attachment], 2, () => first), []);
 });
 
+test('follow-ups respect group authors, blocked inputs, reset, and ordinary compaction', () => {
+  const first = wake(1, 'group1', '旧主题', 'group');
+  const other = wake(3, 'group1', '别人刚提的主题', 'group');
+  if (other.type === 'wake/channel') other.data.person = 'other';
+  const current = wake(4, 'group1', '继续', 'group-at');
+  const run = (boundary: AppEvent) => collectMemoryQueryInputs([current], 4,
+    seq => [null, first, boundary, other][seq] ?? null).map(input => input.seq);
+  const reset = { ...first, seq: 2, type: 'compaction/summary', visibility: 'internal',
+    data: { coveredUpToSeq: 1, summary: 'reset' } } as AppEvent;
+  assert.deepEqual(run(reset), [4]);
+  assert.deepEqual(run({ ...reset, visibility: 'model' }), [1, 4]);
+  assert.deepEqual(run({ ...reset, type: 'input/claimed', data: { reason: 'conversation-blocked', wakeSeqs: [1] } } as AppEvent), [4]);
+  assert.deepEqual(collectMemoryQueryInputs([first, other, current], 4, () => null).map(i => i.seq), [1, 4]);
+});
+
 test('a long message keeps its final question and reports the clipping', () => {
   const long = '背景。'.repeat(300) + '橘猫项目的回滚负责人是谁';
   const query = buildMemoryQuery([{ seq: 1, text: long }], true);

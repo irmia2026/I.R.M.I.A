@@ -38,6 +38,13 @@ export interface ToolRegistryLike {
 
 export interface FsToolOptions {
   /**
+   * 当前轮受众（动态回调，调用工具时读取）。
+   *
+   * `'external'` 时，文件工具拒绝读写私人记忆域（记忆、日记与关系卡）；
+   * 不传表示未接线，保持旧行为（离线装配与旧测试不受影响）。
+   */
+  memoryAudience?: () => MemoryAudience;
+  /**
    * 数据目录绝对路径。省略时由 ctx.workspaceRoot 推导为 `<workspaceRoot>/data`
    * （schema §11 落盘目录）。
    */
@@ -96,6 +103,8 @@ export interface FsToolOptions {
    */
   protectedPaths?: readonly string[];
 }
+
+export type MemoryAudience = 'owner' | 'external';
 
 // ──────────────────────────────── 可注入依赖 ────────────────────────────────
 

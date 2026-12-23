@@ -70,9 +70,10 @@ test('automatic recommendations supply matching evidence, deduplicate it and ski
     'MEMORIES/notes.md': '拼图盒子放在门边。\n',
   });
   const index = buildMemoryIndex(h.dataDir, { full: true });
-  const weak = selectAutomaticMemoryRecommendation(index.entries, [{ seq: 1, text: '图' }]);
+  const automaticOptions = { today: '2026-12-23', localPreferences: false, audience: 'owner' as const };
+  const weak = selectAutomaticMemoryRecommendation(index.entries, [{ seq: 1, text: '图' }], automaticOptions);
   assert.equal(weak.segment, '');
-  const match = selectAutomaticMemoryRecommendation(index.entries, [{ seq: 2, text: '星图计划回滚负责人' }]);
+  const match = selectAutomaticMemoryRecommendation(index.entries, [{ seq: 2, text: '星图计划回滚负责人' }], automaticOptions);
   assert.equal(match.counts.bm25, 1);
   assert.match(match.segment ?? '', /回滚负责人是海棠/u);
   const episode = index.entries.findIndex(entry => entry.path.startsWith('MEMORIES/episodes/')) + 1;
@@ -205,7 +206,7 @@ test('oversized documents report partial index coverage; output and number of en
   assert.match((await h.read({ query: 'findable' })).content, /容量上限/u);
   h.put('MEMORIES/many.md', Array.from({ length: 5100 }, (_, i) => `- entry${i}`).join('\n'));
   const index = buildMemoryIndex(h.dataDir, { full: true });
-  assert.equal(index.entries.length, 5000);
+  assert.equal(index.entries.length, 5101, 'capacity raised to 20000 keeps the 5001st entry reachable');
   assert.equal(index.incomplete, true);
 });
 

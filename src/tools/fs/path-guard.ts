@@ -229,6 +229,19 @@ async function deepestExisting(target: string): Promise<{ base: string; rest: st
   }
 }
 
+/**
+ * 把一个可能尚不存在的路径规整为「已解符号链接」的绝对路径：取最深已存在祖先的
+ * realpath，再把尚不存在的尾段拼回去。
+ *
+ * 与 `resolveInsideRoot` 的 `effective` 同口径；受众域等额外判定需要在不触发
+ * 「目标不存在」错误之前先看真实落点，因此单独复出这一条。
+ */
+export async function canonicalizeForComparison(target: string): Promise<string> {
+  const absolute = resolve(target);
+  const { base, rest } = await deepestExisting(absolute);
+  return rest.length === 0 ? base : join(base, ...rest);
+}
+
 export interface GuardOptions {
   /** 允许目标不存在（写入新文件场景）；false 时目标必须已存在 */
   allowMissing?: boolean;

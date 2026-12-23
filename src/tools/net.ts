@@ -38,7 +38,8 @@ import { decodeText } from '../util/bytes-text.ts';
 import { htmlTitle, htmlToMarkdown, looksLikeSpaShell, htmlImageCandidates } from './html-to-md.ts';
 import { pinnedHttpFetch, withNetworkSignal } from './http-transport.ts';
 import { expandAliases, resolveInsideRoot } from './fs/path-guard.ts';
-import { pathAliasesFor } from './fs/env.ts';
+import { createEnv, memoryAudiencePathDenial, pathAliasesFor } from './fs/env.ts';
+import { FS_ERROR_CODES, type MemoryAudience } from './fs/types.ts';
 import {
   TOOL_ERROR_CODES,
   argsRecord,
@@ -285,6 +286,8 @@ export const defaultNetDeps: NetDeps = {
 export interface NetToolsOptions {
   /** 生效数据目录；缺省保留独立工具工厂的历史推导规则。 */
   dataDir?: string;
+  /** 当前轮受众；外部受众不能经 http_download 写入私人记忆域。 */
+  memoryAudience?: () => MemoryAudience;
   /** 将附件短引用（aN）解析成临时地址（http_download 专用）。 */
   resolveShortUrl?: (ref: string, ctx: ToolContext) => { ok: true; url: string } | { ok: false; reason: string };
   /** 显式放行的主机名（大小写不敏感，不含端口）。默认空 = 全私网拦死 */
@@ -797,6 +800,10 @@ async function guarded(
 
 export function createNetTools(options: NetToolsOptions = {}, depsOverride: Partial<NetDeps> = {}): ToolDefinition[] {
   const pages = new Map<string, { page: RenderParams; at: number; bytes: number }>();
+  const privacyEnv = createEnv({
+    ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
+    ...(options.memoryAudience === undefined ? {} : { memoryAudience: options.memoryAudience }),
+  });
   let cachedBytes = 0;
   const renderPage = (page: RenderParams): ToolHandlerResult => page.status >= 400
     ? errorResult(renderHttpResult(page), `HTTP_${page.status}`, [EXTERNAL_CONTENT_NOTE])
@@ -1028,6 +1035,10 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
           // 这个工具就成了那条边界上唯一一个"没人读它"的入口。
           // v64：先过**与 fs 族同一张别名表**（MEMORIES/、diary/ 落记忆目录）——具名根在所有工具里一致。
           const aliasedDest = expandAliases(destInput, pathAliasesFor(ctx, options.dataDir), ctx.workspaceRoot);
+          const memoryDenied = await memoryAudiencePathDenial(privacyEnv, ctx, aliasedDest, 'http_download');
+          if (memoryDenied.blocked) {
+            return errorResult(`拒绝写入：${memoryDenied.reason}`, FS_ERROR_CODES.PATH_DENIED);
+          }
           const guard = await resolveInsideRoot(ctx.workspaceRoot, aliasedDest, {
             allowMissing: true,
             purpose: 'http_download',

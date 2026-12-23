@@ -58,12 +58,18 @@
  *    因此只用在**非正则**那条路上：`['ext:ts','--','attachment']` 正常，`['--','-foo']` 不报错。
  */
 
-import { relative } from 'node:path';
+import { join, relative } from 'node:path';
 
 import { PATH_HINT } from '../boundary.ts';
 import { effectiveBoundaryRoot } from '../boundary.ts';
-import type { FsEnv } from './env.ts';
-import { resolveGuarded } from './env.ts';
+import type { FsEnv, MemoryPrivacyScope } from './env.ts';
+import {
+  isExternalAudience,
+  isPrivateMemoryPath,
+  memoryPrivacyScope,
+  privateMemoryExclusionGlobs,
+  resolveGuarded,
+} from './env.ts';
 import { LINUX_FIND_SORT_KEYS, runLinuxFind, type LinuxFindOptions } from './linux-find.ts';
 import { buildMatcher } from './search-core.ts';
 import { estimateTokens } from '../registry.ts';
@@ -92,6 +98,8 @@ const MAX_FILE_BYTES = 8 * 1024 * 1024;
 
 interface SearchHit {
   relPath: string;
+  /** 引擎原样给出的路径（可能是绝对路径；过滤兜底用） */
+  sourcePath: string;
   line: number;
   column: number;
   text: string;
@@ -251,6 +259,7 @@ function parseRgNullOutput(stdout: string, root: string, fallbackPath: string): 
   // 上下文缓冲：同一文件的连续行先攒着，遇到匹配行再分配到前后
   interface Pending {
     file: string;
+    sourcePath: string;
     line: number;
     text: string;
     isMatch: boolean;
@@ -273,6 +282,7 @@ function parseRgNullOutput(stdout: string, root: string, fallbackPath: string): 
       }
       hits.push({
         relPath: item.file,
+        sourcePath: item.sourcePath,
         line: item.line,
         column: 1,
         text: item.text,
@@ -310,10 +320,23 @@ function parseRgNullOutput(stdout: string, root: string, fallbackPath: string): 
     const pendingFile = relative(root, file).replaceAll('\\', '/');
     const last = pending[pending.length - 1];
     if (last !== undefined && last.file !== pendingFile) flush();
-    pending.push({ file: pendingFile, line: lineNo, text, isMatch });
+    pending.push({ file: pendingFile, sourcePath: file, line: lineNo, text, isMatch });
   }
   flush();
   return hits;
+}
+
+/** 一条 grep 命中是否落在私人记忆域内（原始路径与工作根相对路径都检查） */
+function hitTouchesPrivateMemory(
+  hit: SearchHit,
+  scope: MemoryPrivacyScope,
+  workspaceRoot: string,
+  searchRoot: string,
+): boolean {
+  for (const candidate of [hit.sourcePath, hit.relPath]) {
+    if (isPrivateMemoryPath(scope, candidate, [workspaceRoot, searchRoot])) return true;
+  }
+  return false;
 }
 
 export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefinition {
@@ -374,6 +397,7 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
       const fixedStrings = readOptionalBool(args, 'fixed_strings') ?? false;
       const globArg = readOptionalString(args, 'glob');
 
+      const external = isExternalAudience(env);
       const pathInput = readOptionalString(args, 'path') ?? '.';
       // **目录与单个文件都收**（P3）：传目录照旧递归搜，传文件就只搜那一个文件——
       // 这正是 rg 的基本用法，`--with-filename` 已经在，单文件的命中照样带文件名。
@@ -393,6 +417,7 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
       if (ctx.signal.aborted) return ABORTED_RESULT;
 
       const globs = globArg === undefined ? [] : splitGlobs(globArg);
+      const privacyScope = external ? await memoryPrivacyScope(env, ctx) : null;
       const rgArgs = [
         '--line-number',
         '--no-heading',
@@ -406,6 +431,11 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
       if (ignoreCase) rgArgs.push('--ignore-case');
       if (fixedStrings) rgArgs.push('--fixed-strings');
       for (const glob of globs) rgArgs.push('--glob', glob);
+      // 外部受众：优先在引擎层排除私人记忆域（放在用户 glob 之后，排除规则优先）；
+      // 解析输出后还有一次路径级兜底过滤。
+      if (privacyScope !== null) {
+        for (const glob of privateMemoryExclusionGlobs(privacyScope)) rgArgs.push('--glob', glob);
+      }
       rgArgs.push('--', pattern, searchRoot);
 
       const result: ProcessResult = await env.deps.runProcess(gate.command, rgArgs, {
@@ -432,8 +462,11 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
         );
       }
 
-      const hits = parseRgNullOutput(result.stdout, ctx.workspaceRoot, searchRoot);
+      let hits = parseRgNullOutput(result.stdout, ctx.workspaceRoot, searchRoot);
       if (hits === null) return fail(FS_ERROR_CODES.SEARCH_FAILED, '结果记录过多，无法完整统计，请缩小 path/glob。');
+      if (privacyScope !== null) {
+        hits = hits.filter((hit) => !hitTouchesPrivateMemory(hit, privacyScope, ctx.workspaceRoot, searchRoot));
+      }
       for (const hit of hits.slice(0, maxResults)) {
         const hit2 = matcher(hit.text);
         hit.column = hit2 === null ? 1 : hit2.index + 1;
@@ -716,12 +749,15 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       // 是仓库明令禁止的第二例）⇒ 那一档下默认仍是**边界根**；`full` 档（不设边界）才真的全盘。
       // 空串与不传**同义**（不做出第三种行为）：两者都走这里的默认。
       const pathInput = (readOptionalString(args, 'path') ?? '').trim();
+      const external = isExternalAudience(env);
       let searchRoot: string | null;
-      if (pathInput === '' && !local) {
+      if (pathInput === '' && !local && !external) {
         searchRoot = effectiveBoundaryRoot(ctx); // null = 不设边界（full 档）⇒ 真·全盘
       } else {
+        // 外部受众不传 path 时保守限定到工作根（并配合下面的私人域排除/过滤）
+        const fallbackRoot = external ? ctx.workspaceRoot : (effectiveBoundaryRoot(ctx) || ctx.workspaceRoot);
         const guarded = await resolveGuarded(env, ctx,
-          pathInput || effectiveBoundaryRoot(ctx) || ctx.workspaceRoot, {
+          pathInput || fallbackRoot, {
           purpose: 'find',
           access: 'read',
           requireDirectory: true,
@@ -742,12 +778,21 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       }
       if (ctx.signal.aborted) return ABORTED_RESULT;
 
+      const privacyScope = external ? await memoryPrivacyScope(env, ctx) : null;
+      const isPrivatePath = (candidate: string): boolean => privacyScope !== null
+        && isPrivateMemoryPath(privacyScope, candidate,
+          searchRoot === null ? [ctx.workspaceRoot] : [ctx.workspaceRoot, searchRoot]);
+
       if (gate === null) {
         try {
+          const excludedRoots = privacyScope === null
+            ? []
+            : [...new Set([...privacyScope.raw, ...privacyScope.canonical])];
           const result = await runLinuxFind({
             root: searchRoot ?? ctx.workspaceRoot, pattern, regex, ignoreCase, matchPath, wholeWord,
             ext, fileType, maxResults, detail: detail === 'full',
             descending: order.value === 'desc', sortBy: (sortBy ?? 'name') as LinuxFindOptions['sortBy'],
+            ...(excludedRoots.length === 0 ? {} : { excludedRoots }),
           }, ctx.signal);
           if ('error' in result) {
             return result.invalidPattern ? invalidArgs('find', result.error)
@@ -806,7 +851,8 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
         // `-get-result-count`：引擎自带的计数器，**只回一个数**（实测 189ms vs 数 74,527 行 431ms
         // ——全盘成为默认之后，这条路的行数会从千级涨到万级，值得换）。过滤器与列表档同一套
         // （`scopeArgs` + 下面那几对开关都已拼好），所以数出来的口径一致。
-        ? await env.deps.runProcess(gate.command, ['-get-result-count', ...esArgs], {
+        // 外部受众不能直接用引擎计数（它会把私人记忆域算进去）：取全部路径，过滤后再数。
+        ? await env.deps.runProcess(gate.command, external ? esArgs : ['-get-result-count', ...esArgs], {
             timeoutMs: 14_000,
             signal: ctx.signal,
           })
@@ -827,14 +873,14 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       // ⚠ 计数器路：老版本/异常（非 0 退出、输出不是纯数字）⇒ **回落**到"不加 -n 数 stdout 行数"
       // 那条老路（同一个数，只是慢）；回落失败才报错。
       const engineDead = result.code === 8 || /IPC|Everything search client/u.test(result.stderr);
-      const counted = countOnly ? parseEsCount(result.stdout) : null;
-      if (countOnly && result.code === 0 && !result.timedOut && counted !== null) {
+      const counted = countOnly && !external ? parseEsCount(result.stdout) : null;
+      if (countOnly && !external && result.code === 0 && !result.timedOut && counted !== null) {
         return ok(
           `${engine}\n模式 ${'`'}${pattern}${'`'} · 命中 ${counted} 个${filterNote}\n`
           + `（max_results=0：只统计不列条目；要看清单请传 max_results≥1）${decodeNote(result)}`,
         );
       }
-      const fallback = countOnly && !engineDead && !result.timedOut && result.code !== null && (result.code !== 0 || counted === null)
+      const fallback = countOnly && !external && !engineDead && !result.timedOut && result.code !== null && (result.code !== 0 || counted === null)
         ? await env.deps.runProcess(gate.command, esArgs, { timeoutMs: 14_000, signal: ctx.signal })
         : null;
       const effective = fallback ?? result;
@@ -852,7 +898,9 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       }
       const stdout = effective.stdout;
       if (countOnly) {
-        const total = stdout.split(/\r?\n/u).filter(line => line.trim()).length;
+        const lines = stdout.split(/\r?\n/u).map(line => line.trim()).filter(line => line !== '');
+        // 外部受众的计数同样只数过滤后的可见结果，不把私人记忆域算进去
+        const total = external ? lines.filter(line => !isPrivatePath(line)).length : lines.length;
         return ok(`${engine}\n命中 ${total} 个${filterNote}（max_results=0：只统计不列条目）${decodeNote(effective)}`);
       }
 
@@ -861,13 +909,17 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
       // detail:'full' —— devkit 一次调用能拿到的全在这里：每条 name/size/修改时间，
       // 外加头部总大小（源 `tools/es_search.py:316-346` 的 items + total_size + count）。
       if (detail === 'full') {
-        const items = parseEsCsv(stdout).slice(0, maxResults);
+        const rawItems = parseEsCsv(stdout);
+        const visibleItems = external
+          ? rawItems.filter((item) => !isPrivatePath(join(item.dir, item.name)))
+          : rawItems;
+        const items = visibleItems.slice(0, maxResults);
         const knownSizes = items.filter((item) => item.sizeKnown);
         const totalSize = knownSizes.reduce((sum, item) => sum + item.size, 0);
         // 目录在 es.exe 的 CSV 里**没有大小**（Size 列是空串，实测）：一个目录都没有大小时
         // 就不编一个"共 0 B"出来（那是假信息），索性不给这一段。
         const sizeNote = knownSizes.length === 0 ? '' : ` · 共 ${formatBytes(totalSize)}`;
-        const truncated = items.length >= maxResults;
+        const truncated = rawItems.length >= maxResults;
         const header =
           `模式 ${'`'}${pattern}${'`'} · 命中 ${truncated ? "至少 " : ""}${items.length} 个${filterNote}${sizeNote}`
           + (truncated ? `（前 ${items.length} 项合计）` : '');
@@ -880,11 +932,12 @@ export function createFindTool(env: FsEnv, gate: SearchEngineGate | null): ToolD
         return ok(`${engine}\n${header}\n\n${listPreview(body)}${truncationNote(items.length, maxResults)}${decodeNote(effective)}`);
       }
 
-      const found = stdout
+      const rawFound = stdout
         .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter((line) => line !== '');
-      const header = `模式 ${'`'}${pattern}${'`'} · 命中 ${found.length >= maxResults ? "至少 " : ""}${found.length} 个${filterNote}`;
+      const found = external ? rawFound.filter((p) => !isPrivatePath(p)) : rawFound;
+      const header = `模式 ${'`'}${pattern}${'`'} · 命中 ${rawFound.length >= maxResults ? "至少 " : ""}${found.length} 个${filterNote}`;
       const limited = found.slice(0, maxResults);
       const body = listPreview(limited.map((p) => relative(ctx.workspaceRoot, p).replaceAll('\\', '/')));
       return ok(

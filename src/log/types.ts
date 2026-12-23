@@ -229,6 +229,8 @@ export interface ChannelRenderContext {
   personRef?: string;
   /** 本轮消息短引用（如 m81）；旧日志缺省时退回原始 messageId。 */
   messageRef?: string;
+  /** 被引用/回复的消息短引用；只在文本带 OneBot `[引用 #id]` 前缀且已登记时写入。 */
+  quotedRef?: string;
   /** 与 data.attachments 按下标对齐的附件短引用（如 a21）；旧日志缺省。 */
   attachmentRefs?: string[];
   /** 同批连发里其他成员消息的短引用（键为事件 seq 字符串）；旧日志缺省。 */
@@ -236,6 +238,7 @@ export interface ChannelRenderContext {
     sid?: string;
     personRef?: string;
     messageRef?: string;
+    quotedRef?: string;
     attachmentRefs?: string[];
   }>;
 }
@@ -1056,6 +1059,11 @@ export function contextImageSkipText(reason: ContextImageSkipReason): string {
 export interface ChannelRead extends EventEnvelope<'channel/read', {
   sid: string;
   upToSeq: number;
+  /**
+   * 这一屏真正展示到的最大事件 seq（含她自己的发言、notice、self-action）。
+   * 旧日志没有这一格；会话簿折叠时以该 channel/read 事件自身的 seq 作为保守边界。
+   */
+  upToEventSeq?: number;
 }> {}
 
 /**
@@ -1832,6 +1840,18 @@ export interface CompactionSummary extends EventEnvelope<'compaction/summary', {
   coveredUpToSeq: number; summary: string;
   /** 她主动 compact/reset 时写下的原因（可选；自动压缩没有这一格）。 */
   reason?: string;
+  /**
+   * 交接摘要的来源（v3.1 起的新记录带；旧日志缺省，需按 origin/收据追溯）。
+   * reset 为内部重置标记；custom 为用户/调用方提供的原样交接正文；
+   * migration/quarantine 为旧摘要升级修复产生的替代记录。
+   */
+  source?: 'auto' | 'slash' | 'agent-compact' | 'custom' | 'reset' | 'migration' | 'quarantine';
+  /** 交接生成规则版本；缺省=旧版（没有重置边界证明）。 */
+  handoffRuleVersion?: number;
+  /** 生成时同作用域最近一次重置覆盖点（新记录的证据）。 */
+  resetCoveredUpToSeq?: number;
+  /** 替代的旧摘要事件 seq；可列多条（同覆盖点的旧记录）。 */
+  supersedes?: number | number[];
 }> {}
 
 /**

@@ -186,7 +186,7 @@ async function makeRig(t: TestContext, patch: (config: AppConfig) => void = () =
       } as unknown as AppEvent);
       emitted.push(event);
     },
-    channelReader: async (sid, limit, before) => await real.readChannelMessages(sid, limit, before),
+    channelReader: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     channelSpokenReader: async (sid) => await real.readChannelSpoken(sid),
     timezone: TZ,
   });
@@ -228,7 +228,7 @@ async function makeRig(t: TestContext, patch: (config: AppConfig) => void = () =
       assert.equal(result.isError, undefined, `read_channel 不该报错：${result.content}`);
       return result.content;
     },
-    view: async (sid, limit) => await real.readChannelMessages(sid, limit),
+    view: async (sid, limit, before, after) => await real.readChannelMessages(sid, limit, before, after),
     /**
      * 与运行期同一条渲染路径（`render`）+ **real-loop 注入的那个 loader 的逐字逻辑**
      * （`real-loop.ts` 的 `agentDeps`：`source === 'file'` 走 `readFileImage`、否则
@@ -324,9 +324,8 @@ test('① 默认（没点名她）：那一行给的是**可用的地址**，一
   // ①-a 那一行的逐字形状：图 + **地址**（她据此 http_download → vision_read）
   assert.match(lineOf(content, 1), /［图 http:\/\/127\.0\.0\.1:\d+\/a\.png］/u,
     `那一行必须带上可用引用（只有一个 ［图］ 的话她没法自己去看）：\n${content}`);
-  // ①-b 整批说一次"那是临时直链、怎么取"——每行都缀一句太贵
-  assert.match(content, /框里的图只给了地址：那是临时直链/u, `没说清地址会过期：\n${content}`);
-  assert.match(content, /http_download/u, '要给出一条她自己能走的路');
+  // ①-b 固定图例已搬进 SELF_BRIEF，回执不再每次重印。
+  assert.equal(content.includes('框里的图只给了地址'), false, `固定图例不再进回执：\n${content}`);
 
   // ①-c 机制那一侧：一个 `image/attached` 都没写
   assert.deepEqual(attachedEvents(rig).map((e) => e.data), [], '没点名她的那些，一张都不许装配');
@@ -440,8 +439,8 @@ test('④ 一次读里三张图：只带 N 张（=2），超的那张如实说"�
   assert.match(lineOf(content, 12), /（没带进上下文：这一次读的图片名额用完了）/u,
     `超上限那张要如实说：\n${content}`);
   assert.ok(lineOf(content, 12).includes(urls[2]!), '没带的那张，地址照旧在（她还是能自己看）');
-  // 整批报数：用户要的「超了如实说"还有 k 张没带"」
-  assert.match(content, /其中 1 张图这次没带进上下文/u, `\n${content}`);
+  // 逐行已经写明哪张没带；不再在框后再报一次总数。
+  assert.equal(content.includes('其中 1 张图这次没带进上下文'), false, content);
   assert.equal(imageUrls(rig.request()).length, 2, '请求体里正好 N 张');
 });
 
@@ -460,7 +459,7 @@ test('④ 名额跟 `vision.maxContextImages` 走（同一套准入）：配成 
   assert.equal(attachedEvents(rig).length, 1, 'maxContextImages=1 ⇒ 这一次读只带 1 张');
   assert.match(lineOf(content, 21), /（已带进上下文）/u);
   assert.match(lineOf(content, 22), /（没带进上下文：这一次读的图片名额用完了）/u);
-  assert.match(content, /其中 1 张图这次没带进上下文/u, `\n${content}`);
+  assert.equal(content.includes('其中 1 张图这次没带进上下文'), false, content);
 });
 
 test('④ 图片直通关着（imagesToContext=false）：与默认那条路逐字相同，只给地址', async (t) => {

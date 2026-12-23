@@ -1113,7 +1113,7 @@ describe('此刻层 · 行首标签', () => {
       now: NOW_A,
     });
     const layer = envLayer(r);
-    assert.equal(NOW_LAYER_FIELD_LABELS.length, 11);
+    assert.equal(NOW_LAYER_FIELD_LABELS.length, 10);
     for (const label of NOW_LAYER_FIELD_LABELS) {
       const marks = layer.split(`\n${label}：`).length - 1;
       assert.equal(marks, 1,
@@ -1127,77 +1127,25 @@ describe('此刻层 · 行首标签', () => {
 
 });
 
-// ──────────────────────────────── 此刻层 · 注入预警（v25） ────────────────────────────────
+// ──────────────────────────────── 防注入提醒只在原消息旁出现一次 ────────────────────────────────
 
-/**
- * 用户 2026-10-02 的口径（这一段的三条都在断言里）：
- *
- *   > "框架是作为一个它者存在的" / "判断应该由她自己决定" / "这个提示应该稍微存在一段时间"
- *
- * 所以它**形同此刻层**：作为这张字段表里的一段（`预警：`），只要那件事还成立就每轮都在、
- * 不唤醒她；只列事实（谁、几次、最近一次），不替她决定怎么反应；没有示警时整段不出现。
- */
-describe('此刻层 · 注入预警（v25）', () => {
+describe('此刻层不再重复注入防注入提醒', () => {
   const c2c: InjectionWarnFacts = {
     who: '用户（阿岚）', chatType: 'c2c', person: 'OPENID_A', count: 2, lastTs: '2020-06-01T08:48:00.000Z',
   };
-  const group: InjectionWarnFacts = {
-    who: '技术群', chatType: 'group', person: 'OPENID_X', count: 1, lastTs: '2020-06-01T06:00:00.000Z',
-  };
-
-  test('没被示过警：连"预警"两个字都不出现（空数组与不传都算）', () => {
-    for (const [name, injection] of [
-      ['空数组', []],
-      ['没传', null],
-    ] as Array<[string, InjectionWarnFacts[] | null]>) {
-      const now = envLayer(renderOnce({ injection }));
-      assert.ok(!now.includes('预警'), `${name}：不该出现预警那一段：\n${now}`);
-      assert.ok(!now.includes('曾试图打探'), `${name}：更不该出现历史行`);
-    }
+  test('即使传入旧窗口汇总素材，此刻层也不出现「预警：」或框架提示', () => {
+    const now = envLayer(renderOnce({ injection: [c2c] }));
+    assert.equal(now.includes('预警：'), false, now);
+    assert.equal(now.includes('曾试图打探'), false, now);
+    assert.equal(now.includes('[框架提示]'), false, now);
   });
-
-  test('被示过警：按用户给的格式列谁、几次、最近一次；判断权留给她', () => {
-    const now = envLayer(renderOnce({ injection: [c2c, group] }));
-    assert.ok(now.includes('预警：\n[框架提示] 最近 24 小时里有外部消息带着想指挥你的迹象'), now);
-    assert.ok(now.includes('那几句话已经附在各自那条消息旁边了。'), '要说清那句话在哪儿，她才知道去看');
-    assert.ok(now.includes('历史（最近 24 小时）：'), '用户给的那行标题逐字在');
-    assert.ok(now.includes('· 用户（阿岚）（单聊） —— 曾试图打探/注入 2 次（最近一次 12 分钟前）'), now);
-    assert.ok(now.includes('· 技术群（群聊）· OPENID_X —— 曾试图打探/注入 1 次（最近一次 3 小时前）'), now);
-    const tail = '怎么看、要不要理、要不要点破，都由你。';
-    assert.ok(now.includes(tail), '框架给事实，反应归她——这句是那条款的落点');
-    assert.ok(
-      now.indexOf(tail) > now.indexOf('历史（最近 24 小时）：'),
-      '收尾那句跟在历史之后（先摆事实，再把决定权交回去）',
-    );
-  });
-
-  test('出现时仍在此刻层（请求尾部），且只有此刻层变', () => {
+  test('旧的 injection 素材不再改变请求体', () => {
     const events = buildMixedLog();
     const wake = lastEvent(events);
     const quiet = renderOnce({ events, wakeEvent: wake, injection: [] });
     const warned = renderOnce({ events, wakeEvent: wake, injection: [c2c] });
-
-    assert.equal(quiet.instructions, warned.instructions, 'instructions 一个字节都不许动');
-    const warning = envLayer(warned);
-    assert.ok(warning.startsWith(NOW_LAYER_BANNER), '预警在这一条里（此刻层）');
-    const stripNow = (r: RenderedRequest): unknown[] =>
-      r.input.filter(i => !(i.type === 'message' && String(i.content).startsWith(NOW_LAYER_BANNER)));
-    assert.deepEqual(stripNow(quiet), stripNow(warned), '除此刻层外的 input 逐项不变');
-  });
-
-  test('窗口边界由素材层负责：render 只格式化（不自己按时间筛）', () => {
-    // 判据（24 小时窗口、按人归并）在 `notedWarningsOf` 里，测试见 injection.test.ts。
-    // 这里只锁一件事：传进来的事实原样出现，render 不偷偷再筛一遍——否则"两份判据"
-    // 迟早给出两种历史（她自己看到的与事件里记的对不上）。
-    const outside: InjectionWarnFacts = { ...c2c, lastTs: '2020-05-01T00:00:00.000Z' };
-    const now = envLayer(renderOnce({ injection: [outside] }));
-    assert.ok(now.includes('曾试图打探/注入 2 次'), now);
-    assert.ok(now.includes('最近一次 31 天前'), now);
-    const broken = envLayer(renderOnce({
-      injection: [{ ...c2c, lastTs: '不是时间' }],
-    }));
-    assert.ok(broken.includes('（时刻未知）'), '时间戳坏掉时不编一个时长出来');
-    assert.equal(INJECTION_WARN_WINDOW_MS, 24 * 60 * 60 * 1000, '窗口就是 24 小时（这段文字里的"24 小时"由它来）');
+    assert.deepEqual(warned.input, quiet.input, '不再有尾部重复提醒，两份请求逐项一致');
+    assert.equal(INJECTION_WARN_WINDOW_MS, 24 * 60 * 60 * 1000, '窗口常量仍只属于 GUI/事实层统计');
   });
 });
 

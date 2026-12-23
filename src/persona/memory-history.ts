@@ -79,6 +79,18 @@ function journalRows(dataDir: string, path: string): Array<{ at: string; source:
   return rows;
 }
 
+/** 最近一次由受管写路径记录的修订时间；旧文件没有日志时返回 null，由调用方明确降级。 */
+export function latestMemoryRecordedAt(dataDir: string, input: string): string | null {
+  const path = memoryHistoryPath(dataDir, input);
+  if (!path) return null;
+  const rows = journalRows(dataDir, path);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const at = Date.parse(rows[i]!.at);
+    if (Number.isFinite(at)) return new Date(at).toISOString();
+  }
+  return null;
+}
+
 export function listMemoryRevisions(dataDir: string, input: string, limit = 50): MemoryRevision[] {
   const path = memoryHistoryPath(dataDir, input);
   if (!path) throw new Error('版本历史只接受 MEMORIES/ 或 diary/ 下的 Markdown 文件。');

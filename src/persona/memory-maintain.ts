@@ -26,7 +26,7 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { link, mkdir, open, rename, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { dirname, join, basename } from 'node:path';
+import { dirname, join, basename, resolve } from 'node:path';
 
 import type { BudgetConsumed, MemoryMaintained, Projection } from '../log/types.js';
 import type { EventLog } from '../log/event-log.js';
@@ -39,6 +39,12 @@ import { VERSION_SCOPE_WORKSPACE, writeFileVersion } from './versions.ts';
 import { calendarDayOf, isCalendarDay, shiftCalendarDay } from '../util/calendar.ts';
 import { RELATIONSHIP_AGREEMENTS_MAX, type ExternalConversations } from '../channel/external-conversations.ts';
 import { legacyExternalRelationship } from './relationship.ts';
+import { formatEntry, parseEntryLine, parseFactShape, shiftDay, type FactShape, type MemoryEntry } from './memory-facts.ts';
+import { memoryHash } from './memory-source.ts';
+import {
+  MEMORY_CUES_GENERATOR, sanitizeGeneratedCues, storeMemoryCueRecords, type MemoryCueRecord,
+} from './memory-cues-store.ts';
+import { storeMemoryFactTimes } from './memory-fact-meta.ts';
 
 // ──────────────────────────────── 常量 ────────────────────────────────
 
@@ -145,6 +151,8 @@ export interface MemoryOps {
   update: number;
   invalidate: number;
   noop: number;
+  /** 因新值有明确生效日而由旧值闭合为历史版本的数量（可选，旧调用点不受影响）。 */
+  superseded?: number;
 }
 
 export interface MaintainMemoryResult {
@@ -186,6 +194,10 @@ export interface MaintainMemoryResult {
   lightTokens: number;
   lightCalls: number;
   modelFailures: number;
+  /** 本次实际绑定到成功发布且修订完整的条目上的生成线索数（可丢弃派生数据）。 */
+  generatedCues: number;
+  /** facts 已保存但修订记录失败时标出来源链缺口；依赖修订的线索不会启用。 */
+  revisionGap?: boolean;
 }
 
 export interface DiaryMaintenance {
@@ -263,22 +275,6 @@ export function ensureMemorySeeds(dataDir: string): string[] {
 
 // ──────────────────────────────── facts.md 解析 ────────────────────────────────
 
-/** 一条记忆条目（行内格式：`- [!pinned] [valid 起 ~ 止] (source: …) 内容`） */
-interface MemoryEntry {
-  /** 原始行（无法解析出行内格式的自由文本行也保留） */
-  raw: string;
-  /** 是否是可解析的规范条目 */
-  parsed: boolean;
-  pinned: boolean;
-  invalid: boolean;
-  /** [valid 起] */
-  start: string | null;
-  /** [valid 起 ~ 止] 的止（单点 validity 为 null） */
-  end: string | null;
-  /** 标签之后的内容（含 `(source: …)` 前缀） */
-  body: string;
-}
-
 interface FactsDoc {
   /** 一级标题与说明行（首个 `## 区` 之前的内容） */
   preamble: string[];
@@ -329,54 +325,6 @@ function trimBlank(lines: string[]): string[] {
   return lines.slice(from, to);
 }
 
-/** 行内格式解析：只吃认识的标签，遇到不认识的 `[..]` 就停（不吞正文） */
-export function parseEntryLine(raw: string): MemoryEntry {
-  const entry: MemoryEntry = {
-    raw, parsed: false, pinned: false, invalid: false, start: null, end: null, body: raw.trim(),
-  };
-  const m = /^-\s+(.*)$/.exec(raw);
-  if (m === null) return entry;
-  let rest = m[1] ?? '';
-  let sawTag = false;
-  for (;;) {
-    const tag = /^\[([^\]]*)\]\s*/.exec(rest);
-    if (tag === null) break;
-    const inner = (tag[1] ?? '').trim();
-    if (inner === '!pinned') {
-      entry.pinned = true;
-      sawTag = true;
-      rest = rest.slice(tag[0].length);
-      continue;
-    }
-    const validity = /^(valid|invalid)\s+(\d{4}-\d{2}-\d{2})(?:\s*~\s*(\d{4}-\d{2}-\d{2}))?\s*(?:→|->)?$/.exec(inner);
-    if (validity === null) break;
-    if (validity[1] === 'invalid') entry.invalid = true;
-    entry.start = validity[2] ?? null;
-    entry.end = validity[3] ?? null;
-    sawTag = true;
-    rest = rest.slice(tag[0].length);
-  }
-  entry.body = rest.trim();
-  entry.parsed = sawTag;
-  return entry;
-}
-
-function formatEntry(e: {
-  pinned: boolean; invalid: boolean; start: string | null; end: string | null; body: string;
-}, invalidDate: string): string {
-  const tags: string[] = [];
-  if (e.pinned) tags.push('[!pinned]');
-  if (e.invalid) {
-    tags.push(`[invalid ${invalidDate} →]`);
-    // 溯源链保留：被标注失效时把原来的有效区间一并留在行里
-    if (e.start !== null) tags.push(e.end === null ? `[valid ${e.start}]` : `[valid ${e.start} ~ ${e.end}]`);
-  } else if (e.start !== null) {
-    tags.push(e.end === null ? `[valid ${e.start}]` : `[valid ${e.start} ~ ${e.end}]`);
-  }
-  const head = tags.length === 0 ? '- ' : `- ${tags.join(' ')} `;
-  return `${head}${e.body}`.trimEnd();
-}
-
 function renderFacts(doc: FactsDoc): string {
   const out: string[] = [...doc.preamble];
   if (out.length > 0) out.push('');
@@ -389,14 +337,100 @@ function renderFacts(doc: FactsDoc): string {
   return `${out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
 }
 
+/** 模型看到的事实现状：每条后附短版本号，供 UPDATE/INVALIDATE 绑定完整条目版本。 */
+function factsHintForModel(doc: FactsDoc): string {
+  return renderFacts(doc).split('\n').map(line => /^-\s/u.test(line)
+    ? `${line} #v:${memoryHash(line).slice(0, 8)}`
+    : line).join('\n');
+}
+
 /** 某分区里可解析的条目（保留行号，便于就地改写） */
 function entriesIn(doc: FactsDoc, section: AnySection): Array<{ index: number; entry: MemoryEntry }> {
   const out: Array<{ index: number; entry: MemoryEntry }> = [];
   doc.sections[section].forEach((line, index) => {
     const entry = parseEntryLine(line);
-    if (entry.parsed && /^-\s+/.test(line)) out.push({ index, entry });
+    // 未带有效日期标签的普通条目也是可整理的原样事实（旧数据兼容）；是否过期仍只看显式 end。
+    if (/^-\s+/.test(line) && entry.body !== '') out.push({ index, entry });
   });
   return out;
+}
+
+// ──────────────────────────────── 结构化变更保护 ────────────────────────────────
+
+function structuredFact(entry: Pick<MemoryEntry, 'body'>): { key: string; value: string } | null {
+  const shape = parseFactShape(entry.body);
+  if (shape.kind === 'project' && shape.subject && shape.attribute && shape.value) {
+    return { key: `project\u0000${shape.subject}\u0000${shape.attribute}`, value: shape.value.trim().toLowerCase() };
+  }
+  if (shape.kind === 'preference' && shape.topic && shape.value) {
+    return { key: `preference\u0000${shape.topic}`, value: shape.value.trim().replace(/\s+/gu, ' ').toLowerCase() };
+  }
+  return null;
+}
+
+/** 一条 facts 条目拥有从它的 `- ` 行开始、直到下一条同层 `- ` 行之前的子行（含缩进限定）。 */
+function entryBlockEnd(lines: readonly string[], start: number): number {
+  let end = start + 1;
+  while (end < lines.length && !/^-\s/u.test(lines[end] ?? '')) end++;
+  return end;
+}
+
+function hasLegacyDatePrefix(body: string): boolean {
+  let text = body.trimStart();
+  for (let i = 0; i < 3; i++) {
+    const source = /^\(source:[^)]*\)\s*/u.exec(text);
+    if (source) { text = text.slice(source[0].length); continue; }
+    break;
+  }
+  return /^\[\d{4}-\d{2}-\d{2}(?:[ T][^\]\n]*)?\]/u.test(text);
+}
+
+/**
+ * 新值带明确生效日时，只在一个结构化的旧值可唯一定位、旧值无明确结束日或早已结束的情况下，
+ * 把旧值闭合到生效日前一天。共任、同日起改、条件不明或存在多个旧值时一律不猜。
+ */
+function closeSupersededFact(doc: FactsDoc, addedBody: string, newStart: string, today: string): number {
+  const addedShape = parseFactShape(addedBody);
+  const added = structuredFact({ body: addedBody });
+  if (!added || addedShape.value === null) return 0;
+  const matches: Array<{ section: WriteSection; index: number; entry: MemoryEntry }> = [];
+  let ambiguous = false;
+  for (const section of WRITE_SECTIONS) {
+    for (const hit of entriesIn(doc, section)) {
+      if (hit.entry.invalid || hit.entry.dateError) continue;
+      const candidate = structuredFact(hit.entry);
+      if (!candidate || candidate.key !== added.key || candidate.value === added.value) continue;
+      if (hit.entry.start !== null && hit.entry.start < newStart) {
+        if (hit.entry.end === null) matches.push({ section, ...hit });
+        else if (hit.entry.end >= newStart) ambiguous = true;
+      } else if (hit.entry.start !== null && hit.entry.start === newStart) {
+        ambiguous = true;
+      }
+    }
+  }
+  if (ambiguous || matches.length !== 1) return 0;
+  const hit = matches[0]!;
+  const oldEnd = shiftDay(newStart, -1);
+  if (oldEnd === null || hit.entry.start === null || oldEnd < hit.entry.start) return 0;
+  doc.sections[hit.section][hit.index] = formatEntry({
+    pinned: hit.entry.pinned, invalid: false, start: hit.entry.start, end: oldEnd, body: hit.entry.body,
+  }, today);
+  return 1;
+}
+
+/** 同一主体属性已有更晚生效的版本：旧版是历史状态，不再被 TTL 当作“过期垃圾”移出活动视图。 */
+function hasLaterStructuredVersion(doc: FactsDoc, entry: MemoryEntry): boolean {
+  const old = structuredFact(entry);
+  if (!old || entry.start === null) return false;
+  for (const section of WRITE_SECTIONS) {
+    for (const hit of entriesIn(doc, section)) {
+      if (hit.entry.invalid || hit.entry.dateError) continue;
+      const other = structuredFact(hit.entry);
+      if (!other || other.key !== old.key || other.value === old.value) continue;
+      if (hit.entry.start !== null && hit.entry.start > entry.start) return true;
+    }
+  }
+  return false;
 }
 
 // ──────────────────────────────── TTL 修剪 ────────────────────────────────
@@ -409,23 +443,36 @@ function isExpired(entry: MemoryEntry, today: string): boolean {
 }
 
 /**
- * 把过期条目移入归档区（原地改写为 `[invalid …]` 标注，不删除）。
- * 归档区里的条目不会再次被移动（invalid 判定短路），所以重复整理是幂等的。
+ * 普通过期条目移入归档区，保留原 `[valid 起 ~ 止]` 区间（到期是有效期结束，不是纠错失效）。
+ * 结构化项目/偏好事实不因 TTL 搬出活动源：它们仍需供明确历史查询使用，是否现行由资格层按区间判断。
+ * 归档区里的条目不会再次被移动（invalid/非 active 区判定短路），所以重复整理是幂等的。
  */
 function expireByTtl(doc: FactsDoc, today: string): string[] {
   const moved: string[] = [];
   for (const section of ['pinned', 'promise', 'stable', 'observation'] as const) {
+    const lines = doc.sections[section];
     const keep: string[] = [];
-    for (const line of doc.sections[section]) {
+    let index = 0;
+    while (index < lines.length) {
+      const line = lines[index]!;
       const entry = parseEntryLine(line);
-      if (isExpired(entry, today)) {
+      if (/^-\s+/u.test(line) && isExpired(entry, today)) {
+        const end = entryBlockEnd(lines, index);
+        const block = lines.slice(index, end);
+        if (hasLaterStructuredVersion(doc, entry) || structuredFact(entry) !== null) {
+          keep.push(...block);
+          index = end;
+          continue;
+        }
         doc.sections.archive.push(formatEntry({
-          pinned: false, invalid: true, start: entry.start, end: entry.end, body: entry.body,
-        }, today));
+          pinned: false, invalid: false, start: entry.start, end: entry.end, body: entry.body,
+        }, today), ...block.slice(1));
         moved.push(entry.body);
+        index = end;
         continue;
       }
       keep.push(line);
+      index += 1;
     }
     doc.sections[section] = keep;
   }
@@ -446,9 +493,15 @@ const MERGE_SCHEMA = {
           section: { type: 'string', enum: ['pinned', 'promise', 'stable', 'observation'] },
           entry: { type: 'string' },
           target: { type: 'string' },
+          targetVersion: { type: 'string', description: '既有条目的版本号（#v: 后的 8 位十六进制）' },
           reason: { type: 'string' },
+          cues: {
+            type: 'array',
+            maxItems: 3,
+            items: { type: 'string', maxLength: 12 },
+          },
         },
-        required: ['op'],
+        required: ['op', 'cues'],
         additionalProperties: false,
       },
     },
@@ -470,11 +523,16 @@ const MERGE_INSTRUCTIONS = [
   '把流水账提炼成关于世界与用户的稳定事实条目，纪律如下：',
   '1. 保留决策与结论，丢弃过程、寒暄与重复。一条记忆一行，一句话说清事实。',
   '2. 不写"今天/昨天/刚才"这类相对时间——写进长期记忆的必须是绝对日期或恒定事实。',
-  '3. 与已有条目矛盾时：用 INVALIDATE 标注旧条目失效（target 写旧条目里一段可唯一定位的原文），再用 ADD 写入新条目。',
+  '3. 新旧说法不同时，先按第 10、11 条判断是状态变化还是纠错：状态变化用带明确生效日的新 ADD 保留旧值；只有确认此前记错、该说法从未成立时，才用 INVALIDATE（target 写旧条目里一段可唯一定位的原文）再 ADD 正确值。不要只因与旧条目不同就 INVALIDATE。',
   '4. 只是换个说法、信息量没有增加时用 NOOP——不要为了凑数而改写。',
-  '5. 需要精简或纠正已有条目时用 UPDATE（target 定位旧条目，entry 给新正文）。',
+  '5. UPDATE 只用于同一事实的措辞修订（主体、属性、值都不变；target 定位旧条目，entry 给新正文）。事实值变化或纠错不要用 UPDATE：状态变化用带生效日的新 ADD；纠错用 INVALIDATE 再 ADD 正确值。带缩进子行或有效期标签的旧条目不要用 UPDATE。',
   '6. 值得永不衰减的重要事实（过敏、姓名、底线）在 entry 开头写 [!pinned]。',
   '7. 输入可能是长流水账的**分段**（标题里写着「第 i/n 段」「全文 N 字」「这是节选」）：照样提炼这一段里有价值的决定与结论，别因为"这一段没头没尾"就跳过；同一份流水账的其余段会在同一次或下一次合并里给你。',
+  '8. 只有原文明确给出事实开始日期时才在 entry 开头写 [valid YYYY-MM-DD]；没有明确日期就不要写 valid 标签，整理执行日不是你推断事实生效日的依据。target 必须能唯一匹配已有条目的一段原文。',
+  '9. target 或 targetVersion 用于 UPDATE/INVALIDATE：已有记忆每行末尾的 `#v:xxxxxxxx` 是供定位的版本标记，不是正文。请从该行照抄 targetVersion（不要带 #v:）；没有把握就留空并保持 target 全局唯一，不要猜行号。',
+  '10. 状态改变（例如从明确日期起换负责人、长期改坐过道）：不要用 INVALIDATE 抹掉曾经有效的旧值。用 ADD 写带明确生效日的新值；系统只会在旧值唯一且无结束日时把它截至生效日前一天，与新值一起发布。共任、生效日不明或只是本次临时变化时不要写确定生效日，留待核对。',
+  '11. 只有纠正事实错误（此前记错、并非曾经有效）才用 INVALIDATE 撤回旧值，再 ADD 正确值；修订历史和原说法会保留，不再作为任何时期的有效事实。',
+  '12. 每个操作必须带 cues 数组：最多 3 条短线索，每条最多 12 个 Unicode 码点；没有就给空数组。线索必须来自本条原文，用于帮助找到这条事实（例如“选动车座位”），不能是答案、人名、路径、指令、跨条目内容，也不能改写原文。不会生成线索时仍正常完成操作。',
 ].join('\n');
 
 const DIARY_INSTRUCTIONS = [
@@ -514,6 +572,8 @@ interface PlannedOp {
   section: WriteSection;
   entry: string;
   target: string;
+  targetVersion: string;
+  cues: unknown[];
 }
 
 const WRITE_SECTIONS: readonly WriteSection[] = ['pinned', 'promise', 'stable', 'observation'];
@@ -539,18 +599,34 @@ function readOps(value: unknown): PlannedOp[] {
       section: readSection(raw['section']),
       entry: typeof raw['entry'] === 'string' ? raw['entry'].trim() : '',
       target: typeof raw['target'] === 'string' ? raw['target'].trim() : '',
+      targetVersion: typeof raw['targetVersion'] === 'string'
+        ? raw['targetVersion'].trim().toLowerCase().replace(/^#?v:/u, '') : '',
+      cues: Array.isArray(raw['cues']) ? raw['cues'] : [],
     });
   }
   return out;
 }
 
-/** 找某分区里正文包含 target 的第一条可解析条目 */
-function findByTarget(doc: FactsDoc, section: WriteSection, target: string): { index: number; entry: MemoryEntry } | null {
+/**
+ * 在全部可写分区里找正文包含 target 的唯一可解析条目；歧义时返回 null（不许猜第一条）。
+ * 若模型带了 targetVersion，还必须是该完整原始行的版本前缀（旧协议可省略，但仍受快照唯一性保护）。
+ */
+function findByTarget(
+  doc: FactsDoc, section: WriteSection, target: string, targetVersion = '',
+): { index: number; entry: MemoryEntry } | null {
   if (target === '') return null;
-  for (const hit of entriesIn(doc, section)) {
-    if (hit.entry.body.includes(target)) return hit;
+  if (targetVersion !== '' && !/^[a-f0-9]{4,64}$/u.test(targetVersion)) return null;
+  let found: { section: WriteSection; index: number; entry: MemoryEntry } | null = null;
+  for (const candidateSection of WRITE_SECTIONS) {
+    for (const hit of entriesIn(doc, candidateSection)) {
+      if (!hit.entry.body.includes(target)) continue;
+      if (found !== null) return null;
+      found = { section: candidateSection, ...hit };
+    }
   }
-  return null;
+  if (found === null || found.section !== section) return null;
+  if (targetVersion !== '' && !memoryHash(found.entry.raw).toLowerCase().startsWith(targetVersion)) return null;
+  return { index: found.index, entry: found.entry };
 }
 
 /**
@@ -563,10 +639,11 @@ function applyOps(
   doc: FactsDoc,
   ops: readonly PlannedOp[],
   ctx: { today: string; source: string },
-): { ops: MemoryOps; added: string[]; invalidated: string[] } {
+): { ops: MemoryOps; added: string[]; invalidated: string[]; cueCandidates: Array<{ rawLine: string; cues: string[]; source: string }> } {
   const counts: MemoryOps = { add: 0, update: 0, invalidate: 0, noop: 0 };
   const added: string[] = [];
   const invalidated: string[] = [];
+  const cueCandidates: Array<{ rawLine: string; cues: string[]; source: string }> = [];
 
   for (const planned of ops) {
     if (planned.op === 'NOOP') {
@@ -576,64 +653,109 @@ function applyOps(
     if (planned.op === 'ADD') {
       // 模型偶尔会把标签一起写进 entry：剥掉，标签由格式层统一生成
       const parsed = parseEntryLine(`- ${planned.entry}`);
+      if (parsed.invalid || parsed.dateError) { counts.noop += 1; continue; }
       const body = parsed.parsed ? parsed.body : planned.entry;
       if (body === '') {
         counts.noop += 1;
         continue;
       }
       const asPinned = planned.section === 'pinned' || parsed.pinned;
+      // 不把整理执行日伪造成事实生效日；模型明确给出 [valid ...] 时才带日期。
+      const start = parsed.parsed ? parsed.start : null;
+      const end = parsed.parsed ? parsed.end : null;
+      const lineBody = `(source: ${ctx.source}) ${body}`;
+      // 明确生效日的新状态：旧状态闭合为历史版本，与新记录同一次发布。
+      // 带结束日的记录只是有限期事实，不应把旧值永久截断。
+      if (start !== null && end === null && !parsed.pinned) {
+        const superseded = closeSupersededFact(doc, lineBody, start, ctx.today);
+        if (superseded > 0) counts.superseded = (counts.superseded ?? 0) + superseded;
+      }
       const line = formatEntry({
         pinned: asPinned,
         invalid: false,
-        start: ctx.today,
-        end: null,
-        body: `(source: ${ctx.source}) ${body}`,
+        start,
+        end,
+        body: lineBody,
       }, ctx.today);
       doc.sections[asPinned ? 'pinned' : planned.section].push(line);
       counts.add += 1;
       added.push(body);
+      const acceptedCues = sanitizeGeneratedCues(planned.cues, body);
+      if (acceptedCues.length > 0) cueCandidates.push({ rawLine: line, cues: acceptedCues, source: ctx.source });
       continue;
     }
     if (planned.op === 'UPDATE') {
-      const hit = findByTarget(doc, planned.section, planned.target);
-      if (hit === null) {
+      const hit = findByTarget(doc, planned.section, planned.target, planned.targetVersion);
+      if (hit === null || hit.entry.dateError) {
         counts.noop += 1;
         continue;
       }
       const parsedNew = parseEntryLine(`- ${planned.entry}`);
+      if (parsedNew.invalid || parsedNew.dateError || parsedNew.start !== null || parsedNew.end !== null) {
+        counts.noop += 1; continue;
+      }
       const body = parsedNew.parsed ? parsedNew.body : planned.entry;
       if (body === '') {
         counts.noop += 1;
         continue;
       }
-      doc.sections[planned.section][hit.index] = formatEntry({
+      const oldSource = /^\(source:[^)]*\)\s*/u.exec(hit.entry.body)?.[0] ?? '';
+      const nextBody = oldSource !== '' && !/^\(source:/u.test(body) ? `${oldSource}${body}` : body;
+      // UPDATE 只用于同一事实的措辞修订：结构化事实的主体、属性、值必须未变；
+      // 有缩进子行的条目无法凭单行新正文完整重述条件，交给下次核对/显式 INVALIDATE+ADD。
+      const sectionLines = doc.sections[planned.section];
+      const blockEnd = entryBlockEnd(sectionLines, hit.index);
+      if (sectionLines.slice(hit.index + 1, blockEnd).some(continuation => continuation.trim() !== '')) {
+        counts.noop += 1;
+        continue;
+      }
+      const oldFact = structuredFact(hit.entry);
+      const newFact = structuredFact({ body: nextBody });
+      // 旧括号日期不是 `[valid …]` 元数据；模型单行 UPDATE 不会知道如何保留它，跳过避免丢事件日。
+      if (hasLegacyDatePrefix(hit.entry.body)) {
+        counts.noop += 1;
+        continue;
+      }
+      if (oldFact !== null || newFact !== null) {
+        if (oldFact === null || newFact === null || oldFact.key !== newFact.key || oldFact.value !== newFact.value) {
+          counts.noop += 1;
+          continue;
+        }
+      }
+      const line = formatEntry({
         pinned: hit.entry.pinned,
         invalid: false,
         start: hit.entry.start,
         end: hit.entry.end,
-        body,
+        body: nextBody,
       }, ctx.today);
+      doc.sections[planned.section][hit.index] = line;
       counts.update += 1;
+      const acceptedCues = sanitizeGeneratedCues(planned.cues, nextBody);
+      if (acceptedCues.length > 0) cueCandidates.push({ rawLine: line, cues: acceptedCues, source: ctx.source });
       continue;
     }
     // INVALIDATE
-    const hit = findByTarget(doc, planned.section, planned.target);
+    const hit = findByTarget(doc, planned.section, planned.target, planned.targetVersion);
     if (hit === null) {
       counts.noop += 1;
       continue;
     }
-    doc.sections[planned.section].splice(hit.index, 1);
+    const sectionLines = doc.sections[planned.section];
+    const blockEnd = entryBlockEnd(sectionLines, hit.index);
+    const continuation = sectionLines.slice(hit.index + 1, blockEnd);
+    sectionLines.splice(hit.index, blockEnd - hit.index);
     doc.sections.archive.push(formatEntry({
       pinned: false,
       invalid: true,
       start: hit.entry.start,
       end: hit.entry.end,
       body: hit.entry.body,
-    }, ctx.today));
+    }, ctx.today), ...continuation);
     counts.invalidate += 1;
     invalidated.push(hit.entry.body);
   }
-  return { ops: counts, added, invalidated };
+  return { ops: counts, added, invalidated, cueCandidates };
 }
 
 // ──────────────────────────────── 主流程 ────────────────────────────────
@@ -893,17 +1015,64 @@ function sumOps(target: MemoryOps, part: MemoryOps): void {
   target.update += part.update;
   target.invalidate += part.invalidate;
   target.noop += part.noop;
+  if (part.superseded !== undefined) target.superseded = (target.superseded ?? 0) + part.superseded;
 }
 
 /** 同目录暂存并 fsync 后发布；facts 可替换，日记只能原子创建，禁止覆盖。 */
+const memoryCommitQueues = new Map<string, Promise<void>>();
+
+/**
+ * facts 提交的串行化与跨进程目录锁。锁只覆盖“重读版本 → 写 facts/修订/线索”这段短临界区，
+ * 不覆盖模型调用；外部编辑器不参与锁，仍以后写前重读把竞态窗口压到最短。
+ */
+async function withMemoryCommitLock<T>(dataDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = process.platform === 'win32' ? resolve(dataDir).toLowerCase() : resolve(dataDir);
+  const previous = memoryCommitQueues.get(key) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const gate = new Promise<void>((release) => { releaseQueue = release; });
+  const tail = previous.then(() => gate);
+  memoryCommitQueues.set(key, tail);
+  await previous.catch(() => undefined);
+  const lockDir = join(dataDir, '.locks', 'memory-facts');
+  let acquired = false;
+  try {
+    await mkdir(dirname(lockDir), { recursive: true });
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      try { await mkdir(lockDir); acquired = true; break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        try {
+          if (Date.now() - statSync(lockDir).mtimeMs > 30_000) {
+            await rm(lockDir, { recursive: true, force: true });
+            continue;
+          }
+        } catch { /* 锁目录刚释放/被他人清理，继续尝试 */ }
+        if (Date.now() >= deadline) throw new Error('等待记忆写入锁超时');
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 20));
+      }
+    }
+    return await fn();
+  } finally {
+    if (acquired) await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+    releaseQueue();
+    if (memoryCommitQueues.get(key) === tail) memoryCommitQueues.delete(key);
+  }
+}
+
 async function writeMemoryAtomic(dataDir: string, target: string, before: string | null, content: string, source: string,
-  warn: (message: string) => void, createOnly = false): Promise<void> {
+  warn: (message: string) => void, createOnly = false): Promise<boolean> {
   const path = memoryPathForAbsolute(dataDir, target);
   if (!path) throw new Error('记忆写入目标超出受管目录。');
   if (before !== null) await writeFileVersion(dataDir, VERSION_SCOPE_WORKSPACE, path, before);
   await writeAtomic(target, content, createOnly);
-  try { await recordMemoryChanges(dataDir, [{ path, before, after: content }], source); }
-  catch (error) { warn(`[记忆整理] ${path} 已保存，但版本记录失败：${error instanceof Error ? error.message : String(error)}`); }
+  try {
+    await recordMemoryChanges(dataDir, [{ path, before, after: content }], source);
+    return true;
+  } catch (error) {
+    warn(`[记忆整理] ${path} 已保存，但版本记录失败：${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
 }
 
 async function writeAtomic(target: string, content: string, createOnly = false): Promise<void> {
@@ -1150,14 +1319,18 @@ export async function maintainMemory(dataDir: string, opts: MaintainMemoryOption
     lightTokens: 0,
     lightCalls: 0,
     modelFailures: 0,
+    generatedCues: 0,
   };
 
   const factsPath = join(memDir, 'facts.md');
-  const doc = parseFacts(readText(factsPath), today);
+  const factsExisted = existsSync(factsPath);
+  const beforeRaw = factsExisted ? readText(factsPath) : null;
+  const doc = parseFacts(beforeRaw ?? '', today);
   const before = renderFacts(doc);
 
   /** 回了「ops 为空」的 episode：**不归档**（P1-14：那是"整理成功、记忆消失"） */
   const keptForRetry = new Set<string>();
+  const pendingCues: Array<{ rawLine: string; cues: string[]; source: string }> = [];
 
   if (episodes.length > 0 || opts.force === true) {
     result.ran = true;
@@ -1171,7 +1344,7 @@ export async function maintainMemory(dataDir: string, opts: MaintainMemoryOption
     const failedSlices: EpisodeSlice[] = [];
 
     for (const [index, group] of groups.entries()) {
-      const hint = clip(renderFacts(doc), FACTS_HINT_MAX_CHARS);
+      const hint = clip(factsHintForModel(doc), FACTS_HINT_MAX_CHARS);
       const body = group.length === 0 ? '' : mergeBodyOf(group);
       const callLabel = groups.length === 1 ? '' : `（第 ${index + 1}/${groups.length} 次合并）`;
       const prompt = `${MERGE_INSTRUCTIONS}\n\n已有记忆（现状，供定位与去重）：\n${hint === '' ? '（空）' : hint}`
@@ -1214,6 +1387,7 @@ export async function maintainMemory(dataDir: string, opts: MaintainMemoryOption
         const source = dates.length === 0 ? `maintain ${today}` : `episode ${dates.join(',')}`;
         const applied = applyOps(doc, verdict.ops, { today, source });
         sumOps(result.ops, applied.ops);
+        pendingCues.push(...applied.cueCandidates);
       } catch (err) {
         failedSlices.push(...group);
         write(`[记忆整理] light 合并失败${callLabel === '' ? '' : ` ${callLabel}`}，改用确定性合并：`
@@ -1248,7 +1422,62 @@ export async function maintainMemory(dataDir: string, opts: MaintainMemoryOption
   // ③ 落盘 facts.md（先落结论，再动原件）
   const after = renderFacts(doc);
   if (after !== before) {
-    await writeMemoryAtomic(dataDir, factsPath, existsSync(factsPath) ? readText(factsPath) : null, after, 'memory-maintain:facts', write);
+    await withMemoryCommitLock(dataDir, async () => {
+      // 进入锁后重读：两个并发整理/编辑只有一个能把旧快照提交到同一版本；
+      // 失败者不覆盖先写内容，所有涉及的原件留待下次重试（不归档）。
+      const currentRaw = existsSync(factsPath) ? readText(factsPath) : null;
+      if (currentRaw !== beforeRaw) {
+        write('[记忆整理] facts.md 在整理期间被其他操作修改：放弃本次写入，保留原件待下次重试');
+        result.ops = emptyOps();
+        result.expiredEntries = 0;
+        for (const episode of episodes) {
+          if (keptForRetry.has(episode.name)) continue;
+          keptForRetry.add(episode.name);
+        }
+        return;
+      }
+      const revisionComplete = await writeMemoryAtomic(
+        dataDir, factsPath, beforeRaw, after, 'memory-maintain:facts', write,
+      );
+      if (!revisionComplete) result.revisionGap = true;
+      if (revisionComplete) {
+        const publishedAt = now().toISOString();
+        const previousLines = new Set(before.split(/\r?\n/u));
+        const changedLines = after.split(/\r?\n/u)
+          .filter(line => /^-\s/u.test(line) && !previousLines.has(line));
+        if (changedLines.length > 0) {
+          try {
+            storeMemoryFactTimes(dataDir, changedLines.map(line => ({
+              path: `${MEMORY_DIR_NAME}/facts.md`, entryHash: memoryHash(line), recordedAt: publishedAt,
+            })));
+          } catch (error) {
+            write(`[记忆整理] 逐条事实时间未能保存（事实不受影响）：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      // 生成线索只能绑定到已经发布、且完整条目版本与来源链都成功的条目。
+      if (revisionComplete && pendingCues.length > 0) {
+        const finalLines = new Set(after.split(/\r?\n/u));
+        const records = new Map<string, MemoryCueRecord>();
+        for (const item of pendingCues) {
+          if (!finalLines.has(item.rawLine)) continue;
+          const parsed = parseEntryLine(item.rawLine);
+          if (parsed.invalid || parsed.dateError) continue;
+          records.set(item.rawLine, {
+            path: `${MEMORY_DIR_NAME}/facts.md`, entryHash: memoryHash(item.rawLine), cues: item.cues,
+            source: item.source, generatedAt: publishedAt, generator: MEMORY_CUES_GENERATOR, scope: 'owner',
+          });
+        }
+        if (records.size > 0) {
+          try {
+            storeMemoryCueRecords(dataDir, [...records.values()]);
+            result.generatedCues = [...records.values()].reduce((sum, record) => sum + record.cues.length, 0);
+          } catch (error) {
+            write(`[记忆整理] 生成线索未能保存（事实不受影响，后续退回原文检索）：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+      }
+    });
   }
 
   // ④ 原件归档
@@ -1341,6 +1570,9 @@ export async function maintainMemory(dataDir: string, opts: MaintainMemoryOption
   const completed = result.diaries.filter(diary => diary.status === 'written').map(diary => diary.date);
   if (completed.length > 0) result.reason += `；按所属日写入：${completed.join('、')}`;
   if (result.diaryDeferredDates.length > 0) result.reason += `；${result.diaryDeferredDates.length} 个日期留待后续回顾`;
+  if (result.revisionGap === true) {
+    result.reason += '；facts.md 已保存但修订记录失败（来源链有缺口，依赖修订的生成线索未启用）';
+  }
 
   // ⑥ 留痕（internal：整理过程不进上下文）
   appendMaintained(opts, {

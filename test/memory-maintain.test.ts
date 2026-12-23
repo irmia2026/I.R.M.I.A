@@ -297,6 +297,54 @@ describe('日记日期与归档素材隔离', () => {
   });
 });
 
+test('整理 target 歧义不改写；ADD 不把执行日伪造成 valid，显式日期才保留', async (t) => {
+  const h = await makeHarness(t, request => isDiaryRequest(request)
+    ? { text: diaryPayload('整理了一次。') }
+    : { text: opsPayload([
+      { op: 'UPDATE', section: 'stable', target: '重复片段', entry: '重复片段 不应该被选中' },
+      { op: 'UPDATE', section: 'stable', target: '唯一片段', entry: '唯一片段 已改写' },
+      { op: 'ADD', section: 'stable', entry: '未标明日期的新事实' },
+      { op: 'ADD', section: 'stable', entry: '[valid 2026-01-05] 有明确日期的新事实' },
+    ]) });
+  mkdirSync(h.memDir, { recursive: true });
+  writeFileSync(join(h.memDir, 'facts.md'), [
+    '# Facts', '', '## 置顶（pinned）', '## 约定与承诺', '## 稳定事实',
+    '- [valid 2026-01-01] 重复片段 一',
+    '- [valid 2026-01-01] 重复片段 二',
+    '- [valid 2026-01-01] (source: turn 1) 唯一片段 旧内容',
+    '## 观察', '## 归档（已失效/已过期，不注入）', '',
+  ].join('\n'), 'utf8');
+  h.writeEpisode('2026-02-05', '- 用户说明了一项新事实。\n');
+  const result = await maintainMemory(h.dataDir, h.options());
+  const facts = h.readFacts();
+  assert.equal(result.ops.update, 1, 'only the unique target may update');
+  assert.ok(facts.includes('重复片段 一') && facts.includes('重复片段 二'));
+  assert.ok(!facts.includes('不应该被选中'));
+  assert.match(facts, /唯一片段 已改写/);
+  assert.ok(facts.includes('未标明日期的新事实'));
+  assert.match(facts, /\(source: episode 2026-02-05\) 未标明日期的新事实/);
+  assert.match(facts, /\[valid 2026-01-05\].*有明确日期的新事实/);
+});
+
+test('整理期间 facts.md 被外部修改时不覆盖新内容，原件留待重试', async (t) => {
+  let h!: Harness;
+  h = await makeHarness(t, request => {
+    if (isDiaryRequest(request)) return { text: diaryPayload('整理了一次。') };
+    writeFileSync(join(h.memDir, 'facts.md'), [
+      '# Facts', '', '## 置顶（pinned）', '## 约定与承诺', '## 稳定事实',
+      '- [valid 2026-01-01] 外部并发修改', '## 观察', '## 归档（已失效/已过期，不注入）', '',
+    ].join('\n'), 'utf8');
+    return { text: opsPayload([{ op: 'ADD', section: 'stable', entry: '模型整理的新事实' }]) };
+  });
+  h.writeEpisode('2026-02-05', '- 用户说明了一项新事实。\n');
+  const result = await maintainMemory(h.dataDir, h.options());
+  const facts = h.readFacts();
+  assert.ok(facts.includes('外部并发修改'), 'external edit must win');
+  assert.ok(!facts.includes('模型整理的新事实'), 'stale model result must not overwrite');
+  assert.deepEqual(result.keptForRetry, ['2026-02-05.md']);
+  assert.deepEqual(result.archived, []);
+});
+
 // ──────────────────────────────── M7-6 的单元面 ────────────────────────────────
 
 describe('memory-maintain 种子与结构', () => {
@@ -384,7 +432,9 @@ describe('memory-maintain 合并与四操作', () => {
     assert.ok(facts.includes('用户开会通常迟到十分钟'), 'UPDATE 要改写命中条目');
     assert.ok(!facts.includes('旧咖啡机在旁边'), 'UPDATE 之后不该同时留着旧说法');
     assert.match(facts, /\[invalid 2026-02-14 →\].*旧咖啡机在角落/, 'INVALIDATE 的条目要标注失效并保留在归档区');
-    assert.match(facts, /\[invalid 2026-02-14 →\].*项目 deadline 已过/, 'TTL 过期条目要移入归档区');
+    assert.match(facts, /## 归档[\s\S]*\[valid 2026-01-01 ~ 2026-02-01\].*项目 deadline 已过/u,
+      'TTL 到期只归档、保留原有效期，不改写成纠错失效');
+    assert.doesNotMatch(facts.split('## 归档')[1] ?? '', /\[invalid [^\]]+\].*项目 deadline 已过/u);
     assert.match(facts, /- \[!pinned\] \[valid 2026-01-01 ~ 2026-02-01\] \(source: turn 3\) 用户对花生过敏/, '!pinned 永不归档');
     // 归档区之外不该再出现过期条目
     const [active, archive] = facts.split('## 归档（已失效/已过期，不注入）');

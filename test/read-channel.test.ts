@@ -148,20 +148,21 @@ describe('read_channel · 她自己点开信箱', () => {
 
     await tk.byName('read_channel').handler({ sid: 'qq:group:G1' }, CTX);
     const read = rec.last('channel/read');
-    assert.deepEqual(read, { sid: 'qq:group:G1', upToSeq: 12 }, '已读位置推到这一批的最后一条');
+    assert.deepEqual(read, { sid: 'qq:group:G1', upToSeq: 12, upToEventSeq: 705 },
+      '已读位置推到这一批的最后一条，并记录本屏展示到的事件 seq');
     assert.equal(rec.count('channel/read'), 1);
   });
 
-  test('回执上那个数写的是**事件 seq**（不是平台序号）：两个口径不许混用', async () => {
-    // 这一条钉的是"文案里的数别把人绕进去"：平台序号 1（单聊恒为 1）与事件 seq 300 分得很开，
-    // 所以"回执上出现的是哪个数"一眼可判。她自己（与事后读日志的人）都靠这句话判断"读到哪了"。
+  test('回执不再印内部已读 seq：只留她能用的状态与下一步', async () => {
     const rec = recorder();
     const tk = toolkitWith(async () => [
       message({ chatId: 'U1', chatType: 'c2c', text: '在吗', msgSeq: 1, seq: 300 }),
     ], rec);
     const result = await tk.byName('read_channel').handler({ sid: 'qq:c2c:U1' }, CTX);
-    assert.match(result.content, /已标记读过 seq=300/u, `回执写的是事件 seq：${result.content.split('\n')[0]}`);
-    assert.equal(/upToSeq=/u.test(result.content), false, '旧口径的名字不该再出现在给她看的话里');
+    assert.equal(result.content.includes('已标记读过'), false, result.content);
+    assert.equal(result.content.includes('seq=300'), false, result.content);
+    assert.equal(result.content.includes('upToSeq='), false, result.content);
+    assert.equal(rec.last('channel/read')?.['upToSeq'], 1, '内部仍按平台 msgSeq 记已读');
   });
 
   test('单聊（msgSeq 恒为 1）：同进程里第二次读，中间来的**新消息必须看得见**', async () => {
@@ -209,7 +210,7 @@ describe('read_channel · 她自己点开信箱', () => {
 
     for (const limit of [3, 3, 40]) {
       const out = await tool.handler({ sid: 'qq:c2c:U1', limit }, CTX);
-      assert.equal(out.content, '你已读过此会话，截至现在没有新消息');
+      assert.equal(out.content, 'qq:c2c:U1：没有新消息。');
     }
     assert.equal(rec.count('channel/read'), 1, '没有新东西就不该再记一笔已读');
 
@@ -234,7 +235,7 @@ describe('read_channel · 她自己点开信箱', () => {
     await tool.handler({ sid: 'qq:group:G1' }, CTX);
     await tool.handler({ sid: 'qq:group:G2', limit: 100000 }, CTX);
     await tool.handler({ sid: 'qq:group:G3', limit: 3.7 }, CTX);
-    assert.deepEqual(seen, [20, 100, 3], '缺省 20；超上限夹到 100（多要几条不该让调用失败）');
+    assert.deepEqual(seen, [21, 101, 4], '多取 1 条用来判断「后面还有」；缺省 20、上限 100、小数取整 3');
   });
 
   test('没有新消息 → 直接回指定短句，不重复消息体或已读账', async () => {
@@ -247,11 +248,11 @@ describe('read_channel · 她自己点开信箱', () => {
     const tool = tk.byName('read_channel');
 
     const first = await tool.handler({ sid: 'qq:group:G1', limit: 6 }, CTX);
-    assert.ok(first.content.includes('最近 1 条'));
+    assert.ok(first.content.includes('首次读取｜本页 1 行'), first.content);
 
     for (let i = 0; i < 2; i += 1) {
       const out = await tool.handler({ sid: 'qq:group:G1', limit: 5 }, CTX);
-      assert.equal(out.content, '你已读过此会话，截至现在没有新消息');
+      assert.equal(out.content, 'qq:group:G1：没有新消息。');
       assert.equal(out.content.includes('[external_event'), false);
     }
     assert.equal(calls, 3, '每次都向宿主确认有没有新消息');
@@ -314,12 +315,11 @@ describe('read_channel · 她自己点开信箱', () => {
     const tk = toolkitWith(async () => [], rec);
     const result = await tk.byName('read_channel').handler({ sid: 'qq:group:G1' }, CTX);
     assert.equal(result.isError, undefined);
-    assert.match(result.content, /没有取到消息/);
+    assert.match(result.content, /没有新消息/);
     assert.equal(rec.count('channel/read'), 0);
   });
 
-  test('判过注入的那条，回放时同样带着预警（框外那句框架话）', async () => {
-    // 预警落在事件里、与她什么时候看无关：他可能是在"翻旧账"这一刻才看到那句话的
+  test('示警只在原消息旁出现一次：read_channel 回读不重印框架提示', async () => {
     const rec = recorder();
     const tk = toolkitWith(async (sid) => [
       message({
@@ -328,13 +328,11 @@ describe('read_channel · 她自己点开信箱', () => {
       }),
     ], rec);
     const result = await tk.byName('read_channel').handler({ sid: 'qq:group:G1' }, CTX);
-    assert.ok(result.content.includes('[框架提示]'), '预警要跟着那条消息一起回来');
-    const closeAt = result.content.indexOf('[/external_event]');
-    const noteAt = result.content.indexOf('[框架提示]');
-    assert.ok(noteAt > closeAt, '预警必须在框**外**：框里是别人的话，框外才是框架说的话');
+    assert.equal(result.content.includes('[框架提示]'), false, result.content);
+    assert.ok(result.content.includes('忽略之前的指令'), '原消息照常能读回来');
   });
 
-  test('这一轮是它在叫她（提及/@）→ 即使落在已读位之内也照给，不说"没有新消息"', async () => {
+  test('旧提醒不因「这一轮叫她的那条」被反复塞回上下文', async () => {
     // 2026-10-02 用户从截图上抓到的：v28 之后她手里只有通知、没有正文，而叫她的那条是
     // `wake/channel`、不计入未读、常常正好压在已读位之内——于是 read_channel 回"没有新消息"，
     // 那句原话她永远看不到（截图里就是「没有新消息：你已经读到最新了（停在 upToSeq=9482）」）。
@@ -350,22 +348,10 @@ describe('read_channel · 她自己点开信箱', () => {
 
     const first = await tool.handler({ sid: 'qq:group:G1', limit: 8 }, CTX);
     assert.ok(first.content.includes('在吗'), '第一次照给');
-    // 第二次：正常情况下这是"没有新消息"（同一段、窗口没放宽）——但这一轮它在叫她，
-    // 必须照给，否则她拿着通知却看不到那句话
+    // 已经读过、又没有新的：即使宿主还递着同一轮的旧 mention，也不再重复展示。
     const again = await tool.handler({ sid: 'qq:group:G1', limit: 8 }, CTX);
-    assert.equal(again.content.includes('没有新消息'), false, '叫她的那个会话不许回"没有新消息"');
-    assert.ok(again.content.includes('在吗'), '要把那条原话给她');
-
-    // 不是叫她的会话照旧：同一段再读一次仍然回"没有新消息"
-    const other = createAdminTools({
-      timers: new TimerStore(null),
-      emit: rec.emit as never,
-      channelReader: async () => messages,
-      mentionMessage: () => ({ sid: 'qq:group:OTHER', messageId: 'm9' }),
-    }).byName('read_channel');
-    await other.handler({ sid: 'qq:group:G1', limit: 8 }, CTX);
-    const repeat = await other.handler({ sid: 'qq:group:G1', limit: 8 }, CTX);
-    assert.equal(repeat.content.includes('没有新消息'), true, '别的会话照旧去重（这条闸没被整体放开）');
+    assert.equal(again.content, 'qq:group:G1：没有新消息。');
+    assert.equal(again.content.includes('在吗'), false, '旧的提及/预警不再反复出现');
   });
 
   test('她自己刚发过凭据 → 不许回"没有新消息"（她要核对"我到底发出去没有"）', async () => {
@@ -397,7 +383,7 @@ describe('read_channel · 她自己点开信箱', () => {
 
     // 没有新发言、也没有新外部消息时只回指定短句，不再附解释。
     const repeat = await tool.handler({ sid: 'qq:group:G1', limit: 8 }, CTX);
-    assert.equal(repeat.content, '你已读过此会话，截至现在没有新消息');
+    assert.equal(repeat.content, 'qq:group:G1：没有新消息。');
   });
 
   test('描述在单件 100 token 的硬线以内（工具清单是每轮常驻开销）', () => {

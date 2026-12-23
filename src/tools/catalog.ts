@@ -200,6 +200,8 @@ export interface ToolCatalogOptions {
    * §4.17 第 2 条一直"设计里有、实现里没有"，别让这条通道又变成那样。
    */
   memoryReadRecorder?: (data: MemoryRead['data']) => void;
+  /** 当前轮受众；外部受众不允许用 memory_read 读取私人记忆。 */
+  memoryAudience?: () => 'owner' | 'external';
   /**
    * `vision_read` 的**用量账出口**（2026-10-11 加，与上面 `memoryReadRecorder` 同形同一条纪律）。
    *
@@ -519,6 +521,8 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       // 依赖探测的唯一来源：两件搜索工具注册与否都照它的结论（没装就不注册）
       ...(options.deps !== undefined ? { deps: options.deps } : {}),
       ...(options.onNote !== undefined ? { onNote: options.onNote } : {}),
+      // 当前轮受众：外部受众时文件工具全路径同样拒绝读写私人记忆域
+      ...(options.memoryAudience === undefined ? {} : { memoryAudience: options.memoryAudience }),
       // ── 人格资产只读（P2，2026-10-04）──
       //
       // 实测：STATE.md 被改 87 次，其中 62 次（71%）走 `safe_edit`——那条路**不写
@@ -562,6 +566,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       {
         dataDir: options.dataDir,
         ...(options.destructiveEnabled === true ? { enablePost: true, enableDownload: true } : {}),
+        ...(options.memoryAudience === undefined ? {} : { memoryAudience: options.memoryAudience }),
         ...(options.shortRefs === undefined ? {} : {
           resolveShortUrl: (ref: string, ctx: ToolContext) => {
             const checked = checkShortAttachmentAccess(ref, ctx);
@@ -591,6 +596,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
     ...createVisionTools({
       dsClient: visionClient,
       dataDir: options.dataDir,
+      ...(options.memoryAudience === undefined ? {} : { memoryAudience: options.memoryAudience }),
       // 图片直通的另一半（design §4.20）：`inline` 模式要写一条 image/attached 事件，
       // 因为工具结果只能是文本、塞不下图片。事件出口在这里包一层——vision 只该有
       // 写这一种事件的能力，不该拿到任意写权限。
@@ -626,6 +632,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       ...(options.memoryReadRecorder === undefined
         ? {}
         : { onAccess: (data) => options.memoryReadRecorder!(data) }),
+      ...(options.memoryAudience === undefined ? {} : { audience: options.memoryAudience }),
     }),
     ...buildTaskTools(options),
     // MCP 入口（唯一一件）：见 `mcpClient` 的注释——给了接线就无条件常驻，不给就不注册。

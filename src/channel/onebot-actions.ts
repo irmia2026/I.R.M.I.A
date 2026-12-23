@@ -102,6 +102,11 @@ export function oneBotActions(channel: Port, writes: readonly string[], emit: Em
       const {offset=0,limit=20,request,...params} = args;
       if ('cursor' in params) invalid('OneBot 翻页请用 offset');
       for (const key of ['user_id','message_id']) {
+        // 短引用在命令层解析回的是原始标识的字符串形态（uN / mN）；OneBot 动作要求 JSON 整数。
+        if (typeof params[key] === 'string' && /^-?\d+$/u.test(params[key].trim())) {
+          const numericValue = Number(params[key].trim());
+          if (Number.isSafeInteger(numericValue)) params[key] = numericValue;
+        }
         if (key in params && typeof params[key] !== 'number') invalid('OneBot 的 '+key+' 必须是整数');
       }
       const account = channel.selfIds()[0];
