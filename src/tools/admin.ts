@@ -52,6 +52,7 @@ import {
   greyHarborReplyUrlOf, parseGreyHarborReplyUrl,
 } from '../channel/greyharbor.ts';
 import { CHAT_TYPE_LABELS, channelForNamespace, normalizeSid, parseSid, sessionLabelOf, type SessionEntry } from '../channel/sessions.ts';
+import { ShortRefs, isAliasOf, type ShortRefScope } from '../channel/short-refs.ts';
 import { archiveSentImage } from '../channel/attachment-store.ts';
 import type { NewUserInput } from '../channel/user-input.js';
 // 群里动静（notice）的形状与**逐字行文**都只有一处实现（`noticeLineText`）：这里只负责
@@ -753,6 +754,10 @@ export type AttachmentResolver = (input: {
 export interface AdminToolsOptions {
   /** 生效数据目录；用于与文件工具共享具名路径别名。 */
   dataDir?: string;
+  /** 框架维护的短引用；不传保持原始 ID 行为（旧调用点/测试）。 */
+  shortRefs?: ShortRefs;
+  /** 通道当前登录账号（有就参与短引用作用域校验）。 */
+  shortRefAccount?: (channel: string) => string | undefined;
   /** 定时器存储（注入） */
   timers: TimerStore;
   /** 事件写入口（注入），必填：没有它这些动作就不可复盘 */
@@ -889,6 +894,8 @@ export interface AdminToolsOptions {
   mediaPoster?: MediaPoster;
   /** `read_channel` 内部用：把 file_id 换成临时 URL，不新增模型工具 */
   attachmentResolver?: AttachmentResolver;
+  /** read_channel 实际交给模型的附件短引用（供附件工具校验“本轮读过/当前会话”范围）。 */
+  onAttachmentRefsDelivered?: (aliases: readonly string[], ctx: ToolContext) => void;
   /**
    * 单个媒体的大小上限（`send_media` 的"读之前先 `stat`"那道闸）：缺省 {@link MEDIA_MAX_BYTES}。
    *
@@ -1064,6 +1071,12 @@ export function timerWaitPayloadOf(payload: unknown): TimerWaitPayload | null {
  */
 export interface ChannelSessionRow {
   sid: string;
+  /** 实际通道实例名（多适配器/多账号时用于唯一绑定短会话引用）；旧调用点可缺省。 */
+  channel?: string;
+  /** 会话原始 chatId；缺省时从 sid 解析。 */
+  chatId?: string;
+  /** 已注册的短会话引用（如 s12）。 */
+  shortSid?: string;
   /** 会话类型显示名（会话口径的 `chatType`：群聊一律 `group`，见 `sidKindOf`） */
   chatType: string;
   /** 她还没看的条数（`SessionEntry.unread`，0 = 那儿没新话） */
@@ -1816,11 +1829,13 @@ export type ChannelNameResolver = (sid: string) => string | null;
  */
 function sessionsListResult(
   readSessions: (() => readonly ChannelSessionRow[]) | null,
+  shortRefs: ShortRefs | null = null,
+  accountOf: ((channel: string) => string | undefined) | null = null,
 ): ToolHandlerResult {
   if (readSessions === null) {
     return errorResult(
       'read_channel 需要宿主接上会话簿才能列会话（当前进程没有接线）。'
-      + '要看某个会话，请给 sid（形如 qq:group:<群 id>）。',
+      + (shortRefs === null ? '要看某个会话，请给 sid（形如 qq:group:<群 id>）。' : '要看某个会话，请给清单里的短 sid（如 s12；原始 sid 仍兼容）。'),
       TOOL_ERROR_CODES.notConfigured,
     );
   }
@@ -1832,7 +1847,7 @@ function sessionsListResult(
     // （给 sid 照旧能读某个会话）。不吞成"外面没人"——那是两件完全不同的事。
     return errorResult(
       `读会话簿时出错：${err instanceof Error ? err.message : String(err)}。`
-      + '要看某个会话可以照旧给 sid（形如 qq:group:<群 id>）。',
+      + (shortRefs === null ? '要看某个会话可以照旧给 sid（形如 qq:group:<群 id>）。' : '要看某个会话请给清单里的短 sid（如 s12）。'),
       TOOL_ERROR_CODES.notConfigured,
     );
   }
@@ -1843,7 +1858,19 @@ function sessionsListResult(
   const lines = rows.map((row) => {
     const kind = CHANNEL_ROW_TYPE_LABELS[row.chatType] ?? row.chatType;
     const name = (row.label ?? '').trim();
-    const who = name === '' ? row.sid : `${name}（${row.sid}）`;
+    let displaySid = row.shortSid ?? row.sid;
+    if (shortRefs !== null && row.shortSid === undefined) {
+      const parsed = parseSid(row.sid);
+      if (parsed !== null) {
+        const channel = row.channel ?? channelForNamespace(parsed.namespace);
+        const account = accountOf?.(channel);
+        displaySid = shortRefs.registerSession({
+          channel, chatType: parsed.chatType, chatId: row.chatId ?? parsed.chatId,
+          ...(account === undefined || account === '' ? {} : { account }),
+        });
+      }
+    }
+    const who = name === '' ? displaySid : `${name}（${displaySid}）`;
     const unread = row.unread > 0 ? `｜${row.unread} 条没看` : '';
     const topic = (row.topic ?? '').trim();
     const talking = topic === '' ? '' : `｜在聊：${topic}`;
@@ -1851,7 +1878,7 @@ function sessionsListResult(
   });
   return okResult(
     `外部会话共 ${rows.length} 个${unreadTotal > 0 ? `（未读合计 ${unreadTotal} 条）` : ''}`
-    + '——想看某个会话就给它的 sid：\n'
+    + (shortRefs === null ? '——想看某个会话就给它的 sid：\n' : '——想看某个会话就给它的短 sid（如 s12；原始 sid 仍兼容）：\n')
     + lines.join('\n'),
   );
 }
@@ -2141,18 +2168,42 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   const resolveTarget = (
     requestedTo: string,
     ctx: ToolContext,
-  ): { target: ReplyTarget | null; label: string; atCurrent?: boolean; error?: string } => {
+  ): {
+    target: ReplyTarget | null; label: string; atCurrent?: boolean; displayTo?: string;
+    scope?: { channel: string; chatType: string; chatId: string }; error?: string;
+  } => {
     if (requestedTo === '') {
       return { target: null, label: '', error: 'to 必填：请填目标会话的 sid。' };
     }
-    const parsed = parseSid(requestedTo);
+    let rawTo = requestedTo;
+    let displayTo = requestedTo;
+    let resolvedChannel: string | null = null;
+    let resolvedChatId: string | null = null;
+    if (shortRefs !== null && /^s[1-9]\d*$/u.test(requestedTo)) {
+      const found = shortRefs.resolveSession(requestedTo);
+      if (!found.ok) {
+        return { target: null, label: '', error: `${found.reason}` };
+      }
+      rawTo = found.rawSid;
+      resolvedChannel = found.channel;
+      resolvedChatId = found.chatId;
+    }
+    const parsed = parseSid(rawTo);
     if (parsed === null) {
       return {
         target: null,
         label: '',
         error: `to 不是合法的会话标识：${requestedTo}。`
-          + '从外部会话清单或 read_channel({}) 复制完整 sid。',
+          + (shortRefs === null ? '从外部会话清单或 read_channel({}) 复制完整 sid。' : '从外部会话清单或 read_channel({}) 复制短 sid（如 s12；原始 sid 仍兼容）。'),
       };
+    }
+    const channel = resolvedChannel ?? channelForNamespace(parsed.namespace);
+    if (shortRefs !== null && resolvedChannel === null) {
+      const account = shortAccountOf(channel);
+      displayTo = shortRefs.registerSession({
+        channel, chatType: parsed.chatType, chatId: resolvedChatId ?? parsed.chatId,
+        ...(account === undefined || account === '' ? {} : { account }),
+      });
     }
     // 显式发给"本轮叫醒她的那个会话"时，它仍然是**对那条消息的回复**——带上 msg_id 走
     // 平台的回复窗口（免费、不需权限）。发给别的会话才是真正的主动消息：那条路要权限、
@@ -2166,12 +2217,14 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
     // 不印那串 38 字符的 sid（审计 ③-2：回执是逐轮重发的，sid 只在她发给**别人**时才需要核对）。
     const current = replyableWakeChannel(options.currentWakeChannel?.() ?? null);
     const atCurrent = current !== null
-      && normalizeSid(replyUrlForWake(current)) === normalizeSid(requestedTo);
+      && normalizeSid(replyUrlForWake(current)) === normalizeSid(rawTo);
     const passive = atCurrent && current.messageId !== '' ? { msgId: current.messageId } : {};
     return {
-      target: { url: requestedTo, idempotencyKey: `turn-${ctx.turn}`, ...passive },
+      target: { url: rawTo, idempotencyKey: `turn-${ctx.turn}`, ...passive },
+      displayTo,
+      scope: { channel, chatType: parsed.chatType, chatId: resolvedChatId ?? parsed.chatId },
       label: sessionLabelOf({
-        channel: channelForNamespace(parsed.namespace),
+        channel,
         chatType: parsed.chatType,
       }),
       atCurrent,
@@ -2722,10 +2775,10 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   // ── speak ──
 
-  const targetHint = '目标会话 sid，回复也必填。找不到时用 read_channel({}) 查。';
+  const targetHint = '目标会话短 sid（如 s12；原始 sid 仍兼容），回复也必填。找不到时用 read_channel({}) 查。';
   const speak: ToolDefinition = {
     name: 'speak',
-    description: '发口语短消息，整段交给框架自动断句。text、to 必填。例：{text:"在呢",to:"qq:c2c:OWNER"}',
+    description: '发口语短消息，整段交给框架自动断句。text、to 必填。例：{text:"在呢",to:"s12"}',
     parameters: {
       type: 'object',
       properties: {
@@ -3042,7 +3095,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   const report: ToolDefinition = {
     name: 'report',
-    description: '发长文、清单或代码，Markdown 原样保留、不切分。text、to 必填。例：{text:"**进度**：已完成",to:"qq:group:G1"}',
+    description: '发长文、清单或代码，Markdown 原样保留、不切分。text、to 必填。例：{text:"**进度**：已完成",to:"s12"}',
     parameters: {
       type: 'object',
       properties: {
@@ -3270,6 +3323,61 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
   // `send_media` 的大小闸（生产用 `MEDIA_MAX_BYTES`；测试注入小上限，不再造 200MB 真文件）
   const mediaMaxBytes = options.mediaMaxBytes ?? MEDIA_MAX_BYTES;
   const resolvePersonName = options.resolvePersonName ?? null;
+  const shortRefs = options.shortRefs ?? null;
+  const shortAccountOf = (channel: string): string | undefined => options.shortRefAccount?.(channel);
+  const shortScopeOf = (channel: string, chatType: string, chatId: string): ShortRefScope => {
+    const account = shortAccountOf(channel);
+    return { channel, chatType, chatId, ...(account === undefined || account === '' ? {} : { account }) };
+  };
+  const usesChannelRefs = (channel: string): boolean => shortRefs !== null && channel === QQ_CHANNEL_NAME;
+  const registerSessionAlias = (channel: string, chatType: string, chatId: string): string | undefined => {
+    if (shortRefs === null) return undefined;
+    const account = shortAccountOf(channel);
+    return shortRefs.registerSession({
+      channel, chatType, chatId,
+      ...(account === undefined || account === '' ? {} : { account }),
+    });
+  };
+  /** 输入 sid：sN 短引用 → 真实会话；原始 sid 照旧兼容。 */
+  const resolveSidInput = (input: string): {
+    ok: true; rawSid: string; parsed: NonNullable<ReturnType<typeof parseSid>>;
+    channel: string; chatType: string; chatId: string; displaySid: string;
+  } | { ok: false; error: string } => {
+    const raw = input.trim();
+    if (shortRefs !== null && /^s[1-9]\d*$/u.test(raw)) {
+      const found = shortRefs.resolveSession(raw);
+      if (!found.ok) return { ok: false, error: found.reason };
+      const parsed = parseSid(found.rawSid);
+      if (parsed === null) return { ok: false, error: `会话引用 ${raw} 无法还原为有效会话。` };
+      return {
+        ok: true, rawSid: found.rawSid, parsed,
+        channel: found.channel, chatType: found.chatType, chatId: found.chatId, displaySid: raw,
+      };
+    }
+    const parsed = parseSid(raw);
+    if (parsed === null) {
+      return {
+        ok: false,
+        error: `sid 不是合法的会话标识：${input}。`
+          + (shortRefs === null ? '从外部会话清单或 read_channel({}) 复制完整 sid。' : '从外部会话清单或 read_channel({}) 复制短 sid（如 s12；原始 sid 仍兼容）。'),
+      };
+    }
+    let channel = channelForNamespace(parsed.namespace);
+    if (shortRefs !== null && channelSessions !== null) {
+      try {
+        const normalized = normalizeSid(raw);
+        const matches = channelSessions().filter((row) => row.sid === raw || normalizeSid(row.sid) === normalized);
+        if (matches.length === 1 && matches[0]?.channel !== undefined) channel = matches[0].channel;
+      } catch { /* 会话簿不可用时沿用命名空间推导 */ }
+    }
+    const chatType = parsed.chatType;
+    const chatId = parsed.chatId;
+    const displaySid = registerSessionAlias(channel, chatType, chatId) ?? raw;
+    return {
+      ok: true, rawSid: raw, parsed,
+      channel, chatType, chatId, displaySid,
+    };
+  };
 
   /**
    * 默认渲染器：直接走 model/render 的 `renderExternalEvent`（**不在这里另写一套格式**）。
@@ -3401,7 +3509,32 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      */
     mentionClock: { nowMs: number; watermark: number },
     memberIds = false,
+    refContext: { channel: string; chatType: string; chatId: string } | null = null,
+    deliveredRefs?: Set<string>,
   ): string[] => {
+    const refsActive = shortRefs !== null && refContext !== null && refContext.channel === QQ_CHANNEL_NAME;
+    const refScope: ShortRefScope | null = refsActive
+      ? shortScopeOf(refContext.channel, refContext.chatType, refContext.chatId)
+      : null;
+    const memberRefOf = (raw: string): string => refsActive && raw !== ''
+      ? shortRefs.registerMember({ ...refScope!, raw }) : '';
+    const messageRefOf = (raw: string): string => refsActive && raw !== ''
+      ? shortRefs.registerMessage({ ...refScope!, raw }) : '';
+    const attachmentRefOf = (
+      messageId: string, index: number,
+      attachment: { type: string; url?: string; name?: string; fileId?: string },
+    ): string => {
+      if (!refsActive || messageId === '') return '';
+      const alias = shortRefs.registerAttachment({
+        ...refScope!, messageId, index,
+        raw: attachment.url ?? attachment.fileId ?? `${messageId}:${index}`,
+        ...(attachment.url === undefined ? {} : { url: attachment.url }),
+        ...(attachment.fileId === undefined ? {} : { fileId: attachment.fileId }),
+        ...(attachment.name === undefined ? {} : { name: attachment.name }),
+      });
+      deliveredRefs?.add(alias);
+      return alias;
+    };
     // 框的**开头与会话那一份同形**（`[external_event source=… chat=…`）：她认"这是别人说的话"
     // 靠的就是这个开头（装置自述里写着）。整批一个框，所以只写一次；`count=` 说明批里几条
     // ——她自己的行也算在 count 里（count = 这一屏几行，跟她要的 limit 对得上）。
@@ -3447,6 +3580,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      *     「超了如实说'还有 k 张没带'」）。
      */
     let addressOnly = false;
+    let attachmentRefsUsed = false;
     let overCount = 0;
     /**
      * 这一屏印过几行提及、其中几行**是旧的**（`≤ watermark`）——框后那句说明照它们决定说不说。
@@ -3466,7 +3600,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      */
     let idCount = 0;
     // OneBot 消息号可用于查询和撤回。官机长 ID 仅在群撤回已授权时展示，避免常驻开销。
-    const printIds = isOneBotFamilyChannel(anchor.channel) ||
+    const printIds = refsActive || isOneBotFamilyChannel(anchor.channel) ||
       (options.qqGroupRecall === true && anchor.channel === QQ_CHANNEL_NAME &&
        (anchor.chatType === 'group' || anchor.chatType === 'group-at'));
     for (const item of batch) {
@@ -3505,7 +3639,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          * 缺席（旧日志 / 通道给不出）就一个字都不加：这一行照旧读得出来。
          */
         const spokenId = printIds && item.messageId !== undefined && item.messageId !== ''
-          ? `${MESSAGE_ID_MARK}${item.messageId}`
+          ? (refsActive
+            ? `·${messageRefOf(item.messageId)}`
+            : `${MESSAGE_ID_MARK}${item.messageId}`)
           : '';
         if (spokenId !== '') idCount += 1;
         lines.push(`${at}${when} ${SELF_SPEAK_LABEL}：${spoken}${spokenId}${mentionTail}`);
@@ -3544,7 +3680,18 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       }
       const showId = memberIds && anchor.channel === QQ_CHANNEL_NAME &&
         (anchor.chatType === 'group' || anchor.chatType === 'group-at') && item.person;
-      const label = alias(item.person, item.nickname) + (showId ? ' [user_id='+item.person+']' : '');
+      let label: string;
+      if (refsActive && (anchor.chatType === 'group' || anchor.chatType === 'group-at') && item.person) {
+        const memberRef = memberRefOf(item.person);
+        const named = (resolvePersonName?.(item.person) ?? '').trim();
+        const nick = (item.nickname ?? '').trim();
+        const shownName = named !== '' ? named : nick;
+        label = showId
+          ? (shownName === '' ? memberRef : `${shownName} ${memberRef}`)
+          : (named !== '' ? named : nick !== '' ? nick : memberRef);
+      } else {
+        label = alias(item.person, item.nickname) + (showId ? ' [user_id='+item.person+']' : '');
+      }
       // 图片那一格：**逐个**对上宿主给的事实（它只含图、顺序与这里的图一致）。
       // 判据用 `isImageAttachment` 而不是 `a.type === 'image'`：那是全仓"这是不是一张图"的
       // 唯一实现（MIME `image/png` 与 OneBot 的段类型裸标签 `image` 都算），写窄了会让
@@ -3552,7 +3699,27 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       const facts = item.contextImages;
       let imageAt = 0;
       const attach = (item.attachments ?? [])
-        .map((a) => {
+        .map((a, index) => {
+          const alias = attachmentRefOf(item.messageId, index, a);
+          if (alias !== '') {
+            attachmentRefsUsed = true;
+            if (isImageAttachment(a)) {
+              const fact = facts?.[imageAt];
+              imageAt += 1;
+              if (fact?.state === 'over') overCount += 1;
+              const status = fact === undefined
+                ? ''
+                : fact.state === 'ready'
+                  ? '（已带进上下文）'
+                  : fact.state === 'denied'
+                    ? `（没带进上下文：${contextImageSkipText(fact.reason)}）`
+                    : '（没带进上下文：这一次读的图片名额用完了）';
+              return `[图片 ${alias}${status}]`;
+            }
+            const label = a.type.startsWith('audio/') || a.type === 'record' ? '语音'
+              : a.type.startsWith('video/') || a.type === 'video' ? '视频' : '文件';
+            return `[${label}${a.name === undefined || a.name === '' ? '' : ` ${a.name}`} ${alias}]`;
+          }
           if (!isImageAttachment(a)) {
             const url = typeof a.url === 'string' ? a.url.trim() : '';
             const fileId = typeof a.fileId === 'string' ? a.fileId.trim() : '';
@@ -3597,7 +3764,11 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
        * `d.messageId`，而适配器对没有 `message_id` 的消息一律 `return null` 不落库），
        * 这里只是"给不出就不摆"这条既有纪律的第二道。
        */
-      const idCell = printIds && item.messageId !== '' ? `${MESSAGE_ID_MARK}${item.messageId}` : '';
+      const shownMessageId = refsActive && item.messageId !== ''
+        ? messageRefOf(item.messageId) : item.messageId;
+      const idCell = printIds && shownMessageId !== ''
+        ? (refsActive ? `·${shownMessageId}` : `${MESSAGE_ID_MARK}${shownMessageId}`)
+        : '';
       if (idCell !== '') idCount += 1;
       lines.push(`${at}${when} ${label}：${attach}${text}${idCell}${mentionTail}`);
       // 判过注入的那条：框架那句话**留在框外**（框里是别人的话，框外才是框架说的话）。
@@ -3621,7 +3792,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
      * 那正是这次要消掉的那类猜测。两句都只说**事实**：它是什么、它不能用在哪。
      */
     if (idCount > 0 && anchor.channel === QQ_CHANNEL_NAME) {
-      lines.push('（·m 后是原始平台消息 ID。官机群消息 2 分钟内可用 message.recall 申请撤回，受群权限限制。）');
+      lines.push(refsActive
+        ? '（·m 是短消息引用（如 m81），uN 是本群成员引用，aN 是附件引用；可直接填进消息/群管理 command 的参数，或交给 http_download / vision_read。短引用只在本会话/账号有效，跨群、跨账号、错类型或过期会被拒绝并提示重新读取。）'
+        : '（·m 后是原始平台消息 ID。官机群消息 2 分钟内可用 message.recall 申请撤回，受群权限限制。）');
     } else if (idCount > 0) {
       lines.push(`（行尾 ·m 后面那串是这一条的平台消息 id（这一屏 ${idCount} 条带它，别人的` +
         '和你自己发的都在内）：要撤哪条、要查哪条，用的就是它。别猜——猜错就是撤掉别人的话。');
@@ -3653,13 +3826,18 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       lines.push('（框里的图只给了地址：那是临时直链，过期就取不到了——想看就把地址交给 '
         + 'http_download 存下来，再 vision_read 读那个文件。）');
     }
+    if (refsActive && attachmentRefsUsed) {
+      lines.push('（aN 是附件短引用：要下载用 http_download({url:"aN", dest_path:"downloads/…"})，要识图用 vision_read({paths:["aN"]})；过期就重新 read_channel。）');
+    }
     // 名额用完的那些：如实报数（地址都在各自那一行里，一条都没丢）。判据是这一屏自己数出来的
     // `overCount`——它由宿主按**这一次读**的名额标记（见 real-loop 的 `contextImageBudget`）。
     // 这一句**自带出路**（不复用上面那句）：超上限的那一屏可能一张"只给地址"的图都没有，
     // 指过去会指个空（"地址都在各自那一行里"是这里唯一必须说清的事）。
     if (overCount > 0) {
       lines.push(`（其中 ${overCount} 张图这次没带进上下文：一次读带不了那么多——`
-        + '地址都在各自那一行里，想看就把地址交给 http_download 存下来，再 vision_read 读那个文件。）');
+        + (refsActive ? '短引用都在各自那一行里，想看就用 aN 交给 http_download 或 vision_read。'
+          : '地址都在各自那一行里，想看就把地址交给 http_download 存下来，再 vision_read 读那个文件。')
+        + '）');
     }
     if (notes.length > 0) {
       lines.push(`框架对其中 ${notes.length} 条的提示（不属于框里的内容）：`);
@@ -3750,7 +3928,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
 
   const readChannel: ToolDefinition = {
     name: 'read_channel',
-    description:
+      description:
       '看某个会话的消息（**也包括你自己说过的**，行首 `（我）`）。'
       + '不给 sid 则列出全部会话（未读、最后活跃、在聊什么）。'
       + '默认只给**上次查看之后**的新消息，没有就明说，看过的标记已读。'
@@ -3761,9 +3939,9 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
       properties: {
         sid: {
           type: 'string',
-          description: '传完整会话 sid 读消息。用 {} 查会话簿，返回的 sid 可直接填入发送工具的 to。',
+          description: '传会话短引用 sN（如 s12）读消息；原始 sid 仍兼容。用 {} 查会话簿，返回的 sid 可直接填入 to。',
         },
-        member_ids: { type: 'boolean', description: 'QQ 官机群管理查 user_id 用 true，读取最近消息（含已读），不改已读。' },
+        member_ids: { type: 'boolean', description: 'QQ 官机群管理查 user_id 的短引用 uN 用 true：读取最近消息（含已读），不改已读。' },
         before: {
           type: 'integer', minimum: 1,
           description: '翻历史时带 sid，照抄页脚 before 的数字，取更早的消息，不改已读。',
@@ -3789,29 +3967,41 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          * 否则同一屏会出现"3 分钟前"与"4 分钟前"两把尺（读一屏要几百毫秒，跨过边界就会分岔）。
          */
         const readAtMs = Date.now();
+        // 本轮 read_channel 真正摆给模型的附件引用；附件工具据此允许“本轮刚读到的其他会话附件”，
+        // 同时拒绝只凭历史猜测/其他会话残留的 aN。
+        const deliveredAttachmentRefs = new Set<string>();
+        const finishRead = (result: ToolHandlerResult): ToolHandlerResult => {
+          if (deliveredAttachmentRefs.size > 0) {
+            options.onAttachmentRefsDelivered?.([...deliveredAttachmentRefs], ctx);
+          }
+          return result;
+        };
         // `sid` 可选（v66）：**缺席 + 没有 before** ⇒ 列会话簿那一支。给了就照旧解析、
         // 照旧在非法时报错——"不给"与"给了一个读不出来的"是两件事，不许混成一件。
         const rawSid = typeof args['sid'] === 'string' ? args['sid'].trim() : '';
-        // 管理时常需回查已读消息。复用历史窗口，不改变普通增量读取。
-        const lookup = args['member_ids'] === true && rawSid.startsWith('qq:group:');
-        const cursor = readCursor(args['before']) ?? (lookup ? {before:Number.MAX_SAFE_INTEGER} : null);
+        // 管理时常需回查已读消息。复用历史窗口，不改变普通增量读取，也不改已读位。
+        const cursor = readCursor(args['before']);
         if (rawSid === '' && cursor === null) {
-          return sessionsListResult(channelSessions);
+          return sessionsListResult(channelSessions, shortRefs, shortAccountOf);
         }
-        const sid = requiredString(args, 'sid', { maxLength: 512 });
+        const sidInput = requiredString(args, 'sid', { maxLength: 512 });
         if (channelReader === null) {
           return errorResult(
             'read_channel 需要宿主接上 IM 消息读取口，当前进程没有接线（CLI 只做请求重建与自检）。',
             TOOL_ERROR_CODES.notConfigured,
           );
         }
-        const parsed = parseSid(sid);
-        if (parsed === null) {
-          return errorResult(
-            `sid 不是合法的会话标识：${sid}。从外部会话清单或 read_channel({}) 复制完整 sid。`,
-            TOOL_ERROR_CODES.invalidArgs,
-          );
+        const resolvedInput = resolveSidInput(sidInput);
+        if (!resolvedInput.ok) {
+          return errorResult(resolvedInput.error, TOOL_ERROR_CODES.invalidArgs);
         }
+        const parsed = resolvedInput.parsed;
+        const sid = resolvedInput.rawSid;
+        const displaySid = resolvedInput.displaySid;
+        const refChannel = resolvedInput.channel;
+        const refChatId = resolvedInput.chatId;
+        const lookup = args['member_ids'] === true && parsed.namespace === 'qq' && parsed.chatType === 'group';
+        const effectiveCursor = cursor ?? (lookup ? {before: Number.MAX_SAFE_INTEGER} : null);
         // 缺省值**按分支给**（2026-10-23，v80 同代补的那一笔）：翻页模式一页 = `READ_CHANNEL_PAGE_SIZE`，
         // 默认那一屏 = `READ_CHANNEL_DEFAULT_LIMIT`。为什么必须分开：默认那一屏的页脚报的就是
         // `READ_CHANNEL_PAGE_SIZE`（"下一页会发多少行"），若这里仍回 20，页脚说 15、实发 20
@@ -3819,7 +4009,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // （页脚上的数字 == 实发行数）。
         const limit = readLimit(
           args['limit'],
-          cursor === null ? READ_CHANNEL_DEFAULT_LIMIT : READ_CHANNEL_PAGE_SIZE,
+          effectiveCursor === null ? READ_CHANNEL_DEFAULT_LIMIT : READ_CHANNEL_PAGE_SIZE,
         );
         /**
          * 写一笔已读位——**这个工具里唯一的写入处**（2026-10-24）。
@@ -3838,6 +4028,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          *     那些都不许被这一笔顺手标成已读。
          */
         const markReadUpTo = (upToSeq: number): void => {
+          if (lookup) return;
           if (!(upToSeq > 0)) return;
           writtenReadMarks.set(sid, Math.max(writtenReadMarks.get(sid) ?? 0, upToSeq));
           emit('channel/read', { sid, upToSeq } satisfies ChannelReadPayload);
@@ -3853,19 +4044,20 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          * "位置推进了"本来就是两件事（`msgSeq` 推不动，但那一屏确实给过她）。它照旧每次都记。
          */
         const advanceReadUpTo = (upToSeq: number): void => {
+          if (lookup) return;
           if (!(upToSeq > 0)) return;
           if (upToSeq <= Math.max(durableReadMark(sid), writtenReadMarks.get(sid) ?? 0)) return;
           markReadUpTo(upToSeq);
         };
         // ── ① 翻页模式：给游标 ⇒ 读**全部历史**，一页 15 条；**只翻旧话时一个字都不动已读** ──
-        if (cursor !== null) {
-          const messages = await channelReader(sid, limit, cursor.before);
+        if (effectiveCursor !== null) {
+          const messages = await channelReader(sid, limit, effectiveCursor.before);
           // 游标是**记在日志里的事实**（事件 seq），但"这个会话里没有比它更早的了"与
           // "这个游标根本不属于这个会话/已经过期"从这一侧看不出区别——所以两句话一起给，
           // 并**明确指路**：空结果与"到头了"是两件完全不同的事，不许让它静默地看起来像后者。
           if (messages.length === 0) {
             return okResult(
-              (lookup && args['before'] == null ? `${sid} 暂无群消息。` : `${sid} 里没有比 ${cursorText(cursor.before)} 更早的了。`)
+              (lookup && args['before'] == null ? `${displaySid} 暂无群消息。` : `${displaySid} 里没有比 ${cursorText(effectiveCursor.before)} 更早的了。`)
               + '——要么你已经翻到头（最早那条就在前面那一屏），要么这个游标不属于这个会话/已经过期。'
               + `想确认现在有什么，就不带 before 读一次（默认那一屏给"上次查看之后"的新消息）。`,
             );
@@ -3875,18 +4067,18 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           //（时间轴只有一条，见 mergeChannelSpeech）。没接线就是空。
           const notices = channelNoticeReader === null
             ? []
-            : await channelNoticeReader(sid, limit, cursor.before);
+            : await channelNoticeReader(sid, limit, effectiveCursor.before);
           // 她自己的动作（「我做过」）也按同一个游标切：翻页翻的是"这段历史"
           const actions = channelSelfActionReader === null
             ? []
-            : await channelSelfActionReader(sid, limit, cursor.before);
+            : await channelSelfActionReader(sid, limit, effectiveCursor.before);
           // 她自己的行也按**同一个游标**切：翻页翻的是"这段历史"，不是"别人说的话"
           //（时间轴只有一条，见 mergeChannelSpeech）
           const pool = sortByTimeline([
             ...messages,
             ...notices,
             ...actions,
-            ...spoken.filter((item) => eventSeqOf(item) < cursor.before),
+            ...spoken.filter((item) => eventSeqOf(item) < effectiveCursor.before),
           ]);
           const batch = await resolveReadChannelFiles(mergeChannelSpeech(
             pool.filter((item): item is ChannelMessageView | ChannelNoticeView | ChannelSelfActionView =>
@@ -3911,14 +4103,14 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           const newestSeq = newest.length === 0 ? 0 : eventSeqOf(newest[newest.length - 1]!);
           const coversLatest = newestSeq > 0
             && batch.some((item) => isExternalMessage(item) && eventSeqOf(item) >= newestSeq);
-          const pagedUpTo = coversLatest ? readMarkOf(batch) : 0;
+          const pagedUpTo = lookup ? 0 : (coversLatest ? readMarkOf(batch) : 0);
           if (pagedUpTo > 0) advanceReadUpTo(pagedUpTo);
           //
           // 点名例外**两条路都适用**：翻页看到的那几条里点了她的，图同样按现有准入装配
           // （一次翻页最多带几张由宿主按这次读的名额定，见 real-loop 的 contextImageBudget）。
           attachAimedImages(batch);
-          return okResult([
-            (lookup && args['before'] == null ? `${sid} 最近 ${batch.length} 条` : `${sid} 从 ${cursorText(cursor.before)} 往前 ${batch.length} 条`)
+          return finishRead(okResult([
+            (lookup && args['before'] == null ? `${displaySid} 最近 ${batch.length} 条` : `${displaySid} 从 ${cursorText(effectiveCursor.before)} 往前 ${batch.length} 条`)
             // 回执要如实说这一次到底动没动已读位：动了却说"翻页不改已读"是骗她，
             // 她会据此以为自己还得再读一次（这正是"反复核对"那条路的起点）
             + (pagedUpTo > 0
@@ -3930,7 +4122,8 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             ...renderReadBatch(batch, sessionEntryOf(messages[0]!), messages[0]!, undefined, {
               nowMs: readAtMs,
               watermark: 0,
-            }, args['member_ids'] === true),
+            }, args['member_ids'] === true, { channel: refChannel, chatType: parsed.chatType, chatId: refChatId },
+            deliveredAttachmentRefs),
             // 这一屏之后还有没有更早的？宿主只回"最近 limit 条"，**它不回"是不是到日志开头了"**
             // （`readChannelMessages` 的窗口语义），所以判据取保守的那一侧：这一屏**装满了**
             // （`pool` 有 limit 条以上）就照实说"想接着往回翻"——多说一句的代价是白翻一次，
@@ -3942,7 +4135,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
               truncated: pool.length > limit,
               limit,
             }),
-          ].join('\n'));
+          ].join('\n')));
         }
         const messages = await channelReader(sid, limit);
         // 她自己在这个会话里说过的话（`speak` 的投递回执归并而来；没接线就是空）。
@@ -3973,7 +4166,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           // "没有新消息"，紧接着把两种可能说清（还没有过消息 / sid 写错了一位）——
           // 少了后半句，她只会知道"没有"，不知道该不该去核对 sid。
           return okResult(
-            `没有新消息：${sid} 里没有取到消息`
+            `没有新消息：${displaySid} 里没有取到消息`
             + '（这个会话可能还没有过消息，或者 sid 写错了一位）。'
             + '用 read_channel({}) 查看外部会话清单并核对 sid。',
           );
@@ -4185,7 +4378,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
           // 措辞与上面那一支**必须分得开**：那一支是"确实没有新的"（不带数），这一支**一定带数**
           //（走到这里说明 `unread` 非空、只是没摆上）。她把两句话一比就知道是哪种。
           return okResult(
-            `没有新消息：${sid} 有 ${notShown} 条新的这一屏摆不下`
+            `没有新消息：${displaySid} 有 ${notShown} 条新的这一屏摆不下`
             + `——想看就翻页：带上 ${cursorText(newCursor)} 重读一次`
             + `（每页 ${READ_CHANNEL_PAGE_SIZE} 条，翻页不改已读）。`,
           );
@@ -4208,15 +4401,15 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
          *   · 其余 ⇒ "上次看过之后 N 条新的（这一屏摆了几条）"。
          */
         const head = firstSight
-          ? `${sid} 第一次读它，先给最近 ${display.length} 条${composition}`
+          ? `${displaySid} 第一次读它，先给最近 ${display.length} 条${composition}`
             + `（本机时间，正序；已标记读过 seq=${shownUpTo}） · ${whereOf(anchor)}`
           : unread.length === 0
             ? display.length === 1 && atCount === 1
-              ? `${sid} 上次看过之后**没有新的**——下面只有这一轮叫你的那条`
+            ? `${displaySid} 上次看过之后**没有新的**——下面只有这一轮叫你的那条`
                 + `（**不是新消息**；本机时间） · ${whereOf(anchor)}`
-              : `${sid} 上次看过之后**没有新的**；叫你的那条已经不在最近的 ${limit} 条里了`
+            : `${displaySid} 上次看过之后**没有新的**；叫你的那条已经不在最近的 ${limit} 条里了`
                 + `——下面给的是最近 ${display.length} 条（本机时间，正序） · ${whereOf(anchor)}`
-            : `${sid} 上次看过之后 ${unread.length} 条新的（这一屏摆 ${display.length} 条${composition}）`
+            : `${displaySid} 上次看过之后 ${unread.length} 条新的（这一屏摆 ${display.length} 条${composition}）`
               + `（本机时间，正序；已标记读过 seq=${shownUpTo}） · ${whereOf(anchor)}`;
         // 「还有 N 条新消息没摆下」只在"确实有没摆上的新消息"时出现（判据只有 `notShown` 一个）；
         // 与上一屏同一个数就不重复说（除非这一轮是它在叫她——她正要回那句话，这个数有用）。
@@ -4230,12 +4423,13 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
         // 点名例外（2026-10-11 用户拍板）：这一屏里点了她的那些，图按现有准入装配进上下文。
         // **必须在 renderReadBatch 之前**：那一行写的"已带进上下文"指的就是这里写下去的事件。
         attachAimedImages(display);
-        return okResult([
+        return finishRead(okResult([
           head,
           ...renderReadBatch(display, sessionEntryOf(anchor), anchor, digest.mentioned, {
             nowMs: readAtMs,
             watermark: prevSeq,
-          }, args['member_ids'] === true),
+          }, args['member_ids'] === true, { channel: refChannel, chatType: parsed.chatType, chatId: refChatId },
+          deliveredAttachmentRefs),
           // 默认那一屏**也要给"下一页怎么翻"**（2026-10-08：返回里必须告诉她还有没有更多、
           // 下一页怎么翻；不给的话她只能反复拉同一屏）。游标是这一屏取数的下界：
           // 翻过去正好接上"这一屏之前"的那一段，不重不漏；上面真的没有更早的了就如实说。
@@ -4246,7 +4440,7 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
             limit: READ_CHANNEL_PAGE_SIZE,
           }),
           ...(pending === null ? [] : [pending]),
-        ].join('\n'));
+        ].join('\n')));
       } catch (err) {
         return errorResultFromThrown(err, TOOL_ERROR_CODES.invalidArgs);
       }
@@ -4542,8 +4736,21 @@ export function createAdminTools(options: AdminToolsOptions): AdminToolkit {
        * sid）；发给**别的**会话才印 `已发往 <sid>`——那一格是"我以为发给了这个人、其实发到了别人"
        * 的唯一防线，只有跨会话那一路才需要它。
        */
-      const where = resolved.atCurrent === true ? '本会话' : `已发往 ${target.url}`;
-      return okResult(`已发出 1 条 · 投递成功 · ${where} · ${mediaReceiptIdLine(outcome.messageId)}`);
+      const where = resolved.atCurrent === true ? '本会话' : `已发往 ${resolved.displayTo ?? target.url}`;
+      let receiptIdLine = mediaReceiptIdLine(outcome.messageId);
+      if (shortRefs !== null && outcome.messageId !== undefined && outcome.messageId !== ''
+        && resolved.scope !== undefined && resolved.scope.channel === QQ_CHANNEL_NAME) {
+        const alias = shortRefs.registerMessage({
+          raw: outcome.messageId,
+          channel: resolved.scope.channel,
+          chatType: resolved.scope.chatType,
+          chatId: resolved.scope.chatId,
+          ...(shortAccountOf(resolved.scope.channel) === undefined
+            ? {} : { account: shortAccountOf(resolved.scope.channel)! }),
+        });
+        receiptIdLine = `id=·${alias}`;
+      }
+      return okResult(`已发出 1 条 · 投递成功 · ${where} · ${receiptIdLine}`);
     },
   };
 

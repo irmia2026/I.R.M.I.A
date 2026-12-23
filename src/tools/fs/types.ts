@@ -178,6 +178,13 @@ export function fail(code: FsErrorCode, message: string, additionalContext?: str
   return errorResult(message, code, additionalContext);
 }
 
+/** 只在确实缺路径时提供查找路线，访问被拒时保留原错误。 */
+export function readPathFailure(ctx: ToolContext, code: FsErrorCode, reason: string): ToolHandlerResult {
+  if (code !== FS_ERROR_CODES.NOT_FOUND) return fail(code, reason);
+  const canFind = ctx.registry?.listForModel(ctx.modelVisibility).some(tool => tool.name === 'find');
+  return fail(code, reason + '。先核对父目录。' + (canFind ? '跨目录查名用 find，pattern 填文件名。' : ''));
+}
+
 export function ok(content: string, additionalContext?: string[]): ToolHandlerResult {
   return okResult(content, additionalContext);
 }

@@ -265,6 +265,10 @@ export interface VisionToolsOptions {
    * 等不起，而"只断言 signal 存在"证明不了它会触发。生产不传，走默认值。
    */
   requestTimeoutMs?: number;
+  /** 将附件短引用（aN）按需取到本机图片文件（read 的 paths 接受 aN）。 */
+  resolveShortAttachment?: (ref: string, ctx: ToolContext) => Promise<
+    { ok: true; path: string; mime: string; name?: string } | { ok: false; reason: string }
+  >;
 }
 
 // ──────────────────────────────── 辅助函数 ────────────────────────────────
@@ -560,6 +564,13 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
     ctx: ToolContext,
     raw: string,
   ): Promise<{ ok: true; path: string; isDirectory: boolean } | { ok: false; result: ToolHandlerResult }> {
+    if (options.resolveShortAttachment !== undefined && /^a[1-9]\d*$/u.test(raw.trim())) {
+      const resolved = await options.resolveShortAttachment(raw.trim(), ctx);
+      if (!resolved.ok) {
+        return { ok: false, result: errorResult(resolved.reason, FS_ERROR_CODES.NOT_FOUND) };
+      }
+      return { ok: true, path: resolved.path, isDirectory: false };
+    }
     // v64：先过**与 fs 族同一张别名表**（`MEMORIES/`、`diary/` 落记忆目录）——用户 2026-10-13
     // 的裁决要求"具名根在所有工具里语义一致"，所以这件不再是"只按仓库根 join"。
     const aliased = expandAliases(raw, pathAliasesFor(ctx, options.dataDir), ctx.workspaceRoot);
@@ -591,7 +602,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
 
   const visionRead: ToolDefinition = {
     name: 'vision_read',
-    description: '读图传 paths，默认生成可检索的描述和摘要；细看截图或排版用 inline:true。已读图片用 action:"query" 查缓存，按 result_id 取全文。',
+    description: '读图传 paths（文件/目录或附件短引用 aN），默认生成可检索的描述和摘要；细看截图或排版用 inline:true。已读图片用 action:"query" 查缓存，按 result_id 取全文。',
     parameters: {
       type: 'object',
       properties: {
@@ -603,7 +614,7 @@ export function createVisionTools(options: VisionToolsOptions): ToolDefinition[]
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'read：图片文件或目录路径（相对工作根），目录会递归收集图片；GIF 只取首帧',
+          description: 'read：图片文件/目录路径（相对工作根），或 read_channel 里的附件短引用 aN；目录递归收集图片，GIF 只取首帧',
         },
         question: { type: 'string', description: 'read：针对这批图片的问题；不传则用通用描述要求' },
         inline: {

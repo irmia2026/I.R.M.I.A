@@ -35,6 +35,7 @@ import { ExternalConversations } from '../../src/channel/external-conversations.
 import { applyOne, fold } from '../../src/state/fold.ts';
 import { ToolRegistry } from '../../src/tools/registry.ts';
 import type { ToolContext } from '../../src/tools/types.ts';
+import type { ShortRefs } from '../../src/channel/short-refs.ts';
 
 /** 固定"现在"：同一场景内恒定，请求才可比字节 */
 export const RIG_NOW = '2026-02-14T10:00:00.000+08:00';
@@ -85,6 +86,9 @@ export interface RealWakeRig {
 
 export interface RigOptions {
   externalConversations?: boolean;
+  /** 短引用实例；不传则保持旧的原始 ID 渲染。 */
+  shortRefs?: ShortRefs;
+  shortRefAccount?: (channel: string) => string | undefined;
   /** heavy（stream）脚本；缺省空 */
   stream?: StreamScript[];
   /** light（generate）脚本；给了才允许 light 调用，否则多一次调用直接抛 */
@@ -289,6 +293,8 @@ export async function makeRealWakeRig(options: RigOptions = {}): Promise<RealWak
     timezone: RIG_TZ,
     ds,
     registry,
+    ...(options.shortRefs === undefined ? {} : { shortRefs: options.shortRefs }),
+    ...(options.shortRefAccount === undefined ? {} : { shortRefAccount: options.shortRefAccount }),
     ...(externalConversations === undefined ? {} : { externalConversations }),
     persona: PERSONA,
     config,

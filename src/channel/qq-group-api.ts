@@ -2,6 +2,7 @@ import type { QqOfficialChannel } from './qq-official.ts';
 import type { ActionContext } from '../commands/channel-actions.ts';
 import type { CommandResult } from '../commands/registry.ts';
 import { recordSelfAction } from './self-action.ts';
+import type { ShortRefs } from './short-refs.ts';
 
 type Obj = Record<string,unknown>;
 type Request = QqOfficialChannel['requestGroup'];
@@ -44,9 +45,44 @@ export function hasGroupAction(id:string, grants:readonly string[]) {
   return Object.hasOwn(reads,id) || (Object.hasOwn(writes,id) && grants.includes(id));
 }
 
+/** 只改写给模型看的查询数据；真实平台请求、内部判断和审计参数都保留原值。 */
+function shortGroupData(value: unknown, refs: ShortRefs, channel: string, account: string | undefined,
+  chatId: string): unknown {
+  const base = { channel, chatType: 'group', chatId, ...(account === undefined || account === '' ? {} : { account }) };
+  if (Array.isArray(value)) return value.map(item => shortGroupData(item, refs, channel, account, chatId));
+  if (value === null || typeof value !== 'object') return value;
+  const input = value as Obj;
+  const memberRaw = [input['member_openid'], input['user_openid']]
+    .find((v): v is string => typeof v === 'string' && v !== '');
+  const out: Obj = {};
+  for (const [key, rawValue] of Object.entries(input)) {
+    if ((key === 'member_openid' || key === 'user_openid') && typeof rawValue === 'string' && rawValue !== '') {
+      out[key] = refs.registerMember({ ...base, raw: rawValue });
+    } else if (key === 'join_request_id' && (typeof rawValue === 'string' || typeof rawValue === 'number')
+      && String(rawValue) !== '') {
+      out[key] = refs.registerRequest({
+        ...base, raw: String(rawValue),
+        ...(memberRaw === undefined ? {} : { memberRaw }),
+      });
+    } else if (key === 'message_id' && typeof rawValue === 'string' && rawValue !== '') {
+      out[key] = refs.registerMessage({ ...base, raw: rawValue });
+    } else if (key === 'group_openid' && rawValue === chatId) {
+      out[key] = refs.registerSession(base);
+    } else if (key === 'fail_openids' && Array.isArray(rawValue)) {
+      out[key] = rawValue.map(item => typeof item === 'string' && item !== ''
+        ? refs.registerMember({ ...base, raw: item }) : item);
+    } else {
+      out[key] = shortGroupData(rawValue, refs, channel, account, chatId);
+    }
+  }
+  return out;
+}
+
 // Only group-scoped APIs. Keep raw HTTP responses and auth errors out of tool history.
 export async function runGroupAction(
   request:Request, id:string, args:Obj, ctx:ActionContext, emit:Emit,
+  shortRefs: ShortRefs | null = null, channel: string | undefined = undefined,
+  account: string | undefined = undefined,
 ): Promise<CommandResult> {
   const {target,authorize,context} = ctx;
   if (!target || target.kind !== 'group' || !pathId(target.chatId))
@@ -93,12 +129,15 @@ export async function runGroupAction(
       const res = await call(path+(query.size?'?'+query.toString():''));
       if (res.error) return res.error;
       authorize(target);
-      const data = res.data;
+      let data = res.data;
       if (!Object.keys(data).length) return failure('平台未返回查询数据');
       if (id==='group.mutes' && Array.isArray(data['members'])) {
         const start = Number(args['offset'] ?? 0), end = start + Number(args['limit'] ?? 20);
         if (end < data['members'].length) data['next_offset'] = end;
         data['members'] = data['members'].slice(start,end);
+      }
+      if (shortRefs !== null && channel !== undefined) {
+        data = shortGroupData(data, shortRefs, channel, account, target!.chatId) as Obj;
       }
       // Never truncate a page silently, especially the cursor or application IDs.
       const summary = JSON.stringify(data);

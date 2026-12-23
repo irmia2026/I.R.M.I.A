@@ -16,6 +16,7 @@ import {
 } from '../channel/external-conversations.ts';
 import { channelForNamespace, normalizeSid, parseSid, sidOf } from '../channel/sessions.ts';
 import { identityOf, type RelationshipBook, type RelationshipBookStore } from '../persona/relationship-book.ts';
+import type { ShortRefs } from '../channel/short-refs.ts';
 
 export const MAX_AGENT_HANDOFF_CHARS = 4000;
 
@@ -27,7 +28,10 @@ export interface AgentCommandLoop {
 }
 
 export interface UnifiedCommandOptions {
+  stopJob?: (jobId: string) => boolean;
   adapters?: readonly ChannelActions[];
+  shortRefs?: ShortRefs;
+  shortRefAccount?: (channel: string) => string | undefined;
   getLoop: () => AgentCommandLoop | null;
   getStatus: () => Promise<string> | string;
   external?: ExternalConversations;
@@ -48,14 +52,30 @@ function bookSummary(book: RelationshipBook | null, legacy = false): string {
   return `关系本：${book.meta.target}（${book.meta.kind === 'person' ? '个人' : '群'}，${book.totalChars}/${limit} 字；${book.file}）`;
 }
 
-async function resolveSession(store: ExternalConversations, rawSid: string): Promise<{
+async function resolveSession(
+  store: ExternalConversations, rawSid: string,
+  refs: ShortRefs | null = null,
+  accountOf: ((channel: string) => string | undefined) | null = null,
+): Promise<{
   key: string;
   sid: string;
+  displaySid: string;
   entry: Awaited<ReturnType<ExternalConversations['directory']>>[number];
   name: string;
 }> {
   const raw = rawSid.trim();
   if (raw === '') throw new Error('缺少 sid（外部会话的 sid，形如 qq:c2c:<id>；先用 session.list 看）');
+  if (refs !== null && /^s[1-9]\d*$/u.test(raw)) {
+    const found = refs.resolveSession(raw);
+    if (!found.ok) throw new Error(found.reason);
+    const directory = await store.directory();
+    const key = externalKey(found.channel, found.chatType, found.chatId);
+    const entry = directory.find((item) => item.key === key);
+    if (entry === undefined) throw new Error(`会话引用 ${raw} 已失效（会话不存在或被删除），请重新 session.list。`);
+    const sid = sidOf(entry.channel, entry.kind, entry.chatId);
+    const resolvedName = (store.binding(key)?.name ?? entry.name ?? '').trim();
+    return { key, sid, displaySid: raw, entry, name: resolvedName === '' ? raw : resolvedName };
+  }
   let key: string | null = null;
   if (externalAddress(raw) !== null) key = raw;
   else {
@@ -75,7 +95,16 @@ async function resolveSession(store: ExternalConversations, rawSid: string): Pro
   const entry = directory.find((item) => item.key === key);
   if (entry === undefined) throw new Error(`找不到会话 ${rawSid}（可能已删除或还没有入站记录）。先用 session.list 看可用项。`);
   const sid = sidOf(entry.channel, entry.kind, entry.chatId);
-  return { key, sid, entry, name: (store.binding(key)?.name ?? entry.name ?? entry.chatId).trim() || entry.chatId };
+  const shortSid = refs === null ? undefined : refs.registerSession({
+    channel: entry.channel, chatType: entry.kind, chatId: entry.chatId,
+    ...(accountOf?.(entry.channel) === undefined ? {} : { account: accountOf(entry.channel)! }),
+  });
+  const resolvedName = (store.binding(key)?.name ?? entry.name ?? '').trim();
+  const displaySid = shortSid ?? sid;
+  return {
+    key, sid, displaySid, entry,
+    name: resolvedName === '' ? displaySid : resolvedName,
+  };
 }
 
 export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDefinition[] {
@@ -89,6 +118,8 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
     if (loop === null) throw new Error('当前主循环未就绪（可能未配置模型密钥、运行在假循环）——先不能执行上下文/记忆类指令。');
     return loop;
   };
+  const resolveConfigured = (rawSid: string) =>
+    resolveSession(needStore(), rawSid, options.shortRefs ?? null, options.shortRefAccount ?? null);
 
   const compact: CommandDefinition = {
     id: 'compact',
@@ -230,21 +261,28 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
       }
       const rows = directory.map((entry) => {
         const sid = sidOf(entry.channel, entry.kind, entry.chatId);
+        const account = options.shortRefAccount?.(entry.channel);
+        const shortSid = options.shortRefs?.registerSession({
+          channel: entry.channel, chatType: entry.kind, chatId: entry.chatId,
+          ...(account === undefined || account === '' ? {} : { account }),
+        });
         const binding = ext.binding(entry.key);
         const policy = ext.policy(entry.key);
         const book = options.relationshipBooks?.findBySessionRefreshed(sid) ?? null;
         const legacy = book === null && ext.notebookForConversation(entry.key) !== null;
-        const name = (binding?.name ?? entry.name ?? entry.chatId).trim() || entry.chatId;
-        return { entry, sid, binding, policy, book, legacy, name };
+        const resolvedName = (binding?.name ?? entry.name ?? '').trim();
+        const name = resolvedName === '' && shortSid !== undefined ? shortSid : (resolvedName || entry.chatId);
+        return { entry, sid, shortSid, binding, policy, book, legacy, name };
       }).filter((row) => query === ''
-        || `${row.name} ${row.sid} ${row.entry.channel} ${row.entry.chatId}`.toLowerCase().includes(query));
+        || `${row.name} ${row.sid} ${row.shortSid ?? ''} ${row.entry.channel} ${row.entry.chatId}`.toLowerCase().includes(query));
       if (rows.length === 0) {
         return { ok: true, summary: query === '' ? '目前没有外部会话。' : `没有匹配「${args['query']}」的外部会话。` };
       }
       const shown = rows.slice(0, 40);
       const lines = shown.map((row) => {
-        const bits: string[] = [`${row.name}`, `sid=${row.sid}`, `${row.entry.channel}·${row.entry.kind}`];
-        if (counts.get(row.sid)! > 1 || !['onebot','qq-official'].includes(row.entry.channel))
+        const bits: string[] = [`${row.name}`, `sid=${row.shortSid ?? row.sid}`, `${row.entry.channel}·${row.entry.kind}`];
+        if (options.shortRefs === undefined
+          && (counts.get(row.sid)! > 1 || !['onebot','qq-official'].includes(row.entry.channel)))
           bits.push('请传完整 sid=' + row.entry.key);
         if (row.policy.blocked) bits.push('已拉黑');
         if (row.binding !== null) bits.push(`人物=${row.binding.name ?? row.binding.personId}(${row.binding.role})`);
@@ -265,17 +303,17 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
     usage: '/session show <sid>',
     args: {
       type: 'object',
-      properties: { sid: { ...STRING, maxLength: 1200, description: '外部会话 sid（用 session.list 看）' } },
+      properties: { sid: { ...STRING, maxLength: 1200, description: '外部会话短引用 sN（如 s12；用 session.list / read_channel({}) 看；原始 sid 仍兼容）' } },
       required: ['sid'],
       additionalProperties: false,
     },
-    examples: ['/session show qq:c2c:OPENID'],
+    examples: ['/session show s12'],
     effect: 'read',
     timing: 'immediate',
     agent: 'allow',
     handler: async (args): Promise<CommandResult> => {
       const ext = needStore();
-      const resolved = await resolveSession(ext, String(args['sid'] ?? ''));
+      const resolved = await resolveConfigured(String(args['sid'] ?? ''));
       const policy = ext.policy(resolved.key);
       const binding = ext.binding(resolved.key);
       const book = options.relationshipBooks?.findBySessionRefreshed(resolved.sid) ?? null;
@@ -283,7 +321,7 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
       const unread = resolved.entry.lastIncomingSeq > ext.readPosition(resolved.key);
       const available = sessionActions(options.adapters ?? [], resolved.entry.channel, resolved.entry.kind, policy);
       const lines = [
-        `${resolved.name} | sid=${resolved.sid}`,
+        `${resolved.name} | sid=${resolved.displaySid}`,
         `通道/类型：${resolved.entry.channel}·${resolved.entry.kind}；拉黑：${policy.blocked ? '是' : '否'}；reply=${policy.reply}；proactive=${policy.proactive ? 'on' : 'off'}；relationship=${policy.relationship ? 'on' : 'off'}`,
         `身份：${binding === null ? '未绑定' : `${binding.name ?? binding.personId}（${binding.role}，personId=${binding.personId}）`}`,
         bookSummary(book, legacy),
@@ -304,20 +342,20 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
     args: {
       type: 'object',
       properties: {
-        sid: { ...STRING, maxLength: 1200, description: '外部会话 sid' },
+        sid: { ...STRING, maxLength: 1200, description: '外部会话短引用 sN（如 s12；原始 sid 仍兼容）' },
         reason: { ...STRING, maxLength: 200, description: '可选：为什么拉黑（只进回执/审计，不写日志正文）' },
       },
       required: ['sid'],
       additionalProperties: false,
     },
-    examples: ['/session block qq:c2c:OPENID 反复骚扰'],
+    examples: ['/session block s12 反复骚扰'],
     effect: 'reversible',
     timing: 'immediate',
     agent: 'allow',
     handler: async (args, ctx): Promise<CommandResult> => {
       const ext = needStore();
-      const resolved = await resolveSession(ext, String(args['sid'] ?? ''));
-      if (ext.policy(resolved.key).blocked) return { ok: true, summary: `${resolved.name}（${resolved.sid}）本来就在拉黑状态；未重复写入。` };
+      const resolved = await resolveConfigured(String(args['sid'] ?? ''));
+      if (ext.policy(resolved.key).blocked) return { ok: true, summary: `${resolved.name}（${resolved.displaySid}）本来就在拉黑状态；未重复写入。` };
       const seq = ext.change({ kind: 'policy', key: resolved.key, values: {
         blocked: true, blockedBy: ctx.actor === 'agent' ? 'agent' : 'owner',
       } });
@@ -328,7 +366,7 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
         });
       } catch { /* 拉黑已经生效；通知失败不回滚，也不阻断回执 */ }
       const reason = typeof args['reason'] === 'string' ? args['reason'].trim() : '';
-      return { ok: true, summary: `已拉黑 ${resolved.name}（${resolved.sid}）：入站不再唤醒，之后对方每发一条，框架自动回同一条拉黑提示；正常出站回复仍被拒，历史保留；可用 /session unblock 解除。${reason === '' ? '' : `原因：${reason}`} (seq ${seq})` };
+      return { ok: true, summary: `已拉黑 ${resolved.name}（${resolved.displaySid}）：入站不再唤醒，之后对方每发一条，框架自动回同一条拉黑提示；正常出站回复仍被拒，历史保留；可用 /session unblock 解除。${reason === '' ? '' : `原因：${reason}`} (seq ${seq})` };
     },
   };
 
@@ -341,13 +379,13 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
     args: {
       type: 'object',
       properties: {
-        sid: { ...STRING, maxLength: 1200, description: '外部会话 sid' },
+        sid: { ...STRING, maxLength: 1200, description: '外部会话短引用 sN（如 s12；原始 sid 仍兼容）' },
         file: { ...STRING, maxLength: 200, description: '目标关系本文件名（如 目标.md；也认 target 名字）' },
       },
       required: ['sid', 'file'],
       additionalProperties: false,
     },
-    examples: ['/session bind qq:c2c:OPENID 目标.md'],
+    examples: ['/session bind s12 目标.md'],
     effect: 'reversible',
     timing: 'immediate',
     agent: 'allow',
@@ -355,7 +393,7 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
       const ext = needStore();
       const books = options.relationshipBooks;
       if (books === undefined) throw new Error('关系本存储没有接线。');
-      const resolved = await resolveSession(ext, String(args['sid'] ?? ''));
+      const resolved = await resolveConfigured(String(args['sid'] ?? ''));
       const wanted = String(args['file'] ?? '').trim();
       if (wanted === '') throw new Error('缺少目标关系本文件名（用 /session show 看当前关系本文件名）。');
       const wantedFile = wanted.endsWith('.md') ? wanted : `${wanted}.md`;
@@ -382,20 +420,20 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
     usage: '/session unblock <sid>',
     args: {
       type: 'object',
-      properties: { sid: { ...STRING, maxLength: 1200, description: '外部会话 sid' } },
+      properties: { sid: { ...STRING, maxLength: 1200, description: '外部会话短引用 sN（如 s12；原始 sid 仍兼容）' } },
       required: ['sid'],
       additionalProperties: false,
     },
-    examples: ['/session unblock qq:c2c:OPENID'],
+    examples: ['/session unblock s12'],
     effect: 'reversible',
     timing: 'immediate',
     agent: 'allow',
     handler: async (args): Promise<CommandResult> => {
       const ext = needStore();
-      const resolved = await resolveSession(ext, String(args['sid'] ?? ''));
-      if (!ext.policy(resolved.key).blocked) return { ok: true, summary: `${resolved.name}（${resolved.sid}）当前没有被拉黑，无需解除。` };
+      const resolved = await resolveConfigured(String(args['sid'] ?? ''));
+      if (!ext.policy(resolved.key).blocked) return { ok: true, summary: `${resolved.name}（${resolved.displaySid}）当前没有被拉黑，无需解除。` };
       const seq = ext.change({ kind: 'policy', key: resolved.key, values: { blocked: false, blockedBy: null } });
-      return { ok: true, summary: `已释放 ${resolved.name}（${resolved.sid}）：解除拉黑，按原会话设置继续运行。 (seq ${seq})` };
+      return { ok: true, summary: `已释放 ${resolved.name}（${resolved.displaySid}）：解除拉黑，按原会话设置继续运行。 (seq ${seq})` };
     },
   };
 
@@ -408,20 +446,20 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
     args: {
       type: 'object',
       properties: {
-        sid: { ...STRING, maxLength: 1200, description: '外部会话 sid' },
+        sid: { ...STRING, maxLength: 1200, description: '外部会话短引用 sN（如 s12；原始 sid 仍兼容）' },
         field: { ...STRING, enum: ['reply', 'proactive', 'relationship'], description: '要改的设置' },
         value: { ...STRING, enum: ['normal', 'mention', 'record', 'on', 'off', 'inherit'], description: '新值；inherit=恢复继承' },
       },
       required: ['sid', 'field', 'value'],
       additionalProperties: false,
     },
-    examples: ['/session setting qq:c2c:OPENID relationship off', '/session setting qq:c2c:OPENID reply mention'],
+    examples: ['/session setting s12 relationship off', '/session setting s12 reply mention'],
     effect: 'reversible',
     timing: 'immediate',
     agent: 'allow',
     handler: async (args): Promise<CommandResult> => {
       const ext = needStore();
-      const resolved = await resolveSession(ext, String(args['sid'] ?? ''));
+      const resolved = await resolveConfigured(String(args['sid'] ?? ''));
       const field = String(args['field'] ?? '');
       const rawValue = String(args['value'] ?? '');
       let next: string | boolean | null;
@@ -435,14 +473,30 @@ export function createUnifiedCommands(options: UnifiedCommandOptions): CommandDe
         throw new Error('field 只能是 reply / proactive / relationship（warn-exempt 不对她开放，请主人操作）');
       }
       const seq = ext.change({ kind: 'policy', key: resolved.key, values: { [field]: next } });
-      return { ok: true, summary: `已把 ${resolved.name}（${resolved.sid}）的 ${field} 设为 ${rawValue}${rawValue === 'inherit' ? '（继承）' : ''}。 (seq ${seq})` };
+      return { ok: true, summary: `已把 ${resolved.name}（${resolved.displaySid}）的 ${field} 设为 ${rawValue}${rawValue === 'inherit' ? '（继承）' : ''}。 (seq ${seq})` };
     },
   };
 
   const actions = store && options.adapters?.length
-    ? channelCommands(options.adapters, store, async sid => (await resolveSession(store, sid)).entry)
+    ? channelCommands(options.adapters, store,
+      async sid => (await resolveSession(store, sid, options.shortRefs ?? null, options.shortRefAccount ?? null)).entry,
+      options.shortRefs ?? null)
     : [];
-  return [compact, reset, dream, status, restart, sessionList, sessionShow, sessionBind, sessionBlock, sessionUnblock, sessionSetting, ...actions];
+  const stop: CommandDefinition = {
+    id: 'job.stop', slash: '/job stop', group: 'runtime',
+    summary: '停止指定后台命令及其子进程。已产生的改动不会撤销。',
+    usage: '/job stop <jobId>',
+    args: { type: 'object', properties: { jobId: { ...STRING, maxLength: 128 } },
+      required: ['jobId'], additionalProperties: false },
+    effect: 'destructive', timing: 'immediate', agent: 'allow',
+    handler: async args => {
+      const id = String(args['jobId']).trim();
+      return options.stopJob?.(id)
+        ? { ok: true, summary: `已请求停止 ${id}，请等任务收尾通知。` }
+        : { ok: false, errorCode: 'job-not-running', summary: '任务不存在、已结束或已请求停止。' };
+    },
+  };
+  return [compact, reset, dream, status, restart, ...(options.stopJob ? [stop] : []), sessionList, sessionShow, sessionBind, sessionBlock, sessionUnblock, sessionSetting, ...actions];
 }
 
 export function createUnifiedCommandRegistry(options: UnifiedCommandOptions): CommandRegistry {

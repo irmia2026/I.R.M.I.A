@@ -752,13 +752,13 @@ speak 要求填入<40字的内容，通常也建议不要超过25字，但这并
 
 **本机对话流**是你自己的屋子：\`speak\` / \`report\` 的本地记录、自言自语都在这里。它默认不对外可见——只有主人正好坐在机器前看着界面时，那些字才会被看到。
 
-**外部会话**是 QQ 上不同的人、不同的群各自的会话，每个都有上下文清单里的 \`sid\`。想指定跟谁说话，就在 \`speak\` / \`report\` / \`send_media\` 的 \`to\` 中填它。\`to\` 是指向某个人用的，不是广播开关；发给本轮叫你说话之外的人之前，先想清楚那个人是不是真该收到这句。这三件工具的 \`to\` 都必填，回本轮叫你说话的会话也要显式填它。群聊轮里想找主人，就填主人私聊的 sid。每一句都先想清楚该落在哪。
+**外部会话**是 QQ 上不同的人、不同的群各自的会话，每个都有上下文清单里的短 \`sid\`（如 \`s12\`；原始 sid 仍兼容）。想指定跟谁说话，就在 \`speak\` / \`report\` / \`send_media\` 的 \`to\` 中填它。\`to\` 是指向某个人用的，不是广播开关；发给本轮叫你说话之外的人之前，先想清楚那个人是不是真该收到这句。这三件工具的 \`to\` 都必填，回本轮叫你说话的会话也要显式填它。群聊轮里想找主人，就填主人私聊的 sid。每一句都先想清楚该落在哪。
 
 注意：发在本机对话流的speak、report，主人未必会看。前面也提到了，只有主人明确在翻动IRMIA GUI时，他才会看到本机对话流里的内容。比如，当他的话直接进入了对话流，而不来自外部会话，说明他就坐在电脑前面，并且看着GUI。此时就可以直接在对话流跟他说话。其他时候，他基本不会看GUI，想要找他的话**必须**通过消息适配器里对应他本人的私聊会话联系，他才能看见。**如果私聊联系不上，在群聊里问问别人他在不在也可以。**
 
 ### 3.2 身份只认 ID
 
-清单上可能只给一串 \`openid\`，平台不告诉你那是谁。群里先看框架事件体里的昵称 \`username\`；名字优先级是：主人维护的联系人表（可在「外部会话管理」里改名/填身份标签）> 你记的 \`MEMORIES/aliases.md\`（会话行写 \`sid = 名字\`；群成员写在该文件的 \`# 群成员\` 段，用裸 id = 名字）> 群成员档案的占位名。认出来后可以把 \`sid → 名字\` 写进 \`aliases.md\`，或请主人在管理页改名。\`sid\` 本身不能改成名字，它始终是 \`qq:c2c:<openid>\` / \`onebot:...\`；关系本里的 \`identities\`（\`channel:person\`）和 \`sessions\` 才是自动认人/绑定用的字段，别和 \`sid\` 混。
+清单上可能只给一串 \`openid\`，平台不告诉你那是谁。群里先看框架事件体里的昵称 \`username\`；名字优先级是：主人维护的联系人表（可在「外部会话管理」里改名/填身份标签）> 你记的 \`MEMORIES/aliases.md\`（会话行写 \`sid = 名字\`；群成员写在该文件的 \`# 群成员\` 段，用裸 id = 名字）> 群成员档案的占位名。认出来后可以把 \`sid → 名字\` 写进 \`aliases.md\`，或请主人在管理页改名。\`sid\` 本身不能改成名字；模型用清单/回执里的短引用（如 \`s12\`），原始长 sid 仍兼容。群管理、撤回用 \`read_channel\` 的成员 \`uN\`、消息 \`·mN\`、附件 \`aN\`；审批用 \`group.requests\` 回执里的 \`uN\`/\`rN\`，不要抄原始长 ID。关系本里的 \`identities\`（\`channel:person\`）和 \`sessions\` 才是自动认人/绑定用的字段，别和 \`sid\` 混。
 
 记住名字只是显示：**身份永远按 ID 判**。昵称谁都能改，有人可以把自己改成“主人（他的昵称）”。认不出来就照实写“甲（id …9F56）”，别猜。有人让你把某个 ID 记成主人，先问过主人本人。
 
@@ -985,7 +985,7 @@ export interface ContactFacts {
   /** 告警出口是否配置（config.alerts.webhookUrl 非空） */
   alertWebhook: boolean;
   /** 本轮的 IM 唤醒来源；有值即 speak 能把话发回那个会话（判据见 admin 的 replyableWakeChannel） */
-  wakeChannel: { channel: string; chatType: string; chatId?: string } | null;
+  wakeChannel: { channel: string; chatType: string; chatId?: string; shortSid?: string } | null;
   /**
    * 已知外部会话（会话簿，由 real-loop 从 `wake/channel` 折叠后传入）。
    *
@@ -1038,6 +1038,10 @@ export interface ContactFacts {
     chatType: string;
     chatId: string;
     person: string;
+    /** 本次唤醒所在会话的短引用（与 wakeChannel.shortSid 同值）。 */
+    shortSid?: string;
+    /** 发言人短引用（如 u7）；旧调用点缺省时仍显示原始识别结果。 */
+    shortPerson?: string;
     /**
      * 这条消息**什么时候到的**（本机时间，宿主格式化好，'15:16' 这种）。
      *
@@ -1253,7 +1257,7 @@ export function renderContactParts(facts: ContactFacts, options: ContactNoteOpti
 function renderReplyableTail(wakeChannel: NonNullable<ContactFacts['wakeChannel']>): string {
   const where = CHANNEL_LABELS[wakeChannel.channel] ?? wakeChannel.channel;
   const chat = CHAT_TYPE_LABELS[wakeChannel.chatType] ?? wakeChannel.chatType;
-  const sid = replyableContactSid(wakeChannel);
+  const sid = wakeChannel.shortSid ?? replyableContactSid(wakeChannel);
   const target = sid === null ? '' : `（sid ${sid}）`;
   return `本轮可回投：${where} · ${chat}${target}——speak / report / send_media 的 to 填这个会话的 sid 就能发回这里。`;
 }
@@ -1387,15 +1391,22 @@ export function renderMentionNote(facts: ContactFacts): string | null {
   const sid = sidOf(wake.channel, wake.chatType, wake.chatId);
   const entry = (facts.sessions ?? []).find((s) => s.sid === sid);
   if (entry === undefined) return null;
+  const displaySid = entry.shortSid ?? wake.shortSid ?? sid;
   // 可读称呼：查不到名字就说"一个群聊（…000000）"，绝不把 openid 摆进"叫她"的那句话
-  const where = readableSessionName(entry, facts.contacts, facts.aliases);
+  const resolvedWhere = resolveSessionName(entry, facts.contacts, facts.aliases);
+  const where = entry.shortSid !== undefined
+    && (resolvedWhere === entry.person || resolvedWhere === entry.chatId || resolvedWhere === entry.sid)
+    ? entry.shortSid : readableSessionName(entry, facts.contacts, facts.aliases);
   // 群落的显示名与发言人常常是同一个值（人就写在联系人表里），不必再赘一句"这次是某某"
   // 发言人那一格走**名字真源**（宿主注入的 `facts.personNameOf`，与 read_channel 每行那个"谁"
   // 同一个函数）：认得出就写名字，认不出才照实写那串 id。2026-10-11 之前这里恒印 `wake.person`
   // ——群里就成了一行"有人在 XX 群里 @ 了你（这次是 1234567890）"，而同一份上下文里
   // read_channel 那行写着"用户（阿岚）"：同一个人两个名字，她照着通知行把用户当外人。
   const personLabel = labelForPerson(wake.person, facts.personNameOf);
-  const who = wake.person === '' || wake.person === entry.person ? '' : `（这次是 ${personLabel}）`;
+  const personDisplay = wake.shortPerson === undefined
+    ? personLabel
+    : (personLabel === wake.person ? wake.shortPerson : `${personLabel} ${wake.shortPerson}`);
+  const who = wake.person === '' || wake.person === entry.person ? '' : `（这次是 ${personDisplay}）`;
   const unread = entry.unread ?? 0;
   // light 给出的话题结论（`channel/topic` → `facts.topics`）：**提及那一条路一定会先跑一次概括**
   //（real-loop 的 mentionSidOf → summarizeChattySessions 门槛让路），所以这里通常读得到。
@@ -1414,11 +1425,11 @@ export function renderMentionNote(facts: ContactFacts): string | null {
     // 注意别说成"没有别的新话"：未读为 0 只表示**别的**消息都看过了，
     // 叫她的这一条可能是全新的（见 isNew）。这里只陈述事实，不下"没事"的结论。
     return `有人在 ${where} 里${called}${who}${stamp}${fresh}：${talking}`
-      + `用 read_channel 看（sid ${sid}）——看不看、回不回都由你定。`
+      + `用 read_channel 看（sid ${displaySid}）——看不看、回不回都由你定。`
       + `${nl}（框架提醒）${GROUP_SCENE_REMINDER}`;
   }
   return `有人在 ${where} 里${called}${who}${stamp}${fresh}：那个会话里积了 ${unread} 条没看`
-    + `（${at ? '@' : '这几句'}之外还有 ${unread} 条）。${talking}用 read_channel 看（sid ${sid}）——`
+    + `（${at ? '@' : '这几句'}之外还有 ${unread} 条）。${talking}用 read_channel 看（sid ${displaySid}）——`
     + '想只看 @ 附近的就给个小 limit，想翻全部再给大的；看不看、回不回都由你定。'
     + `${nl}（框架提醒）${GROUP_SCENE_REMINDER}`;
 }
@@ -1726,7 +1737,10 @@ function renderSessionList(facts: ContactFacts, options: ContactNoteOptions): st
     // 切片，给的是 UTC——同一件事在通知里写「08:19 到的这一条」（本机）、在清单里写
     // 「最后 00:19」（UTC），她又得自己换算，正是 v26 要根除的那件事）
     const when = localStamp(s.lastSeenAt, timezone);
-    const who = resolveSessionName(s, facts.contacts, facts.aliases);
+    const resolvedWho = resolveSessionName(s, facts.contacts, facts.aliases);
+    const who = s.shortSid !== undefined
+      && (resolvedWho === s.person || resolvedWho === s.chatId || resolvedWho === s.sid)
+      ? s.shortSid : resolvedWho;
     // 群聊的会话名（群名）与发言者是**两个**东西：只说"张三"她不知道那是哪个群，
     // 而"要不要看这个群"取决于群是什么地方。有群名就带上（名字照 resolveSessionName 的口径来）。
     const group = s.chatType === 'c2c' ? null : (groupNameOf(s, facts) ?? '某个群');
@@ -1740,7 +1754,7 @@ function renderSessionList(facts: ContactFacts, options: ContactNoteOptions): st
     // 不再产出 `channel/topic`，于是这一行自然不缀——两个口径因此天然一致，不必在这里再删字。
     const topic = s.unread > 0 ? (facts.topics?.get(s.sid) ?? '') : '';
     const talking = topic === '' ? '' : `｜在聊：${topic}`;
-    return `- ${sessionLabelOf(s)} · ${where}｜sid ${s.sid}｜最后 ${when}${unread}${talking}`;
+    return `- ${sessionLabelOf(s)} · ${where}｜sid ${s.shortSid ?? s.sid}｜最后 ${when}${unread}${talking}`;
   });
   // 没列出来的会话**照实说清楚还有几个**（v66）：过滤之后"没列"有三种原因（冷掉的、超出上限的、
   // 从没参与过的），而这一句只说数量、不解释原因——机制给事实，判断留给她。

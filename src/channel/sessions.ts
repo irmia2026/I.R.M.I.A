@@ -149,6 +149,8 @@ export function avatarUrlOf(sid: string): string | null {
 
 export interface SessionEntry {
   sid: string;
+  /** 模型可见的短会话引用（如 s12）；内部逻辑始终用 sid。 */
+  shortSid?: string;
   /** 通道名（`qq-official` / `onebot`） */
   channel: string;
   chatType: string;

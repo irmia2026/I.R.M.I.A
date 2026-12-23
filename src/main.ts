@@ -33,6 +33,7 @@ import { StickerStore } from './stickers/store.ts';
 import { StickerTagger } from './stickers/tagger.ts';
 import { ManagedProtocolService, readEndpointFromConfig, resolveServiceDir } from './services/snowluma.ts';
 import { normalizeSid, parseAliases } from './channel/sessions.ts';
+import { ShortRefs } from './channel/short-refs.ts';
 import { reflectBlockedInbound } from './channel/blocked-reflection.ts';
 import { ExternalConversations, externalKey, externalKeyFromReply, externalKeyOf } from './channel/external-conversations.ts';
 import { isOwnerChannelMessage, ownerIdsFrom } from './runtime/trust.ts';
@@ -177,7 +178,7 @@ import {
  * （**具体是第几个内测版、版号是什么，以这一行的字面量为准**——别把版号抄进注释：
  * 出包脚本只改版号那一行、不改注释，抄一处就留一处对不上）。
  */
-export const AGENT_VERSION = '0.1.0-beta.32';
+export const AGENT_VERSION = '0.1.0-beta.34';
 /** 事件形状版本（docs/schema.md） */
 export const SCHEMA_VERSION = '1';
 export const DEFAULT_DATA_DIR_NAME = 'data';
@@ -1856,6 +1857,18 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
       write(`[通道] 记下自己的标识失败（${channel}）：${String(error)}`);
     }
   };
+  // 短引用：模型只抄 sN/uN/mN/aN/rN，调用平台前在这里解析回原始 ID。
+  // 账号作用域优先用落盘的 self id，其次现读；拿不到账号时仍按通道实例+会话范围隔离。
+  const shortRefs = new ShortRefs({ dataDir, warn: line => write(`[短引用] ${line}`) });
+  const shortRefAccount = (channel: string): string | undefined => {
+    const adapter = channels.get(channel) as unknown as
+      { selfIds?: () => readonly string[]; selfId?: string } | undefined;
+    const live = adapter?.selfIds?.()[0] ?? adapter?.selfId;
+    if (live !== undefined && live !== '') return live;
+    // 仅当适配器还没报到自己的 ID 时才回退缓存；缓存可能保留历史登录账号，不能盖过现读值。
+    const cached = selfIdCache[channel]?.[0];
+    return cached === undefined || cached === '' ? undefined : cached;
+  };
 
   /**
    * `read_channel` 内部附件解析口：只查临时 URL，不下载字节。
@@ -2897,6 +2910,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     });
     const catalog = await buildCatalogRegistry({
       dataDir,
+      shortRefs,
+      shortRefAccount,
       timers,
       emit,
       // PTC 只读工具桥（2026-12-16）：registryRef 在 catalog 造好后填；真正调用时已有。
@@ -3135,6 +3150,7 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     }
     loop = new RealLoop({
       log, dataDir, projection: recovery.projection, now,
+      shortRefs, shortRefAccount,
       externalConversations,
       timezone: config.timezone ?? 'Asia/Shanghai',
       ds: pluginModelClient, registry, persona, config, out: write,
@@ -3201,6 +3217,8 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
     // 真要用工具得先配好 key 走上面那条分支。
     const observed = await buildCatalogRegistry({
       dataDir,
+      shortRefs,
+      shortRefAccount,
       timers,
       emit: () => {},
       // 与真循环那份**同一个数组**（不是各算一遍）：两处各写一次名单，迟早漂成两份
@@ -3249,9 +3267,13 @@ export async function runMain(options: MainOptions = {}): Promise<MainHandle> {
   // 统一框架指令：先建注册表（handler 里用 lazy getter 读 realLoopRef），再以一件 `command` 工具暴露。
   // 假循环分支也注册：list/help/session/status 仍可用；compact/reset/dream 会如实说主循环未就绪。
   const commandRegistry = createUnifiedCommandRegistry({
+    stopJob: id => jobManager.stop(id),
+    shortRefs,
+    shortRefAccount,
     adapters: [
       ...(qqChannel ? [officialActions(qqChannel, config.channels.qqOfficial.commandWrites,
-        (type, data, visibility) => { append(type, data, visibility); })] : []),
+        (type, data, visibility) => { append(type, data, visibility); }, shortRefs,
+        () => shortRefAccount('qq-official'))] : []),
       ...(onebotChannel ? [oneBotActions(onebotChannel, config.channels.onebot.commandWrites ?? [],
         (type, data, visibility) => { append(type, data, visibility); })] : []),
     ],

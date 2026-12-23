@@ -73,6 +73,7 @@ import {
   FS_ERROR_CODES,
   argsObject,
   fail,
+  readPathFailure,
   invalidArgs,
   ok,
   readOptionalBool,
@@ -383,7 +384,7 @@ export function createGrepTool(env: FsEnv, gate: SearchEngineGate): ToolDefiniti
         access: 'read',
         allowDirectory: true,
       });
-      if (!target.ok) return fail(target.code, target.reason);
+      if (!target.ok) return readPathFailure(ctx, target.code, target.reason);
       const searchRoot = target.path;
 
       const matcherResult = buildMatcher(pattern, { ignoreCase, fixedStrings });

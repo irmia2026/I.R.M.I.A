@@ -2143,8 +2143,8 @@ import { orderToolBatchEvents } from './tool-batch-events.ts';
 // v113: file relationship-book cards accumulate and freeze inside the context window (no current-scope filtering); legacy event-book cards keep old scope filter.
 // v114: desktop SELF_BRIEF master 2026-12-16 14:58 — §7 rewritten (facts auto-maintained; episodes append-only; STATE editable from context; relationship updates only in idle/compaction windows).
 // v116：冻结首次入选的历史图片，电脑和浏览器观察仅在尾部出现。
-// v118：按开轮首步收据恢复历史唤醒位置和实际合并成员。
-export const RENDER_VERSION = '118';
+// v119：read_channel 短引用（sN/uN/mN/aN/rN），外部唤醒/联络地址用短会话与成员引用。
+export const RENDER_VERSION = '119';
 
 // ──────────────── MCP 常驻索引那一段：唯一来源是日志里的快照（v46） ────────────────
 
@@ -3095,12 +3095,18 @@ export function render(input: RenderInput): RenderedRequest {
       }
     }
   }
+  const withBatchRefs = (base: RenderChannelContext | undefined, seq: number): RenderChannelContext | undefined => {
+    const extra = base?.batchRefs?.[String(seq)];
+    return base === undefined || extra === undefined ? base : { ...base, ...extra };
+  };
   const contextFor = (e: AppEvent): RenderChannelContext | undefined => {
     if (e.type !== 'wake/channel') return undefined;
-    if (headers.has(e.seq)) return headers.get(e.seq);
+    if (headers.has(e.seq)) return withBatchRefs(headers.get(e.seq), e.seq);
     const current = e.seq === (pinnedWake?.event ?? wakeEvent)?.seq;
     if (!current && e.seq <= legacyThrough) return undefined;
-    const context = current ? input.channelRender ?? undefined : undefined;
+    const batchContext = !current && input.channelRender?.batchRefs?.[String(e.seq)] !== undefined
+      ? withBatchRefs(input.channelRender ?? undefined, e.seq) : undefined;
+    const context = current ? input.channelRender ?? undefined : batchContext;
     headers.set(e.seq, context);
     channelHeaders.push({ seq: e.seq, named: context !== undefined });
     return context;
@@ -6034,9 +6040,19 @@ function humanWaitText(waitedMs: number): string {
 /** 附件行：腾讯的富媒体是**临时直链**（带 rkey），本机并没有那个文件 */
 function renderAttachments(
   attachments: ReadonlyArray<{ type: string; url?: string; name?: string; text?: string; fileId?: string }> | undefined,
+  refs?: readonly string[],
 ): string {
   return (attachments ?? [])
-    .map((a) => {
+    .map((a, index) => {
+      const ref = refs?.[index];
+      if (ref !== undefined) {
+        const type = isImageAttachment(a) ? '图片'
+          : a.type.startsWith('audio/') || a.type === 'record' ? '语音'
+            : a.type.startsWith('video/') || a.type === 'video' ? '视频' : '文件';
+        const head = `[${type}${a.name ? ` ${a.name}` : ''} ${ref}]`;
+        // 语音的平台转写照旧附在同一行下面；临时直链/长 file_id 不再重复给模型。
+        return a.text === undefined ? head : `${head}\n（平台转写：${a.text}）`;
+      }
       const head = `[${a.type}${a.name ? `: ${a.name}` : ''}]`;
       const hint = a.url === undefined
         ? (a.fileId === undefined ? '' : `（file_id: ${a.fileId}）`)
@@ -6063,16 +6079,25 @@ function renderAttachments(
  *
  * 只在这种精确组合上合并；没有图片附件、或正文不是纯 `[表情]` 时原样返回。
  */
-function faceImageHint(data: ExternalEventData): {
+function faceImageHint(data: ExternalEventData, refs?: readonly string[]): {
   text: string;
   image: { type: string; url?: string; name?: string; text?: string };
 } | null {
   const text = data.text.trim();
   const isFaceOnly = /^\[表情(?::[^\]]+)?\]$/u.test(text);
   if (!isFaceOnly) return null;
-  const image = (data.attachments ?? []).find((attachment) => attachment.type.startsWith('image/'));
+  const all = data.attachments ?? [];
+  const imageIndex = all.findIndex((attachment) => attachment.type.startsWith('image/'));
+  const image = all[imageIndex];
   if (image === undefined) return null;
   const name = image.name ?? '图片';
+  const ref = refs?.[imageIndex];
+  if (ref !== undefined) {
+    return {
+      text: `[表情包] 一张图已附：${name} [图片 ${ref}]；这是表情包图片，不是纯文字占位`,
+      image,
+    };
+  }
   const url = image.url === undefined ? '' : ` ${image.url}`;
   const note = image.url === undefined ? '' : '（临时地址，想看就现在下载）';
   return {
@@ -6144,17 +6169,29 @@ export function renderExternalEvent(
   warnExempt: WarnExemptJudge | null = null,
 ): string {
   const where = data.chatType === 'c2c' ? '私聊' : '群聊';
-  const person = context.personLabel === undefined ? data.person : `${context.personLabel}(${data.person})`;
+  const person = context.personRef !== undefined
+    ? (context.personLabel === undefined || context.personLabel === ''
+      ? context.personRef : `${context.personLabel} ${context.personRef}`)
+    : (context.personLabel === undefined ? data.person : `${context.personLabel}(${data.person})`);
   const session = context.sessionLabel === undefined
     ? ''
     : ` session=${context.sessionLabel}${context.sid === undefined ? '' : ` sid=${context.sid}`}`;
+  const headMessageId = context.messageRef ?? data.messageId;
   const head = `${EXTERNAL_EVENT_OPEN} source=${data.channel} chat=${where} person=${person}`
-    + `${session} msg=${data.messageId}#${data.msgSeq}]`;
-  const face = faceImageHint(data);
+    + `${session} msg=${headMessageId}#${data.msgSeq}]`;
+  const face = faceImageHint(data, context.attachmentRefs);
+  let attachments = data.attachments ?? [];
+  let attachmentRefs = context.attachmentRefs;
+  if (face !== null && attachmentRefs !== undefined) {
+    const faceIndex = attachments.indexOf(face.image);
+    if (faceIndex >= 0) {
+      attachments = attachments.filter((_, index) => index !== faceIndex);
+      attachmentRefs = attachmentRefs.filter((_, index) => index !== faceIndex);
+    }
+  }
   const attach = renderAttachments(
-    face === null
-      ? data.attachments
-      : (data.attachments ?? []).filter((attachment) => attachment !== face.image),
+    face === null ? attachments : attachments.filter((attachment) => attachment !== face.image),
+    attachmentRefs,
   );
   const body = `${clipWithNote(face?.text ?? data.text, EXTERNAL_TEXT_MAX_CHARS)}${attach ? `\n${attach}` : ''}`;
   // 群名和附件也占预算。截断时保留框头的右括号和独立的结束标签。

@@ -18,7 +18,9 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createUnifiedCommandRegistry } from '../src/commands/unified.ts';
+import { createPwshTool } from '../src/tools/pwsh.ts';
+import { existsSync, readFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
@@ -359,4 +361,88 @@ test('读不到输出（文件不在）与"没跑完就被结算"：都如实说
   assert.equal(orphanWake.data.exitCode, null);
   assert.ok(orphanWake.data.outputExcerpt?.includes('跑到一半的日志'),
     '跑到一半的日志就是她要看的"没有结果长什么样"');
+});
+
+async function awaitJob(predicate: () => boolean | Promise<boolean>): Promise<void> {
+  const end = Date.now() + 15000;
+  while (!await predicate()) {
+    assert.ok(Date.now() < end, '后台收尾或文件未出现');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
+async function shellRig(t: TestContext, maxBackgroundMs = 12000) {
+  let tool: ReturnType<typeof createPwshTool>;
+  t.after(() => tool?.shutdown());
+  const r = await makeRig(t);
+  tool = createPwshTool({ destructiveEnabled: true, jobs: r.jobs.callbacks, jobsDir: r.jobs.jobsDir, maxBackgroundMs });
+  const run = (args: Record<string, unknown>, signal = new AbortController().signal) =>
+    tool.handler(args, { signal, callId:'test', turn:1, step:1, workspaceRoot:r.dir });
+  const wait = () => awaitJob(async () => (await r.types()).includes('wake/job'));
+  return { ...r, run, wait };
+}
+
+test('自动转后台只执行一次，交接后原轮取消不影响任务，完成只唤醒一次', async t => {
+  const r = await shellRig(t);
+  const source = new AbortController();
+  const result = await r.run({
+    lang:'node', timeoutMs:150,
+    command:`import fs from 'node:fs'; fs.appendFileSync("runs.txt","A"); console.log("before");
+      setTimeout(()=>{fs.appendFileSync("runs.txt","B");console.log("after")},550)`,
+  }, source.signal);
+  assert.match(result.content, /转后台.*job\.stop/u);
+  source.abort();
+  await r.wait();
+  assert.equal(readFileSync(join(r.dir,'runs.txt'),'utf8'), 'AB');
+  const [job] = r.jobs.list();
+  assert.equal(job!.exitCode, 0);
+  assert.match(readFileSync(jobLogPathOf(r.dir,job!.jobId),'utf8'), /before\s+after/u);
+  assert.deepEqual((await r.types()).filter(x => x.includes('job')), ['job/started','job/finished','wake/job']);
+  assert.equal(r.jobs.stop(job!.jobId), false);
+});
+
+test('转后台时原持久会话继续用变量，前台新会话不串输出', async t => {
+  const r = await shellRig(t);
+  const first = await r.run({command:'$global:handoffTag="original"; Write-Output "quick"', timeoutMs:8000});
+  assert.match(first.content, /quick/u);
+  assert.equal(r.jobs.list().length, 0);
+  const result = await r.run({command:'Start-Sleep -Milliseconds 1100; Write-Output "done-$handoffTag"', timeoutMs:150});
+  assert.match(result.content, /原持久会话/u);
+  const fresh = await r.run({command:'Write-Output "fresh-$handoffTag"', timeoutMs:8000});
+  assert.match(fresh.content, /fresh-/u);
+  assert.doesNotMatch(fresh.content, /original/u);
+  await r.wait();
+  assert.match(readFileSync(jobLogPathOf(r.dir,r.jobs.list()[0]!.jobId),'utf8'), /done-original/u);
+});
+
+test('job.stop 只停止本进程登记的任务，子进程不能继续写入', async t => {
+  const r = await shellRig(t);
+  const registry = createUnifiedCommandRegistry({ getStatus: () => '', getLoop: () => null, stopJob: id => r.jobs.stop(id) });
+  const stop = (jobId: string) => registry.run('job.stop', {jobId}, {actor:'agent',origin:'test'});
+  const child = 'const f=require("fs");f.writeFileSync("ready","1");setTimeout(()=>f.writeFileSync("late","1"),1500)';
+  const result = await r.run({lang:'node', timeoutMs:100, command:
+    `import {spawn} from "node:child_process"; spawn(process.execPath,["-e",${JSON.stringify(child)}]);`});
+  assert.match(result.content, /转后台/u);
+  await awaitJob(() => existsSync(join(r.dir,'ready')));
+  const id = r.jobs.list()[0]!.jobId;
+  assert.equal((await stop('unknown')).ok,false);
+  assert.equal((await stop(id)).ok,true);
+  assert.equal((await stop(id)).ok,false);
+  await r.wait();
+  assert.match(readFileSync(jobLogPathOf(r.dir,id),'utf8'), /已请求停止/u);
+  await new Promise(resolve => setTimeout(resolve,1700));
+  assert.equal(existsSync(join(r.dir,'late')),false);
+});
+
+test('前台主动取消不转后台，后台硬上限仍有效', async t => {
+  const r = await shellRig(t, 2000);
+  const source = new AbortController();
+  const script = {lang:'node', command:'setTimeout(()=>{},10000)'};
+  const pending = r.run({...script,timeoutMs:1500}, source.signal);
+  setTimeout(() => source.abort(), 200);
+  assert.equal((await pending).error?.code, 'E_ABORTED');
+  assert.equal(r.jobs.list().length,0);
+  assert.match((await r.run({...script,timeoutMs:100})).content,/转后台/u);
+  await r.wait();
+  assert.match(readFileSync(jobLogPathOf(r.dir,r.jobs.list()[0]!.jobId),'utf8'), /硬上限/u);
 });

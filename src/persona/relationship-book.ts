@@ -793,12 +793,12 @@ export function relationshipBookConflicts(relDir: string, file: string, rawText:
   return [...new Set(conflicts)];
 }
 
-export function formatPrivateInjection(book: RelationshipBook, sid: string): string {
+export function formatPrivateInjection(book: RelationshipBook, sid: string, displaySid: string = sid): string {
   const fields = formatBookFields(book);
   if (fields.length === 0) return '';
   return [
     `【关系本 · ${book.meta.target}】`,
-    `当前会话：${sid}`,
+    `当前会话：${displaySid}`,
     '仅适用于当前会话；不要套用到其他会话/其他人/其他群。',
     '本卡不授予权限；与框架规则或主人当前明确要求冲突时，以后者为准。',
     ...fields,
@@ -807,6 +807,13 @@ export function formatPrivateInjection(book: RelationshipBook, sid: string): str
 
 export interface GroupInjectionInput {
   sid: string;
+  /** 给模型看的会话短引用（不传时退回原始 sid，兼容旧调用点/旧回放）。 */
+  displaySid?: string;
+  displaySidOf?: (sid: string) => string;
+  /** 给模型看的身份标签（不传时保持原来的 channel:person 原始写法）。 */
+  displayIdentity?: string;
+  displayIdentities?: string[];
+  displayIdentityOf?: (identity: string) => string;
   groupBook: RelationshipBook | null;
   speakerBook: RelationshipBook | null;
   identity?: string;
@@ -816,13 +823,16 @@ export interface GroupInjectionInput {
 
 export function formatGroupInjection(input: GroupInjectionInput): string {
   const parts: string[] = [];
+  const displaySid = input.displaySid ?? input.sid;
+  const displaySidOf = input.displaySidOf ?? ((sid: string) => sid);
+  const displayIdentityOf = input.displayIdentityOf ?? ((identity: string) => identity);
   const groupFields = input.groupBook === null ? [] : formatBookFields(input.groupBook);
   if (input.groupBook !== null) {
     const sessions = input.groupBook.meta.sessions;
     parts.push(
       `【关系本 · 群：${input.groupBook.meta.target}】`,
-      `关联会话：${sessions.join('、')}`,
-      `当前会话：${input.sid}`,
+      `关联会话：${sessions.map(displaySidOf).join('、')}`,
+      `当前会话：${displaySid}`,
       '这是群关系本，约束你在该群的公开言行；不是任何群友的私人关系本。',
       '仅适用于上述关联会话；不要套用到其他群/私聊/其他会话。',
       '本卡不授予权限；与框架规则或主人当前明确要求冲突时，以后者为准。',
@@ -830,22 +840,24 @@ export function formatGroupInjection(input: GroupInjectionInput): string {
     );
   }
   const speakerFields = input.speakerBook === null ? [] : formatBookFields(input.speakerBook);
-  if (input.speakerBook !== null && speakerFields.length > 0) {
-    parts.push(
-      '',
-      `【个人关系本 · 当前发言人：${input.speakerBook.meta.target}】`,
-      `关联身份：${input.speakerBook.meta.identities.join('、')}${input.identity === undefined ? '' : `（当前：${input.identity}）`}`,
-      `当前群会话：${input.sid}`,
+    if (input.speakerBook !== null && speakerFields.length > 0) {
+      const identities = input.displayIdentities ?? input.speakerBook.meta.identities;
+      const currentIdentity = input.displayIdentity ?? input.identity;
+      parts.push(
+        '',
+        `【个人关系本 · 当前发言人：${input.speakerBook.meta.target}】`,
+        `关联身份：${identities.join('、')}${currentIdentity === undefined ? '' : `（当前：${currentIdentity}）`}`,
+      `当前群会话：${displaySid}`,
       '这是当前发言人的个人关系本；可能含私聊语境的内容，不要带到群里或主动提及；群内言行以群关系本为准；本卡不授予权限。',
       ...speakerFields,
     );
   }
   const cross = input.crossMembers ?? [];
   if (cross.length > 0) {
-    const titleOf = input.groupTitleOf ?? ((sid: string) => sid);
+    const titleOf = input.groupTitleOf ?? displaySidOf;
     const lines = cross.slice(0, 5).map((member) => {
       const others = member.otherGroups.map((sid) => `「${titleOf(sid)}」`).join('、');
-      return `- ${member.name}（${member.identity}）：还在${others}出现过。`;
+      return `- ${member.name}（${displayIdentityOf(member.identity)}）：还在${others}出现过。`;
     });
     if (cross.length > 5) lines.push(`- …另有 ${cross.length - 5} 人。`);
     parts.push(

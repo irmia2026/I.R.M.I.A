@@ -2177,6 +2177,7 @@ describe('pwsh：检测链与真实执行', () => {
     assert.equal(timedOut.isError, true);
     assert.equal(timedOut.error?.code, 'E_TIMEOUT');
     assert.match(timedOut.content, /超时/);
+    assert.match(timedOut.content, /先检查.*勿直接重跑/u);
     assert.match(timedOut.content, /runInBackground/, '超时消息要给替代路径');
     assert.ok(Date.now() - started < 30_000, '超时必须真的掐断，而不是等命令自己结束');
 

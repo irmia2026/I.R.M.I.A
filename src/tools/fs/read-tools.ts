@@ -53,6 +53,7 @@ import {
   FS_ERROR_CODES,
   argsObject,
   fail,
+  readPathFailure,
   invalidArgs,
   ok,
   readOptionalInt,
@@ -340,7 +341,7 @@ export function createSafeReadTool(env: FsEnv): ToolDefinition {
         access: 'read',
         allowDirectory: true,
       });
-      if (!guarded.ok) return fail(guarded.code, guarded.reason);
+      if (!guarded.ok) return readPathFailure(ctx, guarded.code, guarded.reason);
 
       let info;
       try {

@@ -26,7 +26,9 @@ import { defaultVisibility } from '../log/types.ts';
 import type { DepsManager } from '../deps/manager.js';
 import type { DsClient, DsResponse } from '../model/ds-client.js';
 import type { MediaPoster, AdminEventEmitter, AttachmentResolver, ChannelNameResolver, ChannelNoticeReader, ChannelReader, ChannelSelfActionReader, ChannelSessionRow, ChannelSpokenReader, DeliveryFailureInfo, InputNotifyPoster, Notifier, PersonaUpdatedPayload, ReplyPoster } from './admin.js';
-import type { ToolDefinition } from './types.js';
+import type { ToolDefinition, ToolContext } from './types.js';
+import { shortRefMatchesScope, type ShortRefScope, type ShortRefs } from '../channel/short-refs.ts';
+import { fetchShortAttachmentFile } from './short-attachment.ts';
 import type { ListForModelOptions, ToolModelSpec } from './registry.js';
 import type { IsolationConfig, ToolPlanGate } from './executor.js';
 import type { BlobOffloadOptions } from '../state/blob-store.js';
@@ -80,6 +82,9 @@ export const SKILLS_DATA_READ_ONLY_PREFIX = 'data/skills';
 export interface ToolCatalogOptions {
   /** 数据目录：fs 工具白名单根、vision 缓存、admin 的 personaRoot 都以它为准 */
   dataDir: string;
+  /** 框架维护的短引用；生产传共享实例，旧调用点缺省保持原始 ID 行为。 */
+  shortRefs?: ShortRefs;
+  shortRefAccount?: (channel: string) => string | undefined;
   /** 定时器存储（admin 的 `timer` 工具用；CLI 只读场景传一份不布防的实例即可） */
   timers: TimerStore;
   /** 事件写入口（admin 工具的唯一出口；没有它这些动作不可复盘） */
@@ -411,8 +416,52 @@ export function unwiredVisionClient(): VisionModelClient {
  */
 export async function buildToolCatalog(options: ToolCatalogOptions): Promise<ToolDefinition[]> {
   const visionClient = options.visionClient ?? unwiredVisionClient();
+  // read_channel 交给模型的附件引用按 turn 记住；附件工具只允许当前唤醒会话，或本轮刚读到的会话。
+  const deliveredAttachmentRefs = new Map<number, Set<string>>();
+  const markDeliveredAttachments = (aliases: readonly string[], ctx: ToolContext): void => {
+    let set = deliveredAttachmentRefs.get(ctx.turn);
+    if (set === undefined) {
+      set = new Set<string>();
+      deliveredAttachmentRefs.set(ctx.turn, set);
+    }
+    for (const alias of aliases) set.add(alias);
+    for (const turn of deliveredAttachmentRefs.keys()) {
+      if (turn < ctx.turn - 4) deliveredAttachmentRefs.delete(turn);
+    }
+  };
+  const checkShortAttachmentAccess = (ref: string, ctx: ToolContext): { ok: true; url: string; name?: string } | { ok: false; reason: string } => {
+    const shortRefs = options.shortRefs;
+    if (shortRefs === undefined) return { ok: false, reason: '当前没有启用短引用。' };
+    const resolved = shortRefs.resolveAttachment(ref);
+    if (!resolved.ok) return { ok: false, reason: resolved.reason };
+    const record = resolved.record;
+    const account = (options.shortRefAccount?.(record.channel ?? '') ?? '').trim();
+    const recordAccount = (record.account ?? '').trim();
+    if (account !== '' && recordAccount !== '' && account !== recordAccount) {
+      return { ok: false, reason: `附件引用 ${ref} 不属于当前登录账号，请重新 read_channel 获取最新引用。` };
+    }
+    const wake = options.currentWakeChannel?.() ?? null;
+    if (wake !== null) {
+      const wakeAccount = (options.shortRefAccount?.(wake.channel) ?? '').trim();
+      const scope: ShortRefScope = {
+        channel: wake.channel, chatType: wake.chatType, chatId: wake.chatId,
+        ...(wakeAccount === '' ? {} : { account: wakeAccount }),
+      };
+      const observedThisTurn = deliveredAttachmentRefs.get(ctx.turn)?.has(ref) ?? false;
+      if (!shortRefMatchesScope(record, scope) && !observedThisTurn) {
+        return { ok: false, reason: `附件引用 ${ref} 不属于当前会话，已拒绝；请在本轮先 read_channel 读取对应会话，或重新获取引用。` };
+      }
+    }
+    if (resolved.url === undefined || resolved.url.trim() === '') {
+      return { ok: false, reason: `附件引用 ${ref} 暂时没有可下载地址，请先 read_channel 获取最新引用。` };
+    }
+    return { ok: true, url: resolved.url, ...(resolved.name === undefined ? {} : { name: resolved.name }) };
+  };
   const adminKit = createAdminTools({
     dataDir: options.dataDir,
+    ...(options.shortRefs === undefined ? {} : { shortRefs: options.shortRefs }),
+    ...(options.shortRefAccount === undefined ? {} : { shortRefAccount: options.shortRefAccount }),
+    ...(options.shortRefs === undefined ? {} : { onAttachmentRefsDelivered: markDeliveredAttachments }),
     timers: options.timers,
     emit: options.emit,
     personaRoot: join(options.dataDir, 'persona'),
@@ -513,6 +562,12 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       {
         dataDir: options.dataDir,
         ...(options.destructiveEnabled === true ? { enablePost: true, enableDownload: true } : {}),
+        ...(options.shortRefs === undefined ? {} : {
+          resolveShortUrl: (ref: string, ctx: ToolContext) => {
+            const checked = checkShortAttachmentAccess(ref, ctx);
+            return checked.ok ? { ok: true as const, url: checked.url } : { ok: false as const, reason: checked.reason };
+          },
+        }),
       },
     ),
     // 联网搜索（v52，用户裁决「web_search 要做就做好做强大」）。
@@ -548,6 +603,13 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       // ⇒ **回执写着"图片已放进你的上下文"，请求体里一张图都没有**（实测：input_image = 0）。
       emit: (type, data) => options.emit(type, data, defaultVisibility(type)),
       imagesToContext: options.visionImagesToContext === true,
+      ...(options.shortRefs === undefined ? {} : {
+        resolveShortAttachment: async (ref: string, ctx: ToolContext) => {
+          const checked = checkShortAttachmentAccess(ref, ctx);
+          if (!checked.ok) return checked;
+          return fetchShortAttachmentFile(options.shortRefs!, options.dataDir, ref, ctx);
+        },
+      }),
       // 用量账（2026-10-11）：同上一条纪律——工具层只交事实（原样的 `DsResponse` 与 `ctx` 里的
       // turn/step），账本由宿主写。
       // 不传就整格不出现（`onUsage` 是可选回调，与"不记账"逐字节同义，不必编一个空函数）。

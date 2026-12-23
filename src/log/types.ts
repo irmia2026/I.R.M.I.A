@@ -221,10 +221,23 @@ export interface TurnEnd extends EventEnvelope<'turn/end', {
 export interface ChannelRenderContext {
   /** 会话显示名（群名/人名）。没有就省略这一段，不编 */
   sessionLabel?: string;
-  /** 会话 sid（与回投地址同形）。填了它她才有一条能直接喂给 speak `to` 的标识 */
+  /** 会话引用：有短引用时写短引用（如 s12），旧日志/无短引用时是原始 sid。 */
   sid?: string;
   /** 发言者显示名（能解析出名字就带名字；解析不出就省，退回 openid） */
   personLabel?: string;
+  /** 发言人短引用（如 u7）；仅短引用层启用时写入，旧日志缺省。 */
+  personRef?: string;
+  /** 本轮消息短引用（如 m81）；旧日志缺省时退回原始 messageId。 */
+  messageRef?: string;
+  /** 与 data.attachments 按下标对齐的附件短引用（如 a21）；旧日志缺省。 */
+  attachmentRefs?: string[];
+  /** 同批连发里其他成员消息的短引用（键为事件 seq 字符串）；旧日志缺省。 */
+  batchRefs?: Record<string, {
+    sid?: string;
+    personRef?: string;
+    messageRef?: string;
+    attachmentRefs?: string[];
+  }>;
 }
 
 /** 首次渲染的实际入选结果，空列表也冻结。日志不写图片字节。 */

@@ -20,6 +20,8 @@
  * v113：文件化关系本卡改为窗口内冻结累积；这份无关系本卡的 fixture 不变。
  * v114：桌面 SELF_BRIEF §7 改为维护节奏/对象新口径（facts 自动、episodes 追加、STATE 凭印象改）；
  *   这份关闭态 fixture 的 instructions 按当前主稿重新锚定，input/tools 不变。
+ * v119：SELF_BRIEF 增加短会话/成员/消息/附件引用说明；按当前关闭态请求重新锚定
+ *   instructions（input/tools 不变，本夹具不含外部会话事件）。
  *
  * ## 为什么不是逐字节全等
  *

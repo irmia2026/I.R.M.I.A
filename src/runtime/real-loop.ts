@@ -81,7 +81,7 @@ import { runTurn, isHeartbeatTurn, compactionCoveredUpToSeq, handoffOptionsOf, m
 // 回投能力的唯一判据在 tools/admin（speak 第三路用它）：这里读同一个函数，
 // 免得「提示词告诉她能发」与「实际能不能发」变成两套口径。
 import {
-  applySessionEvent, channelRenderOf, normalizeSid, parseAliases, parseMemberAliases,
+  applySessionEvent, channelForNamespace, channelRenderOf, normalizeSid, parseAliases, parseMemberAliases, parseSid,
   resolveNameForSid, resolvePersonNameFromTables, SESSION_EVENT_TYPES, sidOf, sortSessions,
   type SessionAlias as KnownSessionAlias, type SessionEntry as KnownSession,
 } from '../channel/sessions.ts';
@@ -102,6 +102,8 @@ import { deliveredToSid, replyableWakeChannel, type ChannelSessionRow } from '..
 // 频次窗口那一个数：会话清单用它数条数（渲染层），这里用它剪掉窗口外的素材（内存）——同一个常量
 import { SESSION_FREQ_WINDOW_MS, type ContactFacts } from '../model/self-brief.ts';
 import type { MaintenanceWindowNote, RenderChannelContext, RenderImageRef, TurnBlockFacts } from '../model/render.ts';
+import type { ShortRefs } from '../channel/short-refs.ts';
+import { QQ_CHANNEL_NAME } from '../channel/qq-official.ts';
 import {
   compactionSoonNote,
   compactionWarningRowsOf,
@@ -1543,6 +1545,10 @@ export interface StopOutcome {
 export interface RealLoopDeps {  log: EventLog;
   externalConversations?: ExternalConversations;
   dataDir: string;
+  /** 框架维护的短引用；不传则保持原始 ID 渲染（旧测试/CLI 回放）。 */
+  shortRefs?: ShortRefs;
+  /** 通道当前登录账号（参与短引用作用域）。 */
+  shortRefAccount?: (channel: string) => string | undefined;
   projection: Projection;
   now: () => Date;
   timezone: string;
@@ -2235,11 +2241,15 @@ export class RealLoop {
   /** 文件化关系本（2026-12-15）：注入、自动建绑、跨群提醒的唯一来源。 */
   private readonly historyImages: HistoryImages;
   private readonly relationshipBooks: RelationshipBookStore;
+  private readonly shortRefs: ShortRefs | null;
+  private readonly shortRefAccountOf: ((channel: string) => string | undefined) | null;
 
   constructor(deps: RealLoopDeps) {
     this.deps = deps;
     this.historyImages = new HistoryImages(deps.dataDir, message => this.write(message));
     this.relationshipBooks = new RelationshipBookStore(deps.dataDir);
+    this.shortRefs = deps.shortRefs ?? null;
+    this.shortRefAccountOf = deps.shortRefAccount ?? null;
     this.write = deps.out ?? ((line) => console.log(line));
     this.pollMs = deps.pollMs ?? 1000;
     this.stallMs = deps.stallMs ?? DEFAULT_STALL_MS;
@@ -2365,8 +2375,16 @@ export class RealLoop {
     return this.sessions().map((entry) => {
       const topic = this.channelTopicOf(entry.sid) ?? '';
       const label = this.resolveChannelName(entry.sid);
+      const account = this.shortRefAccountOf?.(entry.channel);
+      const shortSid = this.shortRefs?.registerSession({
+        channel: entry.channel, chatType: entry.chatType, chatId: entry.chatId,
+        ...(account === undefined || account === '' ? {} : { account }),
+      });
       return {
         sid: entry.sid,
+        channel: entry.channel,
+        chatId: entry.chatId,
+        ...(shortSid === undefined ? {} : { shortSid }),
         chatType: entry.chatType,
         unread: entry.unread,
         lastSeenAt: entry.lastSeenAt,
@@ -5956,15 +5974,40 @@ export class RealLoop {
    */
   private contactFacts(): ContactFacts {
     const config = this.deps.config;
+    const shortRefs = this.shortRefs;
+    const accountOf = (channel: string): string | undefined => this.shortRefAccountOf?.(channel);
+    const registerSession = (channel: string, chatType: string, chatId: string): string | undefined => {
+      if (shortRefs === null) return undefined;
+      const account = accountOf(channel);
+      return shortRefs.registerSession({
+        channel, chatType, chatId,
+        ...(account === undefined || account === '' ? {} : { account }),
+      });
+    };
+    const registeredSessions = this.sessions().map((entry) => {
+      const shortSid = registerSession(entry.channel, entry.chatType, entry.chatId);
+      return shortSid === undefined ? entry : { ...entry, shortSid };
+    });
+    const rawWakeChannel = this.wakeChannelData !== null
+      && this.deps.externalConversations?.policy(externalKeyOf(this.wakeChannelData)).blocked
+      ? null : replyableWakeChannel(this.wakeChannelData);
+    const shortWakeSid = rawWakeChannel !== null && rawWakeChannel.chatId !== undefined
+      ? registerSession(rawWakeChannel.channel, rawWakeChannel.chatType, rawWakeChannel.chatId) : undefined;
+    const shortPerson = shortRefs !== null && this.wakeChannelData !== null
+      && this.wakeChannelData.channel === QQ_CHANNEL_NAME && this.wakeChannelData.person !== ''
+      ? this.scopeMemberRef(shortRefs, this.wakeChannelData.channel, this.wakeChannelData.chatType,
+        this.wakeChannelData.chatId, this.wakeChannelData.person, accountOf(this.wakeChannelData.channel))
+      : undefined;
     return {
       qqOfficial: config.channels.qqOfficial.enabled,
       onebot: config.channels.onebot.enabled,
       alertWebhook: (config.alerts.webhookUrl ?? '').trim() !== '',
-      wakeChannel: this.wakeChannelData !== null
-        && this.deps.externalConversations?.policy(externalKeyOf(this.wakeChannelData)).blocked
-        ? null : replyableWakeChannel(this.wakeChannelData),
+      wakeChannel: rawWakeChannel === null ? null : {
+        ...rawWakeChannel,
+        ...(shortWakeSid === undefined ? {} : { shortSid: shortWakeSid }),
+      },
       // 外部会话清单：她要指定对象时手里得有 sid，而这是唯一一处告诉她"外面有谁"的地方
-      sessions: [...this.sessions()],
+      sessions: registeredSessions,
       // 别名每轮现读：那是她自己维护的文件，改完下一轮就该生效（小文件，一 turn 读一次）
       aliases: this.readAliases(),
       // 联系人表：人声明的事实（谁是用户、这个群是什么），优先于她自己的别名
@@ -5978,7 +6021,11 @@ export class RealLoop {
       // 取的是**原始唤醒数据**而不是 `replyableWakeChannel` 的结论：那个判据问的是"能不能
       // 回投"（只认 c2c/group-at），而这里问的是"谁点了我的名"——将来的 `group` 全量模式
       // 也该能 @ 她。少一层转手，两个问题就不会被同一个判据绑在一起。
-      wakeMessage: this.wakeChannelData,
+      wakeMessage: this.wakeChannelData === null ? null : {
+        ...this.wakeChannelData,
+        ...(shortWakeSid === undefined ? {} : { shortSid: shortWakeSid }),
+        ...(shortPerson === undefined ? {} : { shortPerson }),
+      },
       // 各会话"在聊什么"（信箱模型的中间那层）：清单那一行缀的半句
       topics: this.channelTopics,
       // 清单的"该不该列这个会话"素材（v66 两格，v67 加第三格）：1 小时内有人 @ 她 / 她回复的
@@ -7163,19 +7210,98 @@ export class RealLoop {
    * 心跳轮 / 定时器轮 / 界面消息轮 ⇒ 返回 undefined ⇒ deps 里落 `channelRender: null`
    * ⇒ 渲染与"没有这个字段"逐字节相同。
    */
+  private scopeMemberRef(shortRefs: ShortRefs, channel: string, chatType: string, chatId: string,
+    raw: string, account: string | undefined): string {
+    return shortRefs.registerMember({
+      channel, chatType, chatId, raw,
+      ...(account === undefined || account === '' ? {} : { account }),
+    });
+  }
+
   private channelRenderContext(pinnedWake: AppEvent | null): RenderChannelContext | undefined {
     if (pinnedWake === null || pinnedWake.type !== 'wake/channel') return undefined;
     // 判据只有一处（`channel/sessions.ts` 的 `channelRenderOf`）：运行期与重放的旧日志回退
     // 路径共用一个函数，两份实现迟早漂成"当时带名字、复盘写成 openid"。
     // 名字表在这里读一次、两段都给它（会话别名 + 群成员别名，同一份 `aliases.md`）。
     const { sessions, members } = this.readAliasTables();
-    return channelRenderOf(pinnedWake.data, {
+    const base = channelRenderOf(pinnedWake.data, {
       contacts: this.externalContactNames(),
       aliases: sessions,
       memberAliases: members,
       // 第四档（群成员档案里那个自动占位名）：与 `personNameOf` 的最后一档同源
       groupMemberNameOf: (person) => this.groupMemberName(person),
     });
+    if (this.shortRefs === null || base === undefined) return base;
+    const data = pinnedWake.data;
+    const account = this.shortRefAccountOf?.(data.channel);
+    const refs = this.shortRefs;
+    const scope = {
+      channel: data.channel, chatType: data.chatType, chatId: data.chatId,
+      ...(account === undefined || account === '' ? {} : { account }),
+    };
+    const sid = refs.registerSession(scope);
+    const baseLabel = base.sessionLabel === undefined ? undefined
+      : (base.sessionLabel === data.chatId ? sid : base.sessionLabel);
+    const labelField = baseLabel === undefined ? {} : { sessionLabel: baseLabel };
+    if (data.channel !== QQ_CHANNEL_NAME) return { ...base, ...labelField, sid };
+    const messageRef = refs.registerMessage({ ...scope, raw: data.messageId });
+    const personRef = data.person === '' ? undefined : refs.registerMember({ ...scope, raw: data.person });
+    const attachmentRefs = (data.attachments ?? []).map((attachment, index) => refs.registerAttachment({
+      ...scope, messageId: data.messageId, index,
+      raw: attachment.url ?? attachment.fileId ?? `${data.messageId}:${index}`,
+      ...(attachment.url === undefined ? {} : { url: attachment.url }),
+      ...(attachment.fileId === undefined ? {} : { fileId: attachment.fileId }),
+      ...(attachment.name === undefined ? {} : { name: attachment.name }),
+    }));
+    const batchRefs: NonNullable<RenderChannelContext['batchRefs']> = {};
+    try {
+      const memberSeqs = new Set<number>();
+      // 宿主准备 agent deps 时本轮还没写 input/claimed；先取投影里尚未认领的同批候选，
+      // 随后再用已落库的认领事件补齐（重试/重放路径可能已经认领过）。
+      for (const item of this.deps.projection.pending) {
+        if (item.wakeSeq !== pinnedWake.seq) memberSeqs.add(item.wakeSeq);
+      }
+      const tail = this.deps.log.latestSeq();
+      let claimed: AppEvent | null = null;
+      for (let seq = tail; seq > Math.max(0, tail - 200); seq--) {
+        const candidate = this.deps.log.get(seq);
+        if (candidate?.type === 'input/claimed' && candidate.data.wakeSeqs.includes(pinnedWake.seq)) {
+          claimed = candidate;
+          break;
+        }
+      }
+      if (claimed?.type === 'input/claimed') {
+        for (const wakeSeq of claimed.data.wakeSeqs) if (wakeSeq !== pinnedWake.seq) memberSeqs.add(wakeSeq);
+      }
+      for (const wakeSeq of memberSeqs) {
+          const other = this.deps.log.get(wakeSeq);
+          if (other?.type !== 'wake/channel' || other.data.channel !== data.channel
+            || other.data.chatId !== data.chatId || other.data.person !== data.person) continue;
+          const messageRef = other.data.messageId === '' ? undefined
+            : refs.registerMessage({ ...scope, raw: other.data.messageId });
+          const personRef = other.data.person === '' ? undefined
+            : refs.registerMember({ ...scope, raw: other.data.person });
+          const otherAttachments = (other.data.attachments ?? []).map((attachment, index) => refs.registerAttachment({
+            ...scope, messageId: other.data.messageId, index,
+            raw: attachment.url ?? attachment.fileId ?? `${other.data.messageId}:${index}`,
+            ...(attachment.url === undefined ? {} : { url: attachment.url }),
+            ...(attachment.fileId === undefined ? {} : { fileId: attachment.fileId }),
+            ...(attachment.name === undefined ? {} : { name: attachment.name }),
+          }));
+          batchRefs[String(wakeSeq)] = {
+            ...(personRef === undefined ? {} : { personRef }),
+            ...(messageRef === undefined ? {} : { messageRef }),
+            ...(otherAttachments.length === 0 ? {} : { attachmentRefs: otherAttachments }),
+          };
+      }
+    } catch { /* 批次索引失败时只影响其他成员是否缩短，当前唤醒仍安全使用短引用 */ }
+    return {
+      ...base, sid, ...labelField,
+      ...(personRef === undefined ? {} : { personRef }),
+      ...(messageRef === '' ? {} : { messageRef }),
+      ...(attachmentRefs.length === 0 ? {} : { attachmentRefs }),
+      ...(Object.keys(batchRefs).length === 0 ? {} : { batchRefs }),
+    };
   }
 
   /**
@@ -7553,6 +7679,18 @@ export class RealLoop {
   private externalRelationshipScope(wakeEvents: readonly AppEvent[]): string | null {
     const store = this.deps.externalConversations;
     if (store === undefined) return null;
+    const displaySidOf = (raw: string): string => {
+      if (this.shortRefs === null || raw === 'local-owner') return raw;
+      const parsed = parseSid(raw);
+      if (parsed === null || (parsed.namespace !== 'qq' && parsed.namespace !== 'onebot')) return raw;
+      const known = this.sessions().find((entry) => entry.sid === raw);
+      const channel = known?.channel ?? channelForNamespace(parsed.namespace);
+      const account = this.shortRefAccountOf?.(channel);
+      return this.shortRefs.registerSession({
+        channel, chatType: parsed.chatType, chatId: parsed.chatId,
+        ...(account === undefined || account === '' ? {} : { account }),
+      });
+    };
     interface Candidate {
       wake: AppEvent & { type: 'wake/channel' | 'wake/manual' };
       kind: 'group' | 'c2c' | 'local';
@@ -7575,7 +7713,10 @@ export class RealLoop {
           contacts: this.externalContactNames(), aliases: sessions, memberAliases: members,
           groupMemberNameOf: (person) => this.groupMemberName(person),
         });
-        const targetName = (render.sessionLabel ?? '').trim() || wake.data.chatId;
+        const renderedName = (render.sessionLabel ?? '').trim();
+        const targetName = this.shortRefs !== null
+          && (renderedName === '' || renderedName === wake.data.chatId || renderedName === wake.data.person)
+          ? displaySidOf(sid) : (renderedName || wake.data.chatId);
         candidates.push({
           wake, kind: isGroup ? 'group' : 'c2c', sid, identity, targetName,
           // 群本按群注入一次；多个发言人同批时仍注入群本 + 首条 pinned wake 的发言人卡。
@@ -7590,6 +7731,18 @@ export class RealLoop {
     if (first === undefined || candidates.some((item) => item.kind !== first.kind || item.sid !== first.sid)) return null;
     if (store.displayedRelationship(first.scopeKey) !== null) return first.scopeKey;
     let text: string;
+    const shortIdentityOf = (identity: string): string => {
+      if (this.shortRefs === null) return identity;
+      const firstWake = first.wake;
+      if (firstWake.type !== 'wake/channel') return identity;
+      const sep = identity.indexOf(':');
+      if (sep <= 0) return identity;
+      const channel = identity.slice(0, sep);
+      const person = identity.slice(sep + 1);
+      if (channel !== firstWake.data.channel) return '其他会话成员';
+      return this.scopeMemberRef(this.shortRefs, channel, firstWake.data.chatType,
+        firstWake.data.chatId, person, this.shortRefAccountOf?.(channel));
+    };
     if (first.kind === 'group') {
       const wake = first.wake;
       const groupBook = this.relationshipBooks.ensureGroupSession({
@@ -7609,10 +7762,29 @@ export class RealLoop {
       }
       const speakerBook = this.relationshipBooks.findPersonByIdentityRefreshed(first.identity);
       const crossMembers = this.relationshipBooks.crossGroupMembers(first.sid);
+      const rawChatId = wake.type === 'wake/channel' ? wake.data.chatId : '';
+      const rawPerson = wake.type === 'wake/channel' ? wake.data.person : '';
+      const displayGroupBook = groupBook !== null && rawChatId !== '' && groupBook.meta.target === rawChatId
+        ? { ...groupBook, meta: { ...groupBook.meta, target: displaySidOf(first.sid) } } : groupBook;
+      const speakerLabel = shortIdentityOf(first.identity);
+      const displaySpeakerBook = speakerBook !== null
+        && (speakerBook.meta.target === rawPerson || speakerBook.meta.target === first.identity)
+        ? { ...speakerBook, meta: { ...speakerBook.meta, target: speakerLabel } } : speakerBook;
+      const displayCrossMembers = crossMembers.map((member) => {
+        const rawPersonOfMember = member.identity.slice(member.identity.indexOf(':') + 1);
+        return member.name === rawPersonOfMember ? { ...member, name: shortIdentityOf(member.identity) } : member;
+      });
       text = formatGroupInjection({
-        sid: first.sid, groupBook, speakerBook, identity: first.identity,
-        ...(crossMembers.length > 0 ? { crossMembers } : {}),
-        groupTitleOf: (sid) => this.relationshipBooks.groupTitle(sid),
+        sid: first.sid, displaySid: displaySidOf(first.sid), displaySidOf,
+        groupBook: displayGroupBook, speakerBook: displaySpeakerBook,
+        identity: first.identity, displayIdentity: speakerLabel,
+        displayIdentities: speakerBook?.meta.identities.map(shortIdentityOf) ?? [],
+        displayIdentityOf: shortIdentityOf,
+        ...(displayCrossMembers.length > 0 ? { crossMembers: displayCrossMembers } : {}),
+        groupTitleOf: (sid) => {
+          const title = this.relationshipBooks.groupTitle(sid);
+          return title === sid ? displaySidOf(sid) : title;
+        },
       });
       if (text.trim() === '') return null;
       store.recordRelationship(first.scopeKey, 0, first.wake.seq, text, 'file');
@@ -7625,7 +7797,9 @@ export class RealLoop {
         channel: wake.data.channel, person: wake.data.person, sid: first.sid, targetName: first.targetName,
       });
       if (book === null) return null;
-      text = formatPrivateInjection(book, first.sid);
+      const displayBook = book.meta.target === wake.data.person || book.meta.target === wake.data.chatId
+        ? { ...book, meta: { ...book.meta, target: displaySidOf(first.sid) } } : book;
+      text = formatPrivateInjection(displayBook, first.sid, displaySidOf(first.sid));
     } else {
       const book = this.relationshipBooks.ensurePrivateSession({
         channel: 'local', person: 'local-owner', sid: 'local-owner', targetName: first.targetName, localOwner: true,

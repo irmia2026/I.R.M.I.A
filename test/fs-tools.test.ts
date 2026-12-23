@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { ToolRegistry } from '../src/tools/registry.ts';
 import {
   buildMatcher,
   createEnv,
@@ -795,6 +796,24 @@ describe('grep（条件注册）', () => {
       const res = await h.tool('grep').handler({ pattern: 'hit', max_results: 3 }, h.ctx);
       assert.match(res.content, /\[已达上限 3/u);
     }, { everythingPath: null }, { runProcess: fakeRipgrep(hits) });
+  });
+
+  it('路径缺失时只推荐当前模型可见的搜索工具', async () => {
+    await withHarness(async h => {
+      const registry = new ToolRegistry();
+      for (const name of ['safe_read', 'grep', 'find']) registry.register(h.tool(name));
+      for (const name of ['safe_read', 'grep']) {
+        const request = () => h.tool(name).handler({path:'absent.log', pattern:'x'}, {...h.ctx, registry});
+        registry.setDisabled([]);
+        const missing = await request();
+        assert.equal(missing.error?.code, FS_ERROR_CODES.NOT_FOUND);
+        assert.match(missing.content, /find.*pattern/u);
+        registry.setDisabled(['find']);
+        const limited = await request();
+        assert.doesNotMatch(limited.content, /find/u);
+        assert.match(limited.content, /父目录/u);
+      }
+    }, {}, {runProcess: fakeRipgrep('')});
   });
 
   it('搜索路径不存在时返回路径错误', async () => {

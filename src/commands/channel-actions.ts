@@ -1,5 +1,6 @@
 import { CommandArgsError, type CommandContext, type CommandDefinition, type CommandResult } from './registry.ts';
 import { externalKey, type ExternalConversations } from '../channel/external-conversations.ts';
+import type { ShortRefs, ShortRefScope } from '../channel/short-refs.ts';
 
 type Obj = Record<string, unknown>;
 type Target = { kind: string; chatId: string };
@@ -14,6 +15,8 @@ export interface ChannelActions {
   unavailable?: ReadonlyMap<string,string>;
   channel: string;
   writes: readonly string[];
+  /** 当前登录账号（有则参与短引用作用域校验）。 */
+  account?: () => string | undefined;
   supports(id: string, kind?: string): boolean;
   execute(id: string, args: Obj, context: ActionContext): Promise<CommandResult>;
 }
@@ -23,17 +26,17 @@ const bool = { type: 'boolean' };
 const number = (min: number, max: number, description = '') =>
   ({ type: 'integer', minimum: min, maximum: max, description });
 const id = { ...number(1, Number.MAX_SAFE_INTEGER), type: ['integer','string'], maxLength: 256,
-  description: '官机传该群 member_openid 字符串（read_channel 传 sid 和 member_ids=true，勿猜昵称或尾号），OneBot 传 QQ 号整数' };
-const sid = text(1200, '目标会话，取自 session.list');
+  description: '官机传群成员短引用 uN（read_channel member_ids=true 或群查询回执里取），原始 member_openid 仍兼容；OneBot 传 QQ 号整数。跨群/跨账号/错类型会拒绝。' };
+const sid = text(1200, '目标会话短引用 sN（取自会话清单/read_channel）；原始 sid 仍兼容');
 const group = { sid };
 const member = { ...group, user_id: id };
 const message = { sid, message_id: {...id,minimum:-Number.MAX_SAFE_INTEGER,maxLength:1024,
-  description:'官机从 read_channel 取 ·m 后的原始字符串（不含 ·m），OneBot 传非零整数（可负）'} };
+  description:'官机传 read_channel 行尾 ·m 后的短消息引用 mN（原始 ID 仍兼容），OneBot 传非零整数（可负）'} };
 const cursor = text(2048,'官机分页，续页传 next_cursor，首屏省略');
 const file = { file: text(512, 'file 和 file_id 二选一'), file_id: text(512) };
 const page = { offset: number(0, Number.MAX_SAFE_INTEGER, '从 0 开始'), limit: number(1, 50, '默认 20') };
 const groupPage = {...group,cursor,limit:page.limit};
-const request = { request: text(36, '从 contact.requests 取编号'), approve: bool };
+const request = { request: text(1024, '官机 group.review 传 group.requests 回执里的短申请引用 rN（原始编号仍兼容）；OneBot 从 contact.requests 取编号'), approve: bool };
 interface Spec {
   name: string; scope: 'group' | 'c2c' | 'any' | 'channel'; label: string; fields: Obj; required: string[]; write: boolean;
 }
@@ -53,7 +56,7 @@ const catalog = [
   spec('group.blacklist', 'group', false, '官机群黑名单（内邀）',groupPage,['sid']),
   spec('group.blacklistset', 'group', true, '增删群黑名单（加入时须已离群）',{...member,enable:bool}),
   spec('group.requests', 'group', false, '待审批的入群申请',groupPage,['sid']),
-  spec('group.review', 'group', true, '审批入群申请（从 group.requests 同一条取 member_openid 和 join_request_id）',{...member,request:text(1024,'group.requests 的 join_request_id'),approve:bool,reason:text(200,'仅拒绝时')},['sid','user_id','request','approve']),
+  spec('group.review', 'group', true, '审批入群申请（从 group.requests 同一条取短成员 uN 和短申请 rN）',{...member,request,approve:bool,reason:text(200,'仅拒绝时')},['sid','user_id','request','approve']),
   spec('session.member', 'group', false, '群成员资料',{...member,no_cache:{...bool,description:'仅 OneBot'}},Object.keys(member)),
   spec('message.get', 'any', false, '消息原文',message),
   spec('message.forward', 'channel', false, '合并转发',{id:text(512,'转发资源 ID'),...page},['id']),
@@ -109,6 +112,7 @@ export function channelCommands(
   providers: readonly ChannelActions[],
   store: Pick<ExternalConversations, 'policy'>,
   resolve: (sid: string) => Promise<Target & {channel: string}>,
+  shortRefs: ShortRefs | null = null,
 ): CommandDefinition[] {
   const commands: CommandDefinition[] = [];
   for (const spec of catalog) {
@@ -151,7 +155,36 @@ export function channelCommands(
             invalid('该会话禁止主动联系');
         };
         if (target) authorize(target);
-        return adapter.execute(id,params,{context,authorize,...(target ? {target} : {})});
+        let rawParams = params;
+        if (shortRefs !== null && target) {
+          const account = adapter.account?.();
+          const scope: ShortRefScope = {
+            channel: adapter.channel, chatType: target.kind, chatId: target.chatId,
+            ...(account === undefined || account === '' ? {} : { account }),
+          };
+          rawParams = { ...params };
+          if (typeof params['user_id'] === 'string') {
+            const member = shortRefs.resolveMember(params['user_id'], scope);
+            if (!member.ok) invalid(member.reason);
+            rawParams['user_id'] = member.raw;
+          }
+          if (typeof params['message_id'] === 'string') {
+            const message = shortRefs.resolveMessage(params['message_id'], scope);
+            if (!message.ok) invalid(message.reason);
+            rawParams['message_id'] = message.raw;
+          }
+          if (typeof params['request'] === 'string') {
+            const request = shortRefs.resolveRequest(params['request'], scope);
+            if (!request.ok) invalid(request.reason);
+            if (id === 'group.review' && request.record?.memberRaw !== undefined
+              && rawParams['user_id'] !== undefined
+              && rawParams['user_id'] !== request.record.memberRaw) {
+              invalid(`短申请引用 ${params['request']} 不属于成员 ${String(params['user_id'])}，已拒绝审批。`);
+            }
+            rawParams['request'] = request.raw;
+          }
+        }
+        return adapter.execute(id,rawParams,{context,authorize,...(target ? {target} : {})});
       },
     });
   }

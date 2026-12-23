@@ -285,6 +285,8 @@ export const defaultNetDeps: NetDeps = {
 export interface NetToolsOptions {
   /** 生效数据目录；缺省保留独立工具工厂的历史推导规则。 */
   dataDir?: string;
+  /** 将附件短引用（aN）解析成临时地址（http_download 专用）。 */
+  resolveShortUrl?: (ref: string, ctx: ToolContext) => { ok: true; url: string } | { ok: false; reason: string };
   /** 显式放行的主机名（大小写不敏感，不含端口）。默认空 = 全私网拦死 */
   allowedHosts?: string[];
   /** http_post 是否注册（§4.10：destructive 默认关） */
@@ -998,7 +1000,7 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
       parameters: {
         type: 'object',
         properties: {
-          url: { type: 'string', description: '目标 http/https 绝对地址' },
+          url: { type: 'string', description: '目标 http/https 地址，或附件短引用 aN（来自 read_channel）' },
           dest_path: { type: 'string', description: `落盘路径（相对或绝对），越界拒绝。${PATH_HINT}` },
           headers: { type: 'object', description: '附加请求头（键值字符串）' },
         },
@@ -1012,8 +1014,13 @@ export function createNetTools(options: NetToolsOptions = {}, depsOverride: Part
         if (ctx.signal.aborted) return errorResult('调用已被取消，未发起任何网络请求。', TOOL_ERROR_CODES.aborted);
         const a = argsRecord(args, 'http_download');
         return guarded(async () => {
-          const url = requiredString(a, 'url', { maxLength: 8_192 });
+          let url = requiredString(a, 'url', { maxLength: 8_192 });
           const destInput = requiredString(a, 'dest_path', { maxLength: 4_096 });
+          if (options.resolveShortUrl !== undefined && /^a[1-9]\d*$/u.test(url.trim())) {
+            const resolved = options.resolveShortUrl(url.trim(), ctx);
+            if (!resolved.ok) return errorResult(resolved.reason, NET_ERROR_CODES.BAD_URL);
+            url = resolved.url;
+          }
 
           // 沙箱白名单复用 fs 包的 path-guard：符号链接展开后再比前缀，返回的 path 才用于写盘。
           // 边界与 fs 工具族**同一份**（`ctx.boundaryRoot` 三态原样传，判读只归 boundary.ts）：

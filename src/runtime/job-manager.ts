@@ -280,6 +280,15 @@ export class JobManager {
    */
   readonly #selfStarted = new Set<string>();
 
+  // 仅保留本进程的活任务句柄。重启恢复的旧编号永远不能用来终止进程。
+  readonly #stops = new Map<string, () => boolean>();
+
+  stop(jobId: string): boolean {
+    const stop = this.#stops.get(jobId);
+    this.#stops.delete(jobId);
+    return stop?.() ?? false;
+  }
+
   constructor(deps: JobManagerDeps) {
     this.#log = deps.log;
     this.#dataDir = deps.dataDir;
@@ -290,9 +299,12 @@ export class JobManager {
   }
 
   /** 交给 createPwshTool 的回调对：**两个后台入口共用这一个对象** */
-  get callbacks(): { started: (job: JobStartedInput) => void; finished: (job: JobFinishedInput) => void } {
+  get callbacks(): { started: (job: JobStartedInput, stop?: () => boolean) => void; finished: (job: JobFinishedInput) => void } {
     return {
-      started: (job) => { this.onStarted(job); },
+      started: (job, stop) => {
+        if (stop) this.#stops.set(job.jobId, stop);
+        this.onStarted(job);
+      },
       finished: (job) => { void this.onFinished(job); },
     };
   }
@@ -334,6 +346,7 @@ export class JobManager {
    * 输出外置在事件之前完成，所以事件里的 outputRef 在任何时刻取都拿得到正文。
    */
   async onFinished(job: JobFinishedInput): Promise<JobRecord> {
+    this.#stops.delete(job.jobId);
     const existing = this.#jobs.get(job.jobId);
     const finishedAt = this.#now().toISOString();
     const settled = await this.#settleOutput(job);

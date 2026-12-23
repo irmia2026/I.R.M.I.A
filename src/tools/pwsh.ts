@@ -273,7 +273,7 @@ export interface PowerShellProbe {
 
 /** 后台任务事件（design §4.21：job/started → 独立运行 → job/finished + wake/job） */
 export interface JobCallbacks {
-  started(job: { jobId: string; command: string; turn: number }): void;
+  started(job: { jobId: string; command: string; turn: number }, stop?: () => boolean): void;
   finished(job: { jobId: string; exitCode: number | null; outputRef?: string }): void;
 }
 
@@ -1467,7 +1467,7 @@ class PersistentSession {
       child = spawn(
         this.#probe.exe,
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', script],
-        { cwd: workdir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+        { cwd: workdir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' },
       );
     } catch {
       // 起步失败（可执行文件或 cwd 不可用）：保持 dead 状态，由 run 返回 sessionLost
@@ -1733,6 +1733,7 @@ function spawnChild(
         cwd: workdir,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        detached: process.platform !== 'win32',
         env,
       }),
       failure: null,
@@ -1793,17 +1794,18 @@ function superviseChild(spawned: SpawnedChild, options: {
     child.stderr.on('error', () => undefined);
     // 'error' 事件（ENOENT 等）与 spawn 的同步异常是两条路，都要落到 spawnFailed
     child.on('error', (err: Error) => finish({ stderr: err.message, spawnFailed: true }));
-    child.on('close', (code: number | null) => finish({ exitCode: code }));
-
-    timer = setTimeout(() => {
-      killTree(child.pid);
-      finish({ timedOut: true });
-    }, options.timeoutMs);
-
-    onAbort = () => {
-      killTree(child.pid);
-      finish({ aborted: true });
+    // Windows 的 taskkill 异步返回，进程真正关闭后再清理脚本、发完成通知。
+    let stopping: Partial<ExecOutcome> | undefined;
+    child.on('close', (code: number | null) => finish(stopping ?? { exitCode: code }));
+    const stop = (reason: Partial<ExecOutcome>): void => {
+      if (stopping || settled) return;
+      stopping = reason;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => finish(reason), 2000);
+      if (child.exitCode === null && child.signalCode === null) killTree(child.pid);
     };
+    timer = setTimeout(() => stop({ timedOut: true }), options.timeoutMs);
+    onAbort = () => stop({ aborted: true });
     if (options.signal.aborted) onAbort();
     else options.signal.addEventListener('abort', onAbort, { once: true });
   });
@@ -1973,6 +1975,7 @@ export async function runScriptFile(request: ScriptRunRequest): Promise<ScriptRu
     // 环境按 `lang` 分档：python 档带着自包含的 `PIP_CONFIG_FILE`（**只这一档**），
     // 另两档用不带的。两个来源的优先级：**托管结论带回来的** > 宿主静态给的兜底。
     const pipConfigFile = managedPipConfig ?? request.pipConfigFile ?? null;
+    if (request.signal.aborted) return { ...base, aborted: true };
     const spawned = spawnChild(exe, args, request.workdir, scriptEnv(request.lang, pipConfigFile, request.env ?? {}));
     const outcome = await superviseChild(spawned, {
       exe,
@@ -2277,7 +2280,8 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
         await mkdir(dirname(target), { recursive: true });
         const header = `# command: ${command}\n# exit code: ${outcome.exitCode ?? 'null'}\n`
           + `# timed out: ${String(outcome.timedOut)}\n\n`;
-        await writeFile(target, header + composeContent(outcome), 'utf8');
+        const notice = outcome.aborted ? '[已请求停止]\n' : outcome.timedOut ? '[后台运行达到硬上限]\n' : '';
+        await writeFile(target, header + notice + composeContent(outcome), 'utf8');
         outputRef = target;
       } catch (err) {
         warn(`后台任务 ${jobId} 的输出落盘失败：${err instanceof Error ? err.message : String(err)}`);
@@ -2295,6 +2299,7 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
   };
 
   const handler = async (rawArgs: unknown, ctx: ToolContext): Promise<ToolHandlerResult> => {
+    const enteredAt = Date.now();
     let call: PreparedCall;
     try {
       call = prepare(rawArgs, ctx);
@@ -2374,52 +2379,45 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
       extra.push(resolved.warning);
     }
 
-    // 后台任务：强制单次执行。持久会话是一份共享的 cwd/变量，
-    // 多个后台命令并发写同一个会话会互相污染输出边界，得不偿失。
-    if (call.background) {
-      const jobs = options.jobs;
-      if (jobs === undefined) {
-        return errorResult(
-          '未配置后台任务回调（jobs 未注入），runInBackground 无法使用。'
-          + '请改用前台执行（命令短的话），或让维护者注入 jobs 回调。',
-          TOOL_ERROR_CODES.notConfigured,
-          extra,
-        );
-      }
-      backgroundSeq += 1;
-      const jobId = `job_${Date.now()}_${backgroundSeq}`;
-      try {
-        jobs.started({ jobId, command: call.command, turn: ctx.turn });
-      } catch (err) {
-        warn(`job/started 回调抛错：${err instanceof Error ? err.message : String(err)}`);
-      }
-
-      // 刻意不接 ctx.signal：后台任务的语义就是脱离本 turn 独立跑完。
-      // v52 起后台档也走**临时脚本**（与前台三条同源）：脚本写盘 → 跑 → 删，
-      // 于是一个后台 python/node 任务与一个前台 python/node 调用是**同一套输出管理、
-      // 同一套超时杀树、同一套清理**。后台任务本来就不共享持久会话，改这一档不损失能力。
-      void runScriptFile({
-        lang: call.lang,
-        script: call.command,
-        workdir: call.workdir,
-        timeoutMs: maxBackgroundMs,
-        signal: new AbortController().signal,
-        ...(resolved === undefined ? {} : { probe: resolved }),
-        // 后台档也带上（它同样是 python 那一段脚本，解释器与 pip 配置该与前台一致）
-        ...(options.langProbe === undefined ? {} : { langProbe: options.langProbe }),
-        pipConfigFile: pythonPipConfig(),
-        onWarning: warn,
-      }).then((outcome) => finishBackground(jobId, outcome, call.command));
-
-      return okResult(
-        `后台任务已启动：${jobId} · 独立进程 · 工作目录 ${call.workdir} · 硬上限 ${maxBackgroundMs}ms · job/finished 唤醒`,
-        extra,
-      );
+    if (ctx.signal.aborted) return errorResult('调用已取消，命令未执行。', TOOL_ERROR_CODES.aborted);
+    const jobs = options.jobs;
+    if (call.background && !jobs) {
+      return errorResult('未配置后台任务回调（jobs 未注入），runInBackground 无法使用。', TOOL_ERROR_CODES.notConfigured, extra);
     }
+
+    // 从启动到收尾只运行一次。前台阶段跟随调用取消，交接后只受任务停止和硬上限控制。
+    const transferable = !!jobs && maxBackgroundMs > call.timeoutMs;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const childSignal = call.background || transferable ? controller.signal : ctx.signal;
+    const hardLimit = call.background || transferable ? maxBackgroundMs : call.timeoutMs;
+    const watch = (running: Promise<ExecOutcome>, detached?: PersistentSession): ToolHandlerResult => {
+      const jobId = `job_${Date.now()}_${++backgroundSeq}`;
+      let done = false;
+      const stop = () => {
+        if (done || controller.signal.aborted) return false;
+        controller.abort();
+        return true;
+      };
+      try {
+        jobs!.started({ jobId, command: call.command, turn: ctx.turn }, stop);
+      } catch (err) {
+        warn(`job/started 回调抛错：${String(err)}`);
+      }
+      void running.catch(err => emptyOutcome({stderr: String(err)})).then(async result => {
+        done = true;
+        if (detached) await detached.dispose();
+        await finishBackground(jobId, result, call.command);
+      }).catch(err => warn(`后台任务 ${jobId} 收尾失败：${String(err)}`));
+      const state = call.background ? '后台任务已启动' : '前台等待超时，原任务已转后台，勿重复调用';
+      const mode = detached ? '原持久会话随任务运行，下次使用新会话' : '独立进程';
+      return okResult(`${state}：${jobId} · ${mode} · 硬上限 ${hardLimit}ms · job/finished 唤醒。`
+        + `停止用 command({action:"run",name:"job.stop",args:{jobId:"${jobId}"}})`, extra);
+    };
 
     // PTC（2026-12-16 v1.1）：只在前台 pwsh 调用里起桥；后台任务不注入。
     let ptcLease: Awaited<ReturnType<PtcRuntime['begin']>> = null;
-    if (options.ptc !== undefined && ptcShellCompatible(resolved, call.lang)) {
+    if (!call.background && options.ptc !== undefined && ptcShellCompatible(resolved, call.lang)) {
       try {
         ptcLease = await options.ptc.begin(ctx);
       } catch (err) {
@@ -2427,122 +2425,128 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
       }
     }
     try {
-    let outcome: ExecOutcome;
-    /** 临时脚本通道（lang ≠ pwsh）才会填：这次用的是哪个解释器、脚本落在哪 */
-    let scriptRun: ScriptRunOutcome | null = null;
-    // 走临时脚本档的两种情形：① `lang` 不是 pwsh；② `lang=pwsh` 但她明确不要持久会话
-    // （`persistent:false`）。后者从前是"单次 spawn + -EncodedCommand"，v52 起也写临时文件
-    // ——用户点名的判据之一是"**三档同源**"：同一个功能不该有三种形状，而临时文件那条
-    // "跑完必删"的清理纪律只盖一半就等于没盖（见 runScriptFile 的注释）。
-    if (resolved === undefined || !call.persistent) {
-      // python / node：写临时文件再跑（引号、换行、中文都不用她转义），跑完必删。
-      // 这两档**没有持久会话**——它们的语义是"一段独立脚本"，而 python/node 的
-      // "跨调用保持状态"本来就不存在（没有 shell 那样的驻留解释器约定）。
-      scriptRun = await runScriptFile({
-        lang: call.lang,
-        script: call.lang === 'pwsh' && ptcLease !== null && allowsPtcPrefix(call.command)
-          ? `${ptcLease.pwshPrefix}\n${call.command}` : call.command,
-        workdir: call.workdir,
-        timeoutMs: call.timeoutMs,
-        signal: ctx.signal,
-        ...(resolved === undefined ? {} : { probe: resolved }),
-        // 托管解释器结论（python 优先用它；node 档同样走它，只是 pip 配置用不上）
-        ...(options.langProbe === undefined ? {} : { langProbe: options.langProbe }),
-        // 宿主静态给的兜底 pip 配置（托管结论里带回来的那个优先，见 runScriptFile）
-        pipConfigFile: pythonPipConfig(),
-        onWarning: warn,
-        ...(call.lang !== 'pwsh' && ptcLease !== null ? { env: ptcLease.env } : {}),
-      });
-      outcome = scriptRun;
-    } else {
-      session ??= new PersistentSession(resolved);
-      // 会话不在（首次启动或已死）就重建：重建只影响"状态丢失"的告知，不影响命令语义
-      let restarted = false;
-      if (!session.alive) restarted = session.start(call.workdir);
-      // 只有模型显式指定 workdir 时才注入 Set-Location：默认每轮硬切回 workspace 根，
-      // 会抹掉会话自己用 Set-Location 建立的 cwd 状态，那就不是持久会话了
-      const baseRoundScript = call.explicitWorkdir
-        ? buildSessionRoundScript(call.command, call.workdir)
-        : call.command;
-      const roundScript = ptcLease === null || !allowsPtcPrefix(call.command)
-        ? baseRoundScript
-        : `${ptcLease.pwshPrefix}\n${baseRoundScript}`;
-      outcome = await session.run({
-        command: roundScript,
-        timeoutMs: call.timeoutMs,
-        signal: ctx.signal,
-      });
-      if (restarted) outcome = { ...outcome, sessionRestarted: true };
-    }
+      if (ctx.signal.aborted) return errorResult('调用已取消，命令未执行。', TOOL_ERROR_CODES.aborted);
+      if (transferable && !call.background) ctx.signal.addEventListener('abort', abort, { once: true });
+      let owner: PersistentSession | undefined;
+      let running: Promise<ExecOutcome | ScriptRunOutcome>;
+      if (!resolved || !call.persistent || call.background) {
+        running = runScriptFile({
+          lang: call.lang,
+          script: call.lang === 'pwsh' && ptcLease && allowsPtcPrefix(call.command)
+            ? `${ptcLease.pwshPrefix}\n${call.command}` : call.command,
+          workdir: call.workdir,
+          timeoutMs: hardLimit,
+          signal: childSignal,
+          ...(resolved ? { probe: resolved } : {}),
+          ...(options.langProbe ? { langProbe: options.langProbe } : {}),
+          pipConfigFile: pythonPipConfig(),
+          onWarning: warn,
+          ...(call.lang !== 'pwsh' && ptcLease ? { env: ptcLease.env } : {}),
+        });
+      } else {
+        owner = session ??= new PersistentSession(resolved);
+        const restarted = !owner.alive && owner.start(call.workdir);
+        const script = call.explicitWorkdir ? buildSessionRoundScript(call.command, call.workdir) : call.command;
+        running = owner.run({
+          command: ptcLease && allowsPtcPrefix(call.command) ? `${ptcLease.pwshPrefix}\n${script}` : script,
+          timeoutMs: hardLimit,
+          signal: childSignal,
+        }).then(result => restarted ? { ...result, sessionRestarted: true } : result);
+      }
+      if (call.background) return watch(running);
 
-    const content = composeContent(outcome);
-    const notes: string[] = [];
-    if (outcome.sessionRestarted) {
-      notes.push(
-        '[持久会话已在本次调用前重建：工作目录与变量状态丢失] '
-        + '之前的 Set-Location 与变量/函数定义都不再有效，需要的话请重新设置。',
-      );
-    }
-    if (outcome.sessionLost) {
-      notes.push(
-        '[持久会话在命令执行中终止] 常见原因是命令自身调用了 exit，或会话被外部终止。'
-        + '上面是终止前拿到的输出；下一次调用会自动重建会话。',
-      );
-    }
-    // 「这一次到底跑的是什么」贴在最末（见文件头第 1 条）：首行必须留给命令自己的输出。
-    //
-    // `[shell]` **每一档都贴**（v30 的硬要求："每次调用的回执都说明这次用的是哪个 shell"，
-    // 有既有用例钉着）。非 pwsh 档另加一行 `[lang]`：那一档真正执行的是 python/node，
-    // 只说 shell 会让她以为这段 python 是被 PowerShell 跑的。
-    notes.push(call.lang === 'pwsh' ? await shellLine()
-      : `[shell] ${call.lang} ${scriptRun?.interpreterVersion ?? '未知版本'} · ${scriptRun?.interpreter ?? '解释器未找到'}`);
-    if (scriptRun !== null) {
-      // 「用的是哪一个 python」由这一行说清（用户 2026-10-16 要路径、2026-10-17 要"哪一份"）：
-      // PATH 上那个与托管那个都可能是完整路径，光看路径要人去分辨——所以来源也写出来。
-      // `null`（没走解释器解析，或没找到）时不加尾巴：那时路径本身就是全部信息。
-      const origin = scriptRun.interpreterManaged === null
-        ? ''
-        : (scriptRun.interpreterManaged ? '（框架托管那份）' : '（系统 PATH 上那份）');
-      // 2026-10-20（R5）：这一行原来的尾巴是
-      // `；这一档每次都是新进程，不继承持久会话的 cwd 与变量）`，已删。
-      // 它是**常量陈述**（这一档永远是新进程），而 `[lang]` 这一行本来就是"这一段不是 pwsh
-      // 跑的"的标记；她照它做的判断是"这段脚本在哪个解释器里跑、临时文件在哪"——两个都还在。
-      // 那半句**逐字已经在参数描述里**（`lang` 那一格："pwsh(默认) / python / node；后两档
-      // 每次新进程、cwd 不跟 shell 会话"，每次请求都看得到），回执里再说一遍是纯重复。
-      // 另有兜底：显式给 `persistent` 又选非 pwsh 档的情形会被当场拒掉（上面那一段
-      // `explicitPersistent` 的 errorResult，"新进程，不继承上一次的变量与 cwd"逐字在那儿），
-      // 所以"她以为有会话"这条误判有它管，不受这次删减影响。
-      notes.push(
-        `[lang] ${call.lang} · ${scriptRun.interpreter ?? '解释器未找到'}${origin}`
-        + `${scriptRun.interpreterVersion === null ? '' : ` ${scriptRun.interpreterVersion}`}`
-        + `（整段脚本写进临时文件执行，跑完已删除：${scriptRun.scriptPath ?? '(未落盘)'}）`,
-      );
-    }
-    const body = `${content}\n${notes.join('\n')}`;
+      let outcome: ExecOutcome | ScriptRunOutcome;
+      if (transferable) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          // 留出交接时间，避免执行器的外层超时先中断原进程。
+          const waitMs = Math.max(0, Math.min(call.timeoutMs, enteredAt + PWSH_TIMEOUT_MS - Date.now()));
+          const result = await Promise.race([running, new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), waitMs);
+          })]);
+          if (result === null && !ctx.signal.aborted) {
+            ctx.signal.removeEventListener('abort', abort);
+            if (owner && owner === session) session = null;
+            return watch(running, owner);
+          }
+          outcome = result ?? await running;
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        outcome = await running;
+      }
+      const scriptRun = 'scriptPath' in outcome ? outcome : null;
 
-    if (outcome.spawnFailed === true) {
-      // 进程没起来与"跑了但退出码非零"是两件事：这里如实说清是环境问题，不是她代码的问题
-      return errorResult(
-        `这一段脚本没有执行（进程没能启动）。\n${body}\n`
-        + '这是环境问题，不是脚本内容的问题：换一个 lang，或请人在这台机器上把缺的那个运行时装上。',
-        TOOL_ERROR_CODES.noRuntime,
-        extra,
-      );
-    }
-    if (outcome.aborted) {
-      return errorResult(`命令已取消（进程树已终止）。\n${body}`, TOOL_ERROR_CODES.aborted, extra);
-    }
-    if (outcome.timedOut) {
-      return errorResult(
-        `命令超时（${call.timeoutMs}ms），已终止进程树。\n${body}\n`
-        + '如果这条命令本来就需要跑很久，请改用 runInBackground=true，或把它拆成更小的步骤。',
-        TOOL_ERROR_CODES.timeout,
-        extra,
-      );
-    }
-    // 非零退出码不是工具失败：命令跑了、码也拿到了，模型据此自己判断
-    return okResult(body, extra);
+      const content = composeContent(outcome);
+      const notes: string[] = [];
+      if (outcome.sessionRestarted) {
+        notes.push(
+          '[持久会话已在本次调用前重建：工作目录与变量状态丢失] '
+          + '之前的 Set-Location 与变量/函数定义都不再有效，需要的话请重新设置。',
+        );
+      }
+      if (outcome.sessionLost) {
+        notes.push(
+          '[持久会话在命令执行中终止] 常见原因是命令自身调用了 exit，或会话被外部终止。'
+          + '上面是终止前拿到的输出；下一次调用会自动重建会话。',
+        );
+      }
+      // 「这一次到底跑的是什么」贴在最末（见文件头第 1 条）：首行必须留给命令自己的输出。
+      //
+      // `[shell]` **每一档都贴**（v30 的硬要求："每次调用的回执都说明这次用的是哪个 shell"，
+      // 有既有用例钉着）。非 pwsh 档另加一行 `[lang]`：那一档真正执行的是 python/node，
+      // 只说 shell 会让她以为这段 python 是被 PowerShell 跑的。
+      notes.push(call.lang === 'pwsh' ? await shellLine()
+        : `[shell] ${call.lang} ${scriptRun?.interpreterVersion ?? '未知版本'} · ${scriptRun?.interpreter ?? '解释器未找到'}`);
+      if (scriptRun !== null) {
+        // 「用的是哪一个 python」由这一行说清（用户 2026-10-16 要路径、2026-10-17 要"哪一份"）：
+        // PATH 上那个与托管那个都可能是完整路径，光看路径要人去分辨——所以来源也写出来。
+        // `null`（没走解释器解析，或没找到）时不加尾巴：那时路径本身就是全部信息。
+        const origin = scriptRun.interpreterManaged === null
+          ? ''
+          : (scriptRun.interpreterManaged ? '（框架托管那份）' : '（系统 PATH 上那份）');
+        // 2026-10-20（R5）：这一行原来的尾巴是
+        // `；这一档每次都是新进程，不继承持久会话的 cwd 与变量）`，已删。
+        // 它是**常量陈述**（这一档永远是新进程），而 `[lang]` 这一行本来就是"这一段不是 pwsh
+        // 跑的"的标记；她照它做的判断是"这段脚本在哪个解释器里跑、临时文件在哪"——两个都还在。
+        // 那半句**逐字已经在参数描述里**（`lang` 那一格："pwsh(默认) / python / node；后两档
+        // 每次新进程、cwd 不跟 shell 会话"，每次请求都看得到），回执里再说一遍是纯重复。
+        // 另有兜底：显式给 `persistent` 又选非 pwsh 档的情形会被当场拒掉（上面那一段
+        // `explicitPersistent` 的 errorResult，"新进程，不继承上一次的变量与 cwd"逐字在那儿），
+        // 所以"她以为有会话"这条误判有它管，不受这次删减影响。
+        notes.push(
+          `[lang] ${call.lang} · ${scriptRun.interpreter ?? '解释器未找到'}${origin}`
+          + `${scriptRun.interpreterVersion === null ? '' : ` ${scriptRun.interpreterVersion}`}`
+          + `（整段脚本写进临时文件执行，跑完已删除：${scriptRun.scriptPath ?? '(未落盘)'}）`,
+        );
+      }
+      const body = `${content}\n${notes.join('\n')}`;
+
+      if (outcome.spawnFailed === true) {
+        // 进程没起来与"跑了但退出码非零"是两件事：这里如实说清是环境问题，不是她代码的问题
+        return errorResult(
+          `这一段脚本没有执行（进程没能启动）。\n${body}\n`
+          + '这是环境问题，不是脚本内容的问题：换一个 lang，或请人在这台机器上把缺的那个运行时装上。',
+          TOOL_ERROR_CODES.noRuntime,
+          extra,
+        );
+      }
+      if (outcome.aborted) {
+        return errorResult(`命令已取消（进程树已终止）。\n${body}`, TOOL_ERROR_CODES.aborted, extra);
+      }
+      if (outcome.timedOut) {
+        return errorResult(
+          `命令超时（${call.timeoutMs}ms），已终止进程树。\n${body}\n`
+          + '先检查已有产物，勿直接重跑。当前无法转后台，请拆小任务或检查 runInBackground 配置。',
+          TOOL_ERROR_CODES.timeout,
+          extra,
+        );
+      }
+      // 非零退出码不是工具失败：命令跑了、码也拿到了，模型据此自己判断
+      return okResult(body, extra);
     } finally {
+      ctx.signal.removeEventListener('abort', abort);
       if (ptcLease !== null) {
         try { await ptcLease.close(); } catch (err) {
           warn(`PTC 桥关闭失败：${err instanceof Error ? err.message : String(err)}`);
@@ -2560,7 +2564,7 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
         command: { type: 'string', description: '脚本。隐藏项用 Get-ChildItem -Force；前台聚合可用 irmia-ptc 调只读工具。' },
         lang: { type: 'string', enum: [...PWSH_LANGS], description: '默认 pwsh；python、node 每次新进程。' },
         workdir: { type: 'string', description: '相对工作根或绝对路径。持久会话省略时通常沿用当前目录，受限时按边界执行。' },
-        timeoutMs: { type: 'integer', minimum: PWSH_MIN_TIMEOUT_MS, maximum: PWSH_MAX_TIMEOUT_MS, description: `前台默认 ${defaultTimeoutMs}，上限 ${PWSH_MAX_TIMEOUT_MS}ms。` },
+        timeoutMs: { type: 'integer', minimum: PWSH_MIN_TIMEOUT_MS, maximum: PWSH_MAX_TIMEOUT_MS, description: `前台默认 ${defaultTimeoutMs}，上限 ${PWSH_MAX_TIMEOUT_MS}ms。` + (options.jobs ? '等待超时自动转后台，勿重跑。' : '') },
         persistent: { type: 'boolean', description: '仅前台 pwsh 默认复用目录和变量。false 用新进程。' },
         runInBackground: { type: 'boolean', description: '耗时脚本设 true，省略 timeoutMs。独立进程，完成唤醒。' },
       },
@@ -2569,7 +2573,7 @@ export function createPwshTool(options: PwshToolOptions = {}): PwshToolDefinitio
     },
     executionMode: 'exclusive',
     sideEffect: 'destructive',
-    timeoutMs: PWSH_TIMEOUT_MS,
+    timeoutMs: PWSH_TIMEOUT_MS + (options.jobs ? 1500 : 0),
     handler,
     probe,
     shellLine,
