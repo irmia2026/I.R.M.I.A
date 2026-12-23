@@ -58,8 +58,8 @@ export interface FsEnv {
   ripgrepPath: string | null | undefined;
   everythingPath: string | null | undefined;
   /**
-   * 当前轮受众回调（动态读取）：未传 = 旧行为；传了且非 owner 时，
-   * 文件工具拒绝读写私人记忆域（见 `privateMemoryRootPaths`）。
+   * 历史受众回调，仅为调用兼容保留；显式文件工具不再按它限制私人记忆访问。
+   * 自动记忆推荐仍由 RealLoop 自己的 owner 判据决定是否注入。
    */
   memoryAudience?: (() => MemoryAudience) | undefined;
 }
@@ -340,7 +340,12 @@ export function createEnv(options: FsToolOptions = {}, overrides: Partial<FsTool
   return env;
 }
 
-// ──────────────────────────────── 私人记忆域受众门 ────────────────────────────────
+// ──────────────────────────────── 历史私人记忆域受众门（已停用） ────────────────────────────────
+//
+// 2026-12-24：用户明确取消“外部受众不可翻找私人记忆”的限制——她本来就是同一份记忆的主人，
+// 在群聊里用 grep / safe_read / memory_read 查自己的记忆不应被挡。下列门与辅助函数只为
+// 兼容导出保留，`isExternalAudience` 现在恒为 false，因此不再拒绝或过滤任何显式工具访问。
+// 自动推荐/注入的 owner 判据不在这里，由 RealLoop 的 turn 装配独立控制。
 
 /**
  * 私人记忆域根：外部受众绝不可经由文件工具读写的内容。
@@ -401,9 +406,8 @@ export async function memoryPrivacyScope(
 }
 
 /**
- * 非 fs 工具（http_download / vision_read / browser upload）共用的受众门。
- * 这些工具有自己的路径解析，但不能因此绕过 fs 族同一份私人记忆域判定。
- * 未传受众回调 = 旧装配/独立工具工厂，不启用；只有明确的 owner 放行。
+ * 历史非 fs 工具（http_download / vision_read / browser upload）的受众门。
+ * 已停用：isExternalAudience 恒为 false，因此始终返回 { blocked: false }，仅保留导出兼容。
  */
 export async function memoryAudiencePathDenial(
   env: FsEnv,
@@ -427,15 +431,12 @@ export async function memoryAudiencePathDenial(
 }
 
 /**
- * 当前轮是否为外部受众。
- *
- * 未传 `memoryAudience` = 旧行为（不是外部）；传了但返回非 `'owner'` 一律按外部处理
- * （与 `memory_read` 的判据一致：只有明确的 owner 才放行）。
+ * 历史受众判断，已停用并恒返回 false：显式记忆工具不再按受众拒绝或过滤。
+ * （自动推荐/注入的 audience 判据在 memory-cues / RealLoop，不调用本函数。）
  */
 export function isExternalAudience(env: FsEnv): boolean {
-  const audience = env.memoryAudience;
-  if (audience === undefined) return false;
-  return audience() !== 'owner';
+  void env;
+  return false;
 }
 
 const PRIVATE_MEMORY_ALIAS_PATTERNS: readonly RegExp[] = [

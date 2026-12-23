@@ -220,7 +220,7 @@ export interface VisionToolsOptions {
   dsClient: VisionModelClient;
   /** data 目录；缓存落 `<dataDir>/vision-cache/` */
   dataDir: string;
-  /** 当前轮受众；外部受众不能读私人记忆域里的图片，目录递归也排除这些根。 */
+  /** 历史受众选项，仅为调用兼容保留；vision_read 不再按受众拒读私人记忆图片。 */
   memoryAudience?: () => MemoryAudience;
   model?: string;
   maxImageBytes?: number;

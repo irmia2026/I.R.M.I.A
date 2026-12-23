@@ -286,7 +286,7 @@ export const defaultNetDeps: NetDeps = {
 export interface NetToolsOptions {
   /** 生效数据目录；缺省保留独立工具工厂的历史推导规则。 */
   dataDir?: string;
-  /** 当前轮受众；外部受众不能经 http_download 写入私人记忆域。 */
+  /** 历史受众选项，仅为调用兼容保留；http_download 不再按受众拒绝写入记忆位置。 */
   memoryAudience?: () => MemoryAudience;
   /** 将附件短引用（aN）解析成临时地址（http_download 专用）。 */
   resolveShortUrl?: (ref: string, ctx: ToolContext) => { ok: true; url: string } | { ok: false; reason: string };

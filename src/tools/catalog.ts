@@ -200,7 +200,7 @@ export interface ToolCatalogOptions {
    * §4.17 第 2 条一直"设计里有、实现里没有"，别让这条通道又变成那样。
    */
   memoryReadRecorder?: (data: MemoryRead['data']) => void;
-  /** 当前轮受众；外部受众不允许用 memory_read 读取私人记忆。 */
+  /** 历史受众选项；显式记忆工具访问已不再按受众拒绝，保留以兼容既有装配。 */
   memoryAudience?: () => 'owner' | 'external';
   /**
    * `vision_read` 的**用量账出口**（2026-10-11 加，与上面 `memoryReadRecorder` 同形同一条纪律）。
@@ -518,7 +518,7 @@ export async function buildToolCatalog(options: ToolCatalogOptions): Promise<Too
       // 依赖探测的唯一来源：两件搜索工具注册与否都照它的结论（没装就不注册）
       ...(options.deps !== undefined ? { deps: options.deps } : {}),
       ...(options.onNote !== undefined ? { onNote: options.onNote } : {}),
-      // 当前轮受众：外部受众时文件工具全路径同样拒绝读写私人记忆域
+      // 历史受众选项：显式文件工具已不再按受众限制私人记忆访问
       ...(options.memoryAudience === undefined ? {} : { memoryAudience: options.memoryAudience }),
       // ── 人格资产只读（P2，2026-10-04）──
       //

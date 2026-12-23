@@ -608,10 +608,21 @@ test('按 index 多读时不跨入下一条，接续指引只在条目范围内�
   }
 });
 
-test('memory_read 在外部受众全入口拒绝；主人受众正常回读', async t => {
-  let audience: 'owner' | 'external' = 'external';
-  const h = await fixture(t, undefined, () => audience);
+test('memory_read 的受众限制已取消：传入 external 回调时 query/id/index/path/history 仍全部可回读', async t => {
+  const h = await fixture(t, undefined, () => 'external');
   const read = (args: Record<string, unknown>) => h.tool.handler(args, h.ctx);
+  const query = await read({ query: '阿岚' });
+  assert.notEqual(query.isError, true, query.content);
+  assert.match(query.content, /阿岚|事实|命中/u);
+  const byPath = await read({ path: 'MEMORIES/facts.md', line: 10 });
+  assert.notEqual(byPath.isError, true, byPath.content);
+  assert.match(byPath.content, /喝茶不挑/u);
+  const byIndex = await read({ index: 1 });
+  assert.notEqual(byIndex.isError, true, byIndex.content);
+  const byPathId = byPath.content.match(/id=([a-f0-9]{20})/u);
+  assert.ok(byPathId, byPath.content);
+  const byId = await read({ id: byPathId[1], line: 10 });
+  assert.notEqual(byId.isError, true, byId.content);
   for (const args of [
     { path: 'MEMORIES/facts.md', line: 10 },
     { query: '阿岚' },
@@ -619,11 +630,7 @@ test('memory_read 在外部受众全入口拒绝；主人受众正常回读', as
     { path: 'MEMORIES/facts.md', history: true },
   ]) {
     const result = await read(args);
-    assert.equal(result.isError, true, JSON.stringify(args));
-    assert.match(result.content, /外部受众/u);
+    assert.notEqual(result.isError, true, `${JSON.stringify(args)}\n${result.content}`);
+    assert.doesNotMatch(result.content, /外部受众/u);
   }
-  audience = 'owner';
-  const owner = await read({ path: 'MEMORIES/facts.md', line: 10 });
-  assert.equal(owner.isError, undefined, owner.content);
-  assert.match(owner.content, /喝茶不挑/u);
 });

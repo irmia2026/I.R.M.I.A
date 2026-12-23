@@ -38,10 +38,8 @@ export interface ToolRegistryLike {
 
 export interface FsToolOptions {
   /**
-   * 当前轮受众（动态回调，调用工具时读取）。
-   *
-   * `'external'` 时，文件工具拒绝读写私人记忆域（记忆、日记与关系卡）；
-   * 不传表示未接线，保持旧行为（离线装配与旧测试不受影响）。
+   * 历史受众选项，仅为调用兼容保留。私人记忆的显式工具访问已不再按受众拒绝或过滤；
+   * 记忆整理与自动推荐仍只把已确认主人的轮次视为 owner。
    */
   memoryAudience?: () => MemoryAudience;
   /**
@@ -104,6 +102,7 @@ export interface FsToolOptions {
   protectedPaths?: readonly string[];
 }
 
+/** 历史受众口径（仅保留类型兼容；显式记忆工具已不按它收窄）。 */
 export type MemoryAudience = 'owner' | 'external';
 
 // ──────────────────────────────── 可注入依赖 ────────────────────────────────

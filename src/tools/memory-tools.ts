@@ -91,7 +91,7 @@ export interface MemoryToolsOptions {
    * 而不是让它静默变成"机制设计里有、实现里没有"（§4.17 那条病）。
    */
   onAccess?: MemoryReadRecorder | undefined;
-  /** 当前轮受众；未传（旧/离线装配）保持原有可读行为，生产由宿主提供。 */
+  /** 历史受众选项，仅为调用兼容保留；外部轮次同样可以用 memory_read 回读私人记忆。 */
   audience?: () => 'owner' | 'external';
 }
 
@@ -266,9 +266,6 @@ export function createMemoryReadTool(options: MemoryToolsOptions): ToolDefinitio
     timeoutMs: 10_000,
     async handler(rawArgs: unknown, ctx: ToolContext) {
       if (ctx.signal.aborted) return ABORTED_RESULT;
-      if (options.audience !== undefined && options.audience() !== 'owner') {
-        return fail(FS_ERROR_CODES.PATH_DENIED, '当前会话是外部受众，不能用 memory_read 读取私人记忆；请只在本人对话中回读。');
-      }
       const args = argsObject(rawArgs, 'memory_read');
       if (args === null) {
         return invalidArgs(

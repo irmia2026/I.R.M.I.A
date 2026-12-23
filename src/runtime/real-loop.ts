@@ -2018,7 +2018,7 @@ export class RealLoop {
    * （speak 的回投地址一旦指向上一轮的会话，就成了"把她上一条回复发到另一个聊天"的灾难）。
    */
   private wakeChannelData: WakeChannel['data'] | null = null;
-  /** 当前轮记忆受众（给 memory_read 工具复核权限）；默认外部，只有已确认主人轮才开放。 */
+  /** 历史工具受众快照；显式记忆工具已不按它限权，仅保留给兼容装配读取。 */
   private turnMemoryAudience: 'owner' | 'external' = 'external';
 
   /**
@@ -2386,7 +2386,7 @@ export class RealLoop {
     return this.wakeChannelData;
   }
 
-  /** 当前轮是否允许 memory_read 回读私人记忆（外部受众一律拒绝）。 */
+  /** 历史工具受众快照（显式 memory_read 已不按受众拒绝；自动注入另有 ownerAudience 判据）。 */
   memoryAudienceForTools(): 'owner' | 'external' {
     return this.turnMemoryAudience;
   }
